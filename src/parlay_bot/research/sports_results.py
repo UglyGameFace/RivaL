@@ -708,6 +708,31 @@ class SportsResultStore:
             _instant(x["first_observed_at"]), x["digest"],
         ) for x in reversed(rows)]
 
+    def leagues_with_counts(
+        self, *, sport: str | None = None,
+    ) -> list[tuple[str, str, int]]:
+        """(sport, league, finalized games) actually stored, most first.
+
+        Powers the Model evidence league picker: only leagues with
+        real collected results are offered, so a picked league always
+        reaches the evidence screen instead of an exact-match dead end
+        on a league that was never collected.
+        """
+        if sport is not None and sport not in SUPPORTED:
+            return []
+        self.initialize()
+        sql = ("SELECT sport, league, COUNT(*) AS games "
+               "FROM rival_sport_results")
+        params: tuple = ()
+        if sport is not None:
+            sql += " WHERE sport=?"
+            params = (sport,)
+        sql += " GROUP BY sport, league ORDER BY games DESC, league LIMIT 25"
+        with self.store.connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [(str(r["sport"]), str(r["league"]), int(r["games"]))
+                for r in rows]
+
     def evaluate(self, *, sport: str, league: str) -> SportsModelEvidence:
         return evaluate_sports_model(self.all_results(sport=sport, league=league),
                                      sport=sport, league=league)

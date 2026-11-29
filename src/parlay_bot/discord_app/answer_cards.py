@@ -318,6 +318,15 @@ def proof_card(proof: dict, *, raw_text: str,
     name = rename_text(str(candidate.get("name") or "test model"))
     targets = int(candidate.get("targets") or 0)
     days = int(candidate.get("days") or 0)
+    # With several scopes evaluated, name the one the headline speaks
+    # for; the rest stay under Raw numbers (B7).
+    scope_note: tuple[str, ...] = ()
+    if len(evaluations) > 1:
+        scope_note = (
+            (f"Headline check: the {int(top.get('horizon') or 0)}-minute "
+             "scope (furthest along); the other scopes are under "
+             "Raw numbers."),
+        )
     return AnswerCard(
         question="Is any model proven better?",
         verdict="Not yet",
@@ -328,12 +337,7 @@ def proof_card(proof: dict, *, raw_text: str,
         ),
         details=(
             f"{targets:,} graded targets over {days} days.",
-            # With several scopes evaluated, name the one the headline
-            # speaks for; the rest stay under Raw numbers (B7).
-            *((f"Headline check: the {int(top.get('horizon') or 0)}-minute "
-               f"scope (furthest along); the other scopes are under "
-               f"Raw numbers.",)
-              if len(evaluations) > 1 else ()),
+            *scope_note,
             (f"Quote coverage "
              f"{float(candidate.get('quote_coverage') or 0):.0%} on "
              f"{int(candidate.get('closed_quotes') or 0):,} of "

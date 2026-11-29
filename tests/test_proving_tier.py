@@ -7,9 +7,9 @@ from parlay_bot.discord_app.trial_board import TrialRow, proving_table
 
 
 def _row(**overrides):
-    base = dict(name="Trend learn", days=12, results=87, gain=.003, ahead=1,
-                exchanges=1, stopped=0, passed=False, after_fees_bps=None,
-                family="regime_live_v1")
+    base = {"name": "Trend learn", "days": 12, "results": 87, "gain": .003,
+            "ahead": 1, "exchanges": 1, "stopped": 0, "passed": False,
+            "after_fees_bps": None, "family": "regime_live_v1"}
     base.update(overrides)
     return TrialRow(**base)
 

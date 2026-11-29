@@ -200,13 +200,18 @@ async def test_performance_page_worst_case_fields_fit_and_tell_the_truth(
     try:
         embeds = await home.render_embeds()
         fields = _all_fields(embeds)
+        # Phase 1 dedup: the live trial table's one home is the Models
+        # view; Full evidence keeps only the stopped-trial record, so
+        # the worst-case table is checked where it now lives.
+        home.performance_section = "models"
+        model_fields = _all_fields(await home.render_embeds())
     finally:
         await _close(bot, home)
     assert max(map(len, fields.values())) < 1024, {
         name: len(value) for name, value in fields.items()}
     assert all(len(e) < 6000 for e in embeds)
     assert sum(len(e) for e in embeds) <= 5900
-    trials = next(v for k, v in fields.items() if k.startswith("🧪"))
+    trials = next(v for k, v in model_fields.items() if k.startswith("🧪"))
     assert "… and 26 more" in trials        # 14 rows shown, the rest counted
     health = fields["⚙️ Running and learning"]
     assert "⚠️ 288/288 cycles in 24h, 199 predictions skipped (ran late)" in health

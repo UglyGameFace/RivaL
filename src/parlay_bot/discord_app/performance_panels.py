@@ -221,6 +221,8 @@ def build(coin, horizon, reports, *, section, now, venues=(), details_renderer):
                   "has not supplied a scored XMarket row for this scope yet.", "xmarket", "trials")
         if trials["table"]:
             field(trials["name"], trials["table"] + trials["missing"], "trials")
+            if trials.get("proving"):
+                field("🔬 Proving — not qualified", trials["proving"], "trials")
         field("Comparison scope", trials["how_to_read"] or "No scored trial comparisons yet.", "trials")
         leaders, lab = _best_sections(reports)
         if leaders:

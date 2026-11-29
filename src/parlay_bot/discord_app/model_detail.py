@@ -344,7 +344,7 @@ def _standing(report: dict) -> str:
                    "behind": "🔴 **Behind the main model**",
                    "early": "⏳ **Too early to judge**"}[status] + ", not proven."
     return (f"{verdict}\n{horizon}-min: day {h['days']}/{MIN_DAYS} · "
-            f"{h['results']:,}/{MIN_RESULTS} results · {where}")
+            f"{h['results']:,}/{MIN_RESULTS} results (best single exchange) · {where}")
 
 
 def _timeframes(report: dict) -> str:
@@ -364,8 +364,10 @@ def _timeframes(report: dict) -> str:
                      f"{results:>5} {min(h['days'], 99):>2}/{MIN_DAYS}")
     return ("```\n" + "\n".join(lines) + "\n```\n"
             f"-# Right = its calls that came true, Main = the main model on the same "
-            f"candles (last {report['ledger_days']} days). Edge = less error than the main "
-            "model, in points. ? = couldn't read right now, try Refresh.")
+            f"candles (last {report['ledger_days']} days, all exchanges summed). "
+            "Res/Day = the best single exchange's trial record. Edge vs main "
+            "(Brier pts) = less error than the main model. "
+            "? = couldn't read right now, try Refresh.")
 
 
 def _exchanges(report: dict) -> tuple[str, str]:
@@ -418,7 +420,9 @@ def _conditions(report: dict) -> str | None:
         edge = (c["main_sum"] - c["model_sum"]) / c["n"] if enough else None
         lines.append(f"{key.title():<9} {_rate(c['right'], c['n']):>6} "
                      f"{_rate(c['main_right'], c['n']):>6} {_pts(edge):>5} {c['n']:>6,}")
-    return "```\n" + "\n".join(lines) + "\n```\n-# A lead in one condition is a clue, not proof."
+    return ("```\n" + "\n".join(lines) + "\n```\n"
+            "-# Edge vs main (Brier pts) = less error than the main model on the "
+            "same calls. A lead in one condition is a clue, not proof.")
 
 
 _PLAIN_CONDITION = {"quiet": "calm", "normal": "normal", "turbulent": "wild"}
@@ -507,6 +511,15 @@ def _checklist(report: dict) -> str:
     conservative = h["fees"].get("conservative")
     if conservative is not None:
         lines.append(f"-# With normal costs: {conservative:+.1f} bps per trade vs the main model.")
+    # These five are progress indicators on the model's best exchange and
+    # cross-exchange averages — NOT the qualification verdict. The real
+    # gate runs per single market scope (quote coverage, calibration,
+    # per-scenario cost lower bounds, zero invalid rows); a model counts
+    # as qualified only when the registry says so for a scope.
+    lines.append("-# Progress checks only — not the qualification verdict. "
+                 "Qualification is decided per single market scope; until a "
+                 "scope passes, this model is not qualified, however many "
+                 "boxes are ticked here.")
     return "\n".join(lines)
 
 
@@ -549,8 +562,9 @@ def model_embed(report: dict | None, *, asset: str, name: str) -> discord.Embed:
     conditions = _conditions(report)
     if conditions:
         embed.add_field(name="🌦️ Calm vs wild markets", value=conditions, inline=False)
-    embed.add_field(name="🏁 What it needs to replace the main model",
+    embed.add_field(name="🏁 Progress toward replacing the main model",
                     value=_checklist(report), inline=False)
     embed.set_footer(text="Research only. No real trades. · A test model never trades "
-                          "and can only take over by passing every check above.")
+                          "and takes over only after passing the full per-scope "
+                          "qualification — not the progress checks above alone.")
     return embed

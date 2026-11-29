@@ -171,7 +171,7 @@ def test_proof_card_not_yet_shows_progress_toward_the_target():
     value = card.field_value()
     assert value.split("\n")[0] == "Not yet — no test model passed proof."
     assert "trend learner is still missing: outcomes, cost." in value
-    assert "Day 20 of 21 — 149 targets so far." in value
+    assert "Day 20 (21 required) — 149 targets so far." in value
     assert "Needs 150 targets to qualify." in value
     assert "regime_live_v1" in value.split("Raw numbers:")[1]  # raw keeps ids
     assert "regime_live_v1" not in value.split("Raw numbers:")[0]
@@ -240,9 +240,9 @@ def test_boosted_readiness_engine_and_costs_cards_answer_first():
         "fresh_paper_promotions": [],
     }, raw="Advanced models built from history so far: 54")
     value = boosted.field_value()
-    assert value.split("\n")[0] == ("Not yet — none of the boosted history models "
-                                     "passed screening.")
-    assert "0 of 54 passed screening." in value
+    assert value.split("\n")[0] == ("Not yet — 0 of 54 passed screening; "
+                                     "none qualified for practice.")
+    assert "0 of 54 passed screening" in value
     assert "separate 6-year model is a different test" in value
     assert "54" in value.split("Raw numbers:")[1]  # raw keeps the original text
     ready = readiness_card({
@@ -309,7 +309,7 @@ async def test_progress_section_renders_the_proof_card(monkeypatch):
     proof = fields["Future model proof"]
     head, _, raw = proof.partition("Raw numbers:")
     assert head.split("\n")[0] == "Not yet — no test model passed proof."
-    assert "Day 20 of 21 — 149 targets so far." in head
+    assert "Day 20 (21 required) — 149 targets so far." in head
     assert "regime_live_v1" not in head
     assert "regime_live_v1" in raw
     assert "Brier" not in head and "incumbent" not in head
@@ -380,9 +380,9 @@ async def test_lineage_section_renders_the_lineage_card(monkeypatch):
     assert "history model" in learning
     assert "Are boosted history models ready?" in fields
     boosted = fields["Are boosted history models ready?"]
-    assert boosted.split("\n")[0] == ("Not yet — none of the boosted history models "
-                                       "passed screening.")
-    assert "0 of 54 passed screening." in boosted
+    assert boosted.split("\n")[0] == ("Not yet — 0 of 54 passed screening; "
+                                       "none qualified for practice.")
+    assert "0 of 54 passed screening" in boosted
 
 
 @pytest.mark.asyncio
@@ -466,3 +466,45 @@ async def test_performance_page_uses_the_one_name_set(tmp_path, monkeypatch):
         assert new in lowered, new
     assert embeds[2].footer.text == RESEARCH_FOOTER + " · Per-model detail: Detailed Research"
     assert "Research only. No real trades." in embeds[2].footer.text
+
+
+# --- Phase 0 truth-in-labeling (2026-11-29) -----------------------------------
+
+def test_proof_card_omits_the_targets_floor_once_it_is_met():
+    """5,782 graded targets must not sit next to 'Needs 150 targets'."""
+    candidate = _candidate(targets=5782, days=24)
+    card = proof_card(_proof(evaluations=[{
+        "horizon": 5, "venue": "hyperliquid", "contract": "BTC",
+        "fresh": True, "candidate": candidate,
+        "reason": "Still missing: baselines, cost, records",
+        "paper_qualified": False,
+    }]), raw_text="5m regime_live_v1: baselines ✗")
+    value = card.field_value()
+    assert "Day 24 (21 required) — 5,782 targets so far." in value
+    assert "Needs 150 targets to qualify." not in value
+    assert "5,782 graded targets over 24 days." in value
+
+
+def test_boosted_card_headline_states_the_real_screened_count():
+    """3 of 66 screened must never render as 'none passed screening'."""
+    card = boosted_card({
+        "portable_imported": 66, "portable_screened": 3,
+        "screening_blockers": [
+            {"reason": "validation_brier_gain_below_0.005", "count": 63},
+        ],
+        "issued": 0, "settled": 0, "quote_exits": 0,
+        "fresh_paper_promotions": [],
+    }, raw="Advanced models built from history so far: 66")
+    value = card.field_value()
+    assert value.split("\n")[0] == (
+        "Not yet — 3 of 66 passed screening; none qualified for practice.")
+    assert "none of the boosted history models passed screening" not in value
+
+
+def test_engine_card_labels_settled_results_as_cross_cycle():
+    """Settled > issued in one cycle is normal and must say why."""
+    card = engine_card(state="running", age_minutes=2, issued=100,
+                       settled=120, raw="math OK · settlement OK")
+    value = card.field_value()
+    assert "Made 100 predictions this cycle" in value
+    assert "checked 120 results, including ones issued in earlier cycles" in value

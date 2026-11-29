@@ -173,7 +173,7 @@ def test_the_page_answers_how_it_works_how_accurate_and_whats_left(store):
     assert embed.title == "🧪 Trend-only · BTC · model detail"
     assert "only speaks when the market is trending" in embed.description
     assert "🟢 **Ahead so far**, not proven." in embed.description
-    assert "5-min: day 12/21 · 300/150 results · ahead of the main model on 1 of 2" \
+    assert "5-min: day 12/21 · 300/150 results (best single exchange) · ahead of the main model on 1 of 2" \
         in embed.description
     timeframes = fields["📏 Accuracy by timeframe"].split("```")[1].strip().splitlines()
     assert timeframes[1].split() == ["5m", "75.0%", "50.0%", "+2.5", "300", "12/21"]
@@ -186,14 +186,17 @@ def test_the_page_answers_how_it_works_how_accurate_and_whats_left(store):
         "**Underconfident:** says 58% on average, right 75%.")
     calm = fields["🌦️ Calm vs wild markets"].split("```")[1].strip().splitlines()
     assert calm[1].split()[0] == "Quiet" and calm[2].split()[:2] == ["Turbulent", "few"]
-    checklist = fields["🏁 What it needs to replace the main model"]
+    checklist = fields["🏁 Progress toward replacing the main model"]
     assert "⬜ 21 days of live results (has 12)" in checklist
     assert "✅ 150 independent results (has 300)" in checklist
     assert "⬜ ahead after heavy trading costs (-0.5 bps per trade over 200 windows)" \
         in checklist
     assert "✅ never cut for losing" in checklist
+    # Phase 0 truth-in-labeling: the proxy checklist must label itself as
+    # progress, never as the qualification verdict.
+    assert "not the qualification verdict" in checklist
     assert all(len(v) < 1024 for v in fields.values()) and len(embed) < 6000
-    assert "can only take over by passing every check" in embed.footer.text
+    assert "takes over only after passing the full per-scope" in embed.footer.text
 
 
 def test_a_cut_model_says_so_and_an_unknown_one_explains(store):
@@ -302,3 +305,22 @@ def test_the_page_explains_why_a_model_is_ahead_or_behind(store):
     fields = {f.name: f.value for f in model_embed(report, asset="BTC",
                                                    name="Trend-only").fields}
     assert fields["💡 Why it's ahead or behind"] == text
+
+
+def test_checklist_all_ticks_still_labels_itself_not_the_verdict():
+    """Phase 0: even with every proxy box ticked, the checklist must not
+    read as qualification — the real gate is per-scope and lives in the
+    registry, not in these cross-exchange progress indicators."""
+    from parlay_bot.discord_app.model_detail import _checklist
+
+    report = {"horizons": {5: {
+        "days": 25, "results": 5000, "gain": 0.003,
+        "fees": {"severe": 49.3, "conservative": 9.7},
+        "fee_windows": {"severe": 6035, "conservative": 6035},
+        "cut": 0, "cut_unknown": False,
+        "exchanges": [{}] * 8, "passed": False,
+    }}}
+    text = _checklist(report)
+    assert text.count("✅") == 5  # every proxy box ticked
+    assert "not the qualification verdict" in text
+    assert "not qualified" in text

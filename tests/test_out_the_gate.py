@@ -287,7 +287,7 @@ def test_otg_snapshot_is_the_issued_call():
     assert below_line_label(snapshot) is None  # 68% is a directional watch
     weak = otg_snapshot({**watch, "probability_up": 0.54})
     assert below_line_label(weak) == (
-        "Lean: UP 54% — below the 56% watch line, not a qualified call"
+        "Lean: UP 54.00% — below the 56% watch line, not a qualified call"
     )
     assert lean_line(None) == "Live lean unavailable — data stale"
 
@@ -816,3 +816,11 @@ def test_desk_embed_shows_otg_and_lean_lines(tmp_path):
         assert "Just watch: this is not a signal to trade." in watch_field
     finally:
         store.close()
+
+
+def test_below_line_label_shows_the_unrounded_score():
+    """0.5596 is below the 56% line; the label must not print '56%'."""
+    snapshot = {"direction": "UP", "probability": 0.5596, "confidence_pct": 56}
+    assert below_line_label(snapshot) == (
+        "Lean: UP 55.96% — below the 56% watch line, not a qualified call"
+    )

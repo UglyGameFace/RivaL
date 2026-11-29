@@ -831,7 +831,7 @@ class _QuickTargetButton(discord.ui.Button["ResearchDashboard"]):
             )
         except Exception:  # noqa: BLE001 - never expose internal errors
             _LOG.exception("RivaL 5m target follow failed")
-            ok, message = False, "Could not start monitoring. Try /rival → Advanced → Manual Price Target."
+            ok, message = False, "Could not start monitoring. Try /rival → More → Manual Price Target."
         await interaction.followup.send(
             ("✅ " if ok else "⛔ ") + message, ephemeral=True,
         )
@@ -1702,7 +1702,7 @@ class ResearchDashboard(discord.ui.View):
                                 "The live model learns online from new 5-minute candles "
                                 "as each prediction is graded; stored history is used "
                                 "only by separate challenger models, none of which has "
-                                "passed screening. **No model is approved for live "
+                                "qualified. **No model is approved for live "
                                 "trading or automated signals.**"
                             ) if self.shadow_enabled else (
                                 "Point-in-time features and offline shadow evaluation "

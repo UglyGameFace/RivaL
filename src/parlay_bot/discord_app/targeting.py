@@ -653,7 +653,7 @@ class DirectionTargetService:
                 message = await channel.fetch_message(int(existing.message_id))
                 await message.edit(embed=discord.Embed(
                     title="RivaL • Target stopped",
-                    description="Monitoring is off. Use /rival → Advanced → Manual Price Target to watch again.",
+                    description="Monitoring is off. Use /rival → More → Manual Price Target to watch again.",
                     color=discord.Color.light_grey(),
                 ))
             except (discord.NotFound, discord.Forbidden, discord.HTTPException):

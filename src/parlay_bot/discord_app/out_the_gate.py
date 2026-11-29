@@ -509,7 +509,11 @@ def below_line_label(snapshot: dict) -> str | None:
         return None
     if strength_band(snapshot["probability"]) == "directional watch":
         return None
+    # Two decimals on purpose: the verdict compares the unrounded score
+    # against the 56% line, so a whole-percent label can print "56%" for
+    # a score that is genuinely below the line (e.g. 55.96%).
+    score = max(snapshot["probability"], 1 - snapshot["probability"])
     return (
-        f"Lean: {snapshot['direction']} {snapshot['confidence_pct']}% \u2014 "
+        f"Lean: {snapshot['direction']} {score * 100:.2f}% \u2014 "
         f"{BELOW_WATCH_LINE}"
     )

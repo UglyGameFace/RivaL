@@ -39,6 +39,12 @@ HOLDERS_EVERY_S = 2 * 3600
 # kill's biggest step (+89 MB in 30 minutes, no GC count growth) fell
 # between the 2-hour high-RSS slots, so no holder line ever named it.
 HOLDERS_GROWTH_EVERY_S = 30 * 60
+# One receipt per hour is stored (logged at WARNING, the level
+# RecentProblems captures) regardless of growth: stored receipts used
+# to exist only for >= GREW_MB steps, so slow steady growth -- the
+# exact Nov 5 OOM failure mode -- left no trace in rival_problem_log
+# for hours at a time (diagnosis 2026-11-28).
+STORED_EVERY_S = 3600
 TOP = 8
 
 
@@ -167,6 +173,7 @@ class MemoryReceipt:
         self._last_sizes: Counter | None = None
         self._last_rss: int | None = None
         self._holders_at = -HOLDERS_EVERY_S
+        self._stored_at = -STORED_EVERY_S
         # Belt and braces for entry points other than main.py: cap the
         # allocator arenas here too (idempotent; see limit_allocator_arenas).
         self._arenas_capped = limit_allocator_arenas()
@@ -260,7 +267,18 @@ class MemoryReceipt:
         line += (f" objects={sum(counts.values())}"
                  f" arenas={'capped' if self._arenas_capped else 'native'}"
                  f" {memory.detail}")
-        if grew is not None and grew >= GREW_MB:
+        # Stored = logged at WARNING, the only level RecentProblems
+        # captures into rival_problem_log. A real step stores at once;
+        # otherwise the first sample at/after the hourly boundary
+        # stores, so the stored stream holds ~1 receipt/hour even when
+        # every step is sub-threshold. The bytes and holders lines
+        # below follow this same stored level, as they followed the
+        # step level before.
+        big_step = grew is not None and grew >= GREW_MB
+        stored = big_step or (grew is not None
+                              and now - self._stored_at >= STORED_EVERY_S)
+        if stored:
+            self._stored_at = now
             _LOG.warning("RivaL memory receipt %s", line)
         else:
             _LOG.info("RivaL memory receipt %s", line)
@@ -276,7 +294,7 @@ class MemoryReceipt:
             # Same remedy as the holders line below. It logs at warning
             # whenever the receipt itself did (a real growth step), so
             # step attribution always lands in the problem log.
-            if grew is not None and grew >= GREW_MB:
+            if stored:
                 _LOG.warning("RivaL memory bytes %s", top_bytes)
             else:
                 _LOG.info("RivaL memory bytes %s", top_bytes)
@@ -292,8 +310,7 @@ class MemoryReceipt:
             # leave the attribution in durable storage.
             combined = ", ".join(f"{name}={size // MIB}MB"
                                  for name, size in holders[:4])
-            if (grew is not None and grew >= GREW_MB) or getattr(
-                    memory, "pressure", False):
+            if stored or getattr(memory, "pressure", False):
                 _LOG.warning("RivaL memory holders %s", combined)
             else:
                 _LOG.info("RivaL memory holders %s", combined)

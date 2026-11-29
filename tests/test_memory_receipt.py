@@ -29,6 +29,78 @@ def test_growth_is_reported_with_the_types_that_grew(monkeypatch, caplog):
     del hoard
 
 
+def _receipt_with_readings(monkeypatch, readings_mb):
+    readings = iter([r * 2**20 for r in readings_mb])
+    monkeypatch.setattr(memory_receipt.host_memory, "snapshot",
+                        lambda: _Snap(next(readings)))
+    monkeypatch.setattr(memory_receipt, "_malloc_trim", lambda: False)
+    return MemoryReceipt()
+
+
+def _receipt_records(caplog):
+    return [r for r in caplog.records
+            if r.getMessage().startswith("RivaL memory receipt")]
+
+
+def test_subthreshold_receipt_is_stored_once_an_hour(monkeypatch, caplog):
+    """Slow steady growth (< GREW_MB per sample) is invisible today:
+    the receipt logs at INFO and RecentProblems (WARNING+) never stores
+    it. The first sub-threshold sample at/after the hourly boundary
+    must be promoted to WARNING so one receipt per hour is stored."""
+    receipt = _receipt_with_readings(monkeypatch, [100, 103])
+    receipt.sample()  # baseline, no grew yet
+    with caplog.at_level(logging.INFO, logger="parlay_bot.discord_app.memory_receipt"):
+        receipt.sample()  # grew_mb=3, sub-threshold, hourly slot due
+    records = _receipt_records(caplog)
+    assert len(records) == 1 and records[0].levelname == "WARNING"
+
+
+def test_consecutive_subthreshold_samples_within_the_hour_are_not_all_stored(
+        monkeypatch, caplog):
+    """The hourly promotion is a cadence, not a level change: the next
+    sub-threshold sample inside the same hour stays INFO."""
+    receipt = _receipt_with_readings(monkeypatch, [100, 103, 106])
+    receipt.sample()
+    with caplog.at_level(logging.INFO, logger="parlay_bot.discord_app.memory_receipt"):
+        receipt.sample()  # promoted (hourly slot)
+        receipt.sample()  # grew_mb=3 again, inside the hour
+    records = _receipt_records(caplog)
+    assert [r.levelname for r in records] == ["WARNING", "INFO"]
+
+
+def test_big_step_is_stored_immediately_regardless_of_the_hourly_timer(
+        monkeypatch, caplog):
+    """A >= GREW_MB step keeps logging WARNING at once, even when the
+    hourly slot was just consumed by the previous sample."""
+    receipt = _receipt_with_readings(monkeypatch, [100, 103, 120])
+    receipt.sample()
+    with caplog.at_level(logging.INFO, logger="parlay_bot.discord_app.memory_receipt"):
+        receipt.sample()  # hourly promotion consumes the slot
+        receipt.sample()  # grew_mb=17: a real step, stored immediately
+    records = _receipt_records(caplog)
+    assert [r.levelname for r in records] == ["WARNING", "WARNING"]
+
+
+def test_hourly_receipt_reaches_recent_problems_storage(monkeypatch):
+    """End to end through the WARNING+ handler: a sub-threshold hourly
+    receipt lands in RecentProblems' pending store; an in-hour one does
+    not."""
+    from parlay_bot.discord_app.error_log import RecentProblems
+
+    handler = RecentProblems()
+    logger = logging.getLogger("parlay_bot.discord_app.memory_receipt")
+    logger.addHandler(handler)
+    try:
+        receipt = _receipt_with_readings(monkeypatch, [100, 103, 106])
+        receipt.sample()
+        receipt.sample()  # hourly: stored
+        assert sum(v[0] for v in handler._pending.values()) == 1
+        receipt.sample()  # in-hour sub-threshold: not stored
+        assert sum(v[0] for v in handler._pending.values()) == 1
+    finally:
+        logger.removeHandler(handler)
+
+
 def test_malloc_trim_is_safe_to_call():
     assert memory_receipt._malloc_trim() in (True, False)
 

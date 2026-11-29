@@ -33,6 +33,13 @@ connection, so no long lock and no long-held pooled connection):
    learned and expired, and odds changes once archived — each at 14 days
    by issued/observed/first-seen time, exactly as replayed in the Step 0/1
    report.
+7. **Candle hot window (DB diet Step 3).** A perp candle older than
+   ``CANDLE_HOT_DAYS`` (90 days) by opened_at is deleted only when a
+   verified Drive archive receipt exists on exactly the candle's key
+   (venue, contract, quote, interval_minutes, opened_at) — the per-row
+   check is inside the delete predicate itself. Failure-atomic: no
+   receipt, no delete; a candle inside the hot window is never deleted
+   by this rule, receipted or not.
 
 Nothing else is touched: promotion records, early stops and the Model Lab
 tables stay.
@@ -48,6 +55,7 @@ KEEP_DAYS = 45
 UNGRADABLE_AFTER = timedelta(days=14)
 FOLDED_AFTER = timedelta(days=14)
 POST_SETTLEMENT_DAYS = 14
+CANDLE_HOT_DAYS = 90
 BATCH = 5000
 MAX_BATCHES = 400        # per table per run: at most 2M rows, then the next run
 
@@ -85,6 +93,17 @@ _FOLDED = """EXISTS (SELECT 1 FROM rival_shadow_score_hours AS folded
       AND folded.horizon_minutes = rival_model_shadow_forecasts.horizon_minutes
       AND folded.family = rival_model_shadow_forecasts.family
       AND folded.hour = SUBSTR(rival_model_shadow_forecasts.issued_at,1,13))"""
+
+# A candle is archived when a verified Drive archive receipt exists on
+# exactly the candle's key (the receipts table's primary key). Receipts
+# are written only after the archive batch's source rows are re-read and
+# verified unchanged, so a receipt row is the proof of the Drive copy.
+_ARCHIVED = """EXISTS (SELECT 1 FROM perp_candle_archive_receipts AS archived
+    WHERE archived.venue = perp_market_candles.venue
+      AND archived.contract = perp_market_candles.contract
+      AND archived.quote = perp_market_candles.quote
+      AND archived.interval_minutes = perp_market_candles.interval_minutes
+      AND archived.opened_at = perp_market_candles.opened_at)"""
 
 
 def _delete_batched(store, table: str, where: str, params: tuple) -> int:
@@ -175,6 +194,16 @@ def run(store, now: datetime | None = None) -> dict[str, int]:
                 store, "odds_changes",
                 "archived_batch_id IS NOT NULL AND first_seen<? AND last_seen<?",
                 (post, post))
+    if _exists(store, "perp_market_candles") and \
+            _exists(store, "perp_candle_archive_receipts"):
+        # DB diet Step 3: failure-atomic — the receipt check is inside
+        # the predicate, so an unreceipted candle can never match, and
+        # the age check keeps every candle inside the hot window.
+        done[f"archived_older_than_{CANDLE_HOT_DAYS}d:perp_market_candles"] = \
+            _delete_batched(
+                store, "perp_market_candles",
+                f"opened_at<? AND {_ARCHIVED}",
+                ((stamp - timedelta(days=CANDLE_HOT_DAYS)).isoformat(),))
     if any(done.values()):
         _LOG.info("RivaL prediction cleanup deleted %s",
                   ", ".join(f"{k}={v}" for k, v in done.items() if v))

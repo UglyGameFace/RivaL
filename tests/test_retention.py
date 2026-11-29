@@ -173,6 +173,59 @@ def test_post_settlement_rules_hold_unresolved_rows(tmp_path):
         store.close()
 
 
+def _candle(conn, *, opened, interval=5):
+    conn.execute(
+        "INSERT INTO perp_market_candles (venue,contract,quote,interval_minutes,"
+        "opened_at) VALUES (?,?,?,?,?)",
+        ("okx", "BTC-USDT-SWAP", "USDT", interval, opened.isoformat()))
+
+
+def _receipt(conn, *, opened, interval=5):
+    conn.execute(
+        "INSERT INTO perp_candle_archive_receipts (venue,contract,quote,"
+        "interval_minutes,opened_at,batch_id,archived_at) VALUES (?,?,?,?,?,?,?)",
+        ("okx", "BTC-USDT-SWAP", "USDT", interval, opened.isoformat(),
+         "perp-test", opened.isoformat()))
+
+
+def test_candle_hot_window_deletes_only_receipted_candles_older_than_90d(
+        tmp_path, monkeypatch):
+    store = SQLiteHotStore(tmp_path / "candles.sqlite")
+    monkeypatch.setattr(retention, "BATCH", 2)   # exercise the batching
+    try:
+        with store.connect() as conn:
+            conn.execute("CREATE TABLE perp_market_candles (venue TEXT, "
+                         "contract TEXT, quote TEXT, interval_minutes INTEGER, "
+                         "opened_at TEXT)")
+            conn.execute("CREATE TABLE perp_candle_archive_receipts (venue TEXT, "
+                         "contract TEXT, quote TEXT, interval_minutes INTEGER, "
+                         "opened_at TEXT, batch_id TEXT, archived_at TEXT)")
+            old = NOW - timedelta(days=100)
+            young = NOW - timedelta(days=30)
+            _candle(conn, opened=old)                       # receipted + old: deleted
+            _receipt(conn, opened=old)
+            _candle(conn, opened=old + timedelta(days=1))   # old, no receipt: held
+            _candle(conn, opened=young)                     # receipted, young: held
+            _receipt(conn, opened=young)
+            _candle(conn, opened=old + timedelta(days=2))   # receipt on the wrong
+            _receipt(conn, opened=old + timedelta(days=2), interval=15)  # key: held
+        done = retention.run(store, now=NOW)
+        assert done["archived_older_than_90d:perp_market_candles"] == 1
+        with store.connect() as conn:
+            kept = sorted(r["opened_at"] for r in conn.execute(
+                "SELECT opened_at FROM perp_market_candles"))
+        assert kept == sorted([
+            (NOW - timedelta(days=99)).isoformat(),
+            (NOW - timedelta(days=30)).isoformat(),
+            (NOW - timedelta(days=98)).isoformat(),
+        ])
+        # Repeat is a no-op: the held rows never become deletable.
+        assert retention.run(store, now=NOW)[
+            "archived_older_than_90d:perp_market_candles"] == 0
+    finally:
+        store.close()
+
+
 def test_new_path_target_rows_obey_existing_45_day_prediction_retention(tmp_path):
     store = SQLiteHotStore(tmp_path / "path-retention.sqlite")
     try:

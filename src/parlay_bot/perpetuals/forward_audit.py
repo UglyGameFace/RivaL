@@ -2005,8 +2005,14 @@ class ForwardAccuracyMonitor:
         return issued, settled
 
     def recent_issued(self, *, asset: str, limit: int = 3) -> list[dict]:
-        """Read actual immutable forecast rows; never synthesize predictions."""
-        if asset not in ASSETS or not 1 <= limit <= 8:
+        """Read actual immutable forecast rows; never synthesize predictions.
+
+        Rows are interleaved across venues (newest first within each
+        venue): a plain newest-first read lets whichever venue issued
+        most recently fill every slot, so other venues' predictions —
+        including the settled ones — went unseen (B6).
+        """
+        if asset not in ASSETS or not 1 <= limit <= 12:
             raise ValueError("invalid recent prediction request")
         self.initialize()
         with self.store.connect() as conn:
@@ -2017,9 +2023,17 @@ class ForwardAccuracyMonitor:
                    FROM perp_forward_audit
                    WHERE asset=? AND model_version=?
                    ORDER BY issued_at DESC LIMIT ?""",
-                (asset, MODEL, limit),
+                (asset, MODEL, limit * 4),
             ).fetchall()
-        return [dict(row) for row in records]
+        by_venue: dict[str, list[dict]] = {}
+        for row in records:
+            by_venue.setdefault(str(row["venue"]), []).append(dict(row))
+        interleaved: list[dict] = []
+        while len(interleaved) < limit and any(by_venue.values()):
+            for rows in by_venue.values():
+                if rows and len(interleaved) < limit:
+                    interleaved.append(rows.pop(0))
+        return interleaved
 
     def regime_summary(
         self, *, asset: str, horizon_minutes: int,

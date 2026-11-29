@@ -930,10 +930,27 @@ class RivalDiscordClient(discord.Client):
                     content="⛔ Enter the provider's exact league ID."
                 )
                 return
+            # Resolve against the leagues actually stored for this
+            # sport (case-insensitively) so a picked or typed league
+            # reaches the evidence screen with its stored ID intact;
+            # unknown leagues keep the old upper-case behaviour and
+            # fail closed on the evidence screen itself.
+            league_id = league.strip().upper()
+            try:
+                known = await asyncio.to_thread(
+                    self.sports_results.leagues_with_counts, sport=sport.value,
+                )
+                league_id = next(
+                    (lid for _s, lid, _g in known
+                     if lid.upper() == league_id),
+                    league_id,
+                )
+            except Exception:  # noqa: BLE001 - resolution is best-effort
+                _LOG.exception("RivaL sports league resolution unavailable")
             try:
                 result = await asyncio.to_thread(
                     self.sports_results.evaluate,
-                    sport=sport.value, league=league.strip().upper(),
+                    sport=sport.value, league=league_id,
                 )
                 embed = discord.Embed(
                     title=f"RivaL • {sport.value.title()} • {result.league}",
@@ -946,7 +963,7 @@ class RivalDiscordClient(discord.Client):
                 )
                 review = await asyncio.to_thread(
                     self.sports_results.promotion_status,
-                    sport=sport.value, league=league.strip().upper(),
+                    sport=sport.value, league=league_id,
                 )
                 embed.add_field(
                     name="Verified finalized games",
@@ -1162,6 +1179,38 @@ class RivalDiscordClient(discord.Client):
                 ),
             )
 
+        async def league_id_autocomplete(
+            interaction: discord.Interaction, current: str,
+        ) -> list[app_commands.Choice[str]]:
+            """Offer only leagues with collected results (B1).
+
+            The league option used to be bare free text: the documented
+            examples could be rejected by Discord or silently match no
+            stored league, so the Model evidence screen was unreachable.
+            Choices now come from rival_sport_results itself, with the
+            finalized-game count, for the sport already picked.
+            """
+            if self.sports_results is None:
+                return []
+            sport = getattr(interaction.namespace, "sport", None)
+            sport = getattr(sport, "value", sport)
+            try:
+                rows = await asyncio.to_thread(
+                    self.sports_results.leagues_with_counts,
+                    sport=str(sport) if sport else None,
+                )
+            except Exception:  # noqa: BLE001 - autocomplete must not error
+                _LOG.exception("RivaL sports league autocomplete unavailable")
+                return []
+            needle = current.strip().lower()
+            return [
+                app_commands.Choice(
+                    name=f"{league} · {games} finalized games", value=league,
+                )
+                for _sport, league, games in rows
+                if not needle or needle in league.lower()
+            ][:25]
+
         @tools_group.command(
             name="sports",
             description="Sports feed coverage, provider leagues, or scored model evidence.",
@@ -1169,8 +1218,9 @@ class RivalDiscordClient(discord.Client):
         @app_commands.describe(
             view="What to show (default: sports present in fresh odds feeds)",
             sport="Model evidence only: soccer or basketball",
-            league="Model evidence only: exact provider league ID, such as EPL or NBA",
+            league="Model evidence only: pick a league with collected results",
         )
+        @app_commands.autocomplete(league=league_id_autocomplete)
         @app_commands.choices(
             view=[
                 app_commands.Choice(name="Fresh odds feeds (default)", value="feeds"),
@@ -1194,7 +1244,8 @@ class RivalDiscordClient(discord.Client):
             elif choice == "proof":
                 if sport is None or not league:
                     await interaction.response.send_message(
-                        "Model evidence needs both `sport` and `league` (for example EPL or NBA).",
+                        "Model evidence needs both `sport` and `league` — "
+                        "pick the league from the list of collected leagues.",
                         ephemeral=True,
                     )
                     return

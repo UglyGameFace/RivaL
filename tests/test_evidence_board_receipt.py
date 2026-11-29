@@ -784,10 +784,10 @@ class ReceiptTests(unittest.TestCase):
             report.assert_called_once_with("jwt", "coalesced", None)
 
     def test_schedule_and_dispatch_runs_never_coalesce(self) -> None:
-        # Schedule runs are the cadence backbone and workflow_dispatch is
-        # the keepalive: both always collect, even when a fresh receipt
-        # stands. The freshness check is forced True here so only the
-        # event gate can save the run from coalescing.
+        # Schedule runs are the cadence backbone and workflow_dispatch /
+        # repository_dispatch are the keepalive: they always collect, even
+        # when a fresh receipt stands. The freshness check is forced True
+        # here so only the event gate can save the run from coalescing.
         import evidence_board_receipt as receipt_module
 
         seen: dict = {}
@@ -796,7 +796,7 @@ class ReceiptTests(unittest.TestCase):
             seen["payload"] = payload
             return {"status": "accepted"}
 
-        for event in ("schedule", "workflow_dispatch"):
+        for event in ("schedule", "workflow_dispatch", "repository_dispatch"):
             with self.subTest(event=event), \
                     patch.dict(os.environ, {
                         "GITHUB_EVENT_NAME": event,

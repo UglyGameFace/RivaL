@@ -252,7 +252,8 @@ def test_boosted_readiness_engine_and_costs_cards_answer_first():
     })
     assert ready.field_value().split("\n")[0] == (
         "Not yet — 3 of 9 exchanges can predict.")
-    assert "Needs 150 live bars; longest streak is 130." in ready.field_value()
+    assert ("Needs 150 live bars; the longest streak on any "
+            "exchange is 130.") in ready.field_value()
     running = engine_card(state="running", age_minutes=3, issued=20,
                           settled=18, raw="math OK · settlement OK")
     assert running.field_value().split("\n")[0] == "Yes — the learning loop is running."

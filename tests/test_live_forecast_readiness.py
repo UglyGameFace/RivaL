@@ -136,9 +136,14 @@ async def test_live_accuracy_screen_explains_shortage_in_actual_database(tmp_pat
             x.value for x in embed.fields
             if x.name == "Mathematical forecast readiness · LIVE"
         )
-        assert "0/2" in readiness
-        assert "**25** candles (needs 65)" in readiness
-        assert "Stale/blocked" in readiness
+        # Phase 2 / B3: this screen is the venue detail view, so the
+        # headline is the selected exchange's own record (25 bars, not
+        # the cross-exchange best); aggregates survive only in the
+        # explicitly labeled across-exchanges line.
+        assert "Not yet — hyperliquid cannot predict yet." in readiness
+        assert "Its live streak: **25** candles (needs 65)" in readiness
+        assert "Across all exchanges (not this exchange): **0/2**" in readiness
+        assert "stale/blocked **1**" in readiness
         assert "No betting permission implied" in readiness
     finally:
         if view is not None:

@@ -314,6 +314,97 @@ def test_batched_settlement_writes_the_same_scores_as_per_row(learning_store):
         assert row["baseline_brier"] == pytest.approx(.25, abs=1e-12)
 
 
+def _issue_probe(comp, conn, *, venue, asset, horizon):
+    """One pooled challenger call through the real issuance path."""
+    now = datetime(2026, 11, 28, 12, tzinfo=UTC)
+    opened = now - timedelta(minutes=5)
+    return comp.issue(
+        conn, samples=[], features=(0.25,) * 10, now=now,
+        venue=venue, contract=asset, quote="USDC", asset=asset,
+        horizon=horizon, reference_opened_at=opened,
+        target_opened_at=opened + timedelta(minutes=horizon),
+        issued_at=now - timedelta(seconds=20),
+        incumbent_up=0.6, baseline_up=0.45,
+        challengers=({"family": "pooled_probe", "probability": 0.55,
+                      "training_rows": 10, "model_sha256": "a" * 64},),
+        prepared={"predictions": {}, "training_count": 0,
+                  "fingerprint": "0" * 64},
+    )
+
+
+def _shadow_count(hot):
+    with hot.connect() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) AS n FROM rival_model_shadow_forecasts"
+        ).fetchone()["n"]
+
+
+@pytest.mark.parametrize("asset,horizon", [
+    ("XRP", 5), ("XRP", 15), ("XRP", 60), ("SOL", 60),
+])
+def test_pruned_dydx_cells_issue_no_shadow_forecasts(learning_store, asset, horizon):
+    """Owner-approved prune (Bucket C audit P1/P2): dYdX XRP at every
+    horizon and dYdX SOL 60m cannot produce verdict-grade evidence
+    (void shares 80.4-91.2% and 51.6%), so challengers issue nothing."""
+    hot = learning_store
+    ForwardAccuracyMonitor(PerpetualMarketStore(hot)).initialize()
+    comp = ShadowModelCompetition(hot)
+    comp.initialize()
+    with hot.connect() as conn:
+        assert _issue_probe(comp, conn, venue="dydx", asset=asset,
+                            horizon=horizon) == 0
+    assert _shadow_count(hot) == 0
+
+
+@pytest.mark.parametrize("venue,asset,horizon", [
+    ("dydx", "SOL", 5), ("dydx", "SOL", 15),
+    ("dydx", "BTC", 5), ("dydx", "BTC", 60), ("dydx", "ETH", 15),
+    ("hyperliquid", "XRP", 60), ("hyperliquid", "SOL", 60),
+])
+def test_unpruned_cells_still_issue_shadow_forecasts(
+        learning_store, venue, asset, horizon):
+    """The prune is cell-exact: dYdX SOL 5m/15m, dYdX BTC/ETH, and the
+    same assets on other venues keep issuing challenger rows."""
+    hot = learning_store
+    ForwardAccuracyMonitor(PerpetualMarketStore(hot)).initialize()
+    comp = ShadowModelCompetition(hot)
+    comp.initialize()
+    with hot.connect() as conn:
+        assert _issue_probe(comp, conn, venue=venue, asset=asset,
+                            horizon=horizon) == 1
+    assert _shadow_count(hot) == 1
+
+
+def test_pruned_cell_leaves_the_incumbent_row_untouched(learning_store):
+    """Shadow issuance runs inside the incumbent's transaction; a pruned
+    cell must skip only the shadow rows, never the incumbent's own row."""
+    hot = learning_store
+    ForwardAccuracyMonitor(PerpetualMarketStore(hot)).initialize()
+    comp = ShadowModelCompetition(hot)
+    comp.initialize()
+    now = datetime(2026, 11, 28, 12, tzinfo=UTC)
+    opened = now - timedelta(minutes=5)
+    target = opened + timedelta(minutes=60)
+    issued = now - timedelta(seconds=20)
+    with hot.connect() as conn:
+        conn.execute(
+            """INSERT INTO perp_forward_audit (
+               venue,contract,quote,asset,horizon_minutes,model_version,
+               reference_opened_at,reference_close,issued_at,target_opened_at,
+               probability_up,baseline_up,training_evaluated)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            ("dydx", "XRP", "USDC", "XRP", 60, MODEL, opened.isoformat(),
+             100., issued.isoformat(), target.isoformat(), .6, .45, 100),
+        )
+        assert _issue_probe(comp, conn, venue="dydx", asset="XRP",
+                            horizon=60) == 0
+        incumbents = conn.execute(
+            "SELECT COUNT(*) AS n FROM perp_forward_audit WHERE venue='dydx'"
+        ).fetchone()["n"]
+    assert incumbents == 1
+    assert _shadow_count(hot) == 0
+
+
 def test_a_row_issued_seconds_after_its_incumbent_is_still_graded(learning_store):
     """Nov 11: cross-exchange rows are issued after the per-stream loop, so
     their issued_at is a few seconds after the incumbent's. They must grade

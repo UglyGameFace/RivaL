@@ -33,6 +33,23 @@ CHALLENGER_PREFIXES = ("boosted_", "historical_", "pooled_", "flow_", "calib_",
                        "volcal_", "xmarket_")
 MIN_TRAIN = 80
 MAX_TRAIN = 480
+# Owner-approved challenger issuance prune (Bucket C audit P1/P2,
+# 2026-11-28): these dYdX cells cannot produce verdict-grade evidence —
+# 7-day void shares of 80.4-91.2% for XRP at every horizon and 51.6%
+# for SOL 60m — so no challenger/shadow rows are issued for them.
+# The incumbent/live model is untouched, existing rows stay, and
+# dYdX SOL 5m/15m keep issuing. Keys are (venue, asset); values are
+# the pruned horizon minutes. Re-enabling a cell is removing it here.
+PRUNED_SHADOW_CELLS = {
+    ("dydx", "XRP"): frozenset((5, 15, 60)),
+    ("dydx", "SOL"): frozenset((60,)),
+}
+
+
+def shadow_issuance_pruned(venue, asset, horizon) -> bool:
+    """True when challenger/shadow issuance is stopped for this cell."""
+    horizons = PRUNED_SHADOW_CELLS.get((str(venue).lower(), str(asset).upper()))
+    return horizons is not None and int(horizon) in horizons
 SETTLE_BATCH = 240
 # Rows per set-based UPDATE: 6 key columns each, 600 + 8 parameters (SQLite allows 999).
 SETTLE_UPDATE_CHUNK = 100
@@ -303,6 +320,11 @@ class ShadowModelCompetition:
         Pass ``stopped`` (this stream's early-stopped families, from one
         per-cycle read) to skip the per-call lookup.
         """
+        # Pruned cells (PRUNED_SHADOW_CELLS) issue no challenger rows.
+        # This runs inside the incumbent's transaction; returning here
+        # leaves the incumbent's own insert untouched.
+        if shadow_issuance_pruned(venue, asset, horizon):
+            return 0
         if prepared is None:
             prepared = self.prepare(samples, features, now=now)
         predictions = dict(prepared["predictions"])

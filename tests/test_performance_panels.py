@@ -35,18 +35,24 @@ def _text(embeds):
     return "\n".join(str(e.to_dict()) for e in embeds)
 
 
-def test_mobile_overview_is_compact_and_shows_xmarket_outside_the_selected_scope():
+def test_mobile_overview_is_compact_and_xmarket_lives_on_models_only():
+    # Menu untangle Phase 1: the XMarket block has ONE home — the
+    # Models view. The Overview no longer repeats it.
     embeds = _build()
     assert len(embeds) == 1 and len(embeds[0]) < 2200
     text = _text(embeds)
     assert "Main model: behind the base-rate forecast" in text
     assert "Polymarket · last 7 days" in text
-    assert "5m** — no qualifying fit" in text
-    assert "15m** — shadowing · 26 issued / 12 graded" in text
-    assert "60m** — shadowing · 10 issued / 0 graded" in text
-    assert "Qualified imports are on **15m/60m**" in text
+    assert "XMarket" not in text
     assert "```" not in text and "Model Lab" not in text
     assert "Getting more accurate?" not in text
+    models = _text(_build("models"))
+    assert "5m** — no qualifying fit" in models
+    assert "15m** — shadowing · 26 issued / 12 graded" in models
+    assert "60m** — shadowing · 10 issued / 0 graded" in models
+    assert "Qualified imports are on **15m/60m**" in models
+    health = _text(_build("health"))
+    assert "XMarket" not in health
 
 
 def test_market_tabs_keep_baselines_and_data_separate():
@@ -120,7 +126,12 @@ def test_models_show_a_new_xmarket_before_hourly_comparison_catches_up():
 def test_full_evidence_remains_available_and_keeps_discord_limits():
     embeds = _build("details")
     assert len(embeds) == 3
-    assert "Scoreboard" in _text(embeds) and "XMarket activity" in _text(embeds)
+    assert "Scoreboard" in _text(embeds)
+    # Phase 1 dedup: Full evidence no longer repeats the XMarket
+    # block, the trial table or the contest table.
+    text = _text(embeds)
+    assert "XMarket activity" not in text and "XMarket lifecycle" not in text
+    assert "🎲 Polymarket contest" not in text
     assert sum(map(len, embeds)) <= 5900
     assert all(len(f.value) <= 1024 for e in embeds for f in e.fields)
 
@@ -144,9 +155,11 @@ def test_overview_withholds_accuracy_when_graded_counts_contradict_scored_counts
 
 
 def test_failed_or_stale_xmarket_reads_cannot_turn_into_no_models():
-    failed = _text(_build(xmarket=RuntimeError("private data must not leak")))
+    # The XMarket block's one home is the Models view, so the failure
+    # and stale states surface there.
+    failed = _text(_build("models", xmarket=RuntimeError("private data must not leak")))
     assert "lifecycle unavailable" in failed and "private data must not leak" not in failed
-    stale = _text(_build(_stale={"xmarket":timedelta(minutes=7)}))
+    stale = _text(_build("models", _stale={"xmarket":timedelta(minutes=7)}))
     assert "OLD COPY" in stale and "not live" in stale
 
 

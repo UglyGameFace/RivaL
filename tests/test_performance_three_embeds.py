@@ -129,11 +129,16 @@ def _embeds():
 
 
 def test_three_embeds_carry_every_number_from_the_old_card():
+    # Menu untangle Phase 1: Full evidence no longer regenerates the
+    # trial table or the contest table — each has ONE home (Models /
+    # Polymarket views). What Full evidence still carries: the main
+    # model's numbers, the leaders/lab summaries, the stopped trial
+    # record and the health text.
     embeds = _embeds()
     assert len(embeds) == 3
     assert embeds[0].title == "📊 Bitcoin · 5-min · Bot performance"
-    assert embeds[1].title == "🧪 Test models here (8) — Bitcoin · 5-min"
-    assert embeds[2].title == "🎲 Polymarket contest"
+    assert embeds[1].title == "🧪 Test models — Bitcoin · 5-min"
+    assert embeds[2].title == "⚙️ Running and learning"
     assert "Research only" in embeds[2].footer.text
     assert "Per-model detail: Detailed Research" in embeds[2].footer.text
     fields = _all_fields(embeds)
@@ -163,21 +168,16 @@ def test_three_embeds_carry_every_number_from_the_old_card():
         assert row in conditions
     assert "Best in **turbulent** markets" in conditions
 
-    # Embed 2: every trial row, grouped under plain headings.
-    trials = fields["🧪 Test models here (8)"]
-    for name in ("6-year", "Calibrated", "Fast trend", "Trend learn", "Trend-only",
-                 "Cross-all", "Naive Bayes", "Nearest-21"):
-        assert name in trials
-    for heading in ("▲ Ahead of the main model", "= Level with the main model",
-                    "⏳ Too early to judge", "▼ Behind the main model"):
-        assert heading in trials
-    assert ("Closest on current evidence: **6-year** (ahead on 1 of 6 exchanges, "
-            "positive aggregate after-fee comparison). Still needs 13 more days; "
-            "then all promotion checks must pass.") in embeds[1].description
-    how = fields["How to read this table"]
-    assert "Day = days of results" in how and "Res = graded results" in how
-    assert "vol = volatility" in how and "learning speed, not accuracy" in how
-    assert "All markets: 115 active trial comparisons · 0 qualified · 102 early-stop records" in how
+    # Embed 2: NO trial table and NO proving tier — the live table's
+    # one home is the Models view. With no stopped rows in this
+    # fixture there is no stopped record either; the description
+    # points at the table's home.
+    assert "🧪 Test models here (8)" not in fields
+    assert "How to read this table" not in fields
+    assert "🔬 Proving — not qualified" not in fields
+    assert "🧪 Stopped trial record" not in fields
+    assert embeds[1].description == ("Live comparisons are on the Models view — "
+                                     "one table, one home.")
     best = fields["🏆 Best model per timeframe (BTC)"]
     assert "**5m** · **Trend learn** +7.1 edge · 140 results over 3 days, not proven yet" in best
     assert "**15m** · **6-year** +8.0 edge · 696 results over 8 days, not proven yet" in best
@@ -195,13 +195,9 @@ def test_three_embeds_carry_every_number_from_the_old_card():
     assert "**Design unavailable** on 15-min (early, not proven)" in lab
     assert "Lab 2e87c2" not in lab
 
-    # Embed 3: the contest verdict, all six rows, then health.
-    contest = fields["🎲 Polymarket contest"]
-    assert contest.startswith("▼ **All 6 are behind Polymarket's own odds.**")
-    for name in ("Order book", "Pooled 5ee9", "Formula", "Pressure", "Jump model",
-                 "Odds-lag"):
-        assert name in contest
-    assert "To qualify: 300 contracts and a statistical pass" in contest
+    # Embed 3: health only — the contest table's one home is the
+    # Polymarket view.
+    assert "🎲 Polymarket contest" not in fields
     health = fields["⚙️ Running and learning"]
     assert "✅ grading/review just now" in health and "✅ predictions just now" in health
     assert "✅ 1/1 exchanges live" in health
@@ -230,15 +226,24 @@ def test_three_embeds_fit_discord_limits_with_no_mid_word_cut():
 
 def test_a_stale_trials_read_marks_only_the_trials_embed():
     reports = _reports()
+    # One stopped row (issuance off, so absent from the live board):
+    # Full evidence's stopped record is the trials-sourced field now.
+    stopped = _row("Stopped one", 2, 90, -.001, calls=90, right=40,
+                   family="stopped_family")
+    reports["trials"] = {**reports["trials"],
+                         "all_rows": [*reports["trials"]["rows"], stopped]}
     reports["_stale"] = {"trials": timedelta(minutes=30)}
     embeds = home_module.performance_embeds("BTC", 5, reports, now=NOW,
                                             venues=("hyperliquid",))
     assert embeds[0].description.startswith("**⚠️ NOT ALL LIVE")
     assert not any(f.name.endswith("⏳ OLD COPY") for f in embeds[0].fields)
     trials_field = next(f for f in embeds[1].fields
-                        if f.name.startswith("🧪 Test models here"))
+                        if f.name.startswith("🧪 Stopped trial record"))
     assert trials_field.name.endswith("⏳ OLD COPY")
     assert trials_field.value.startswith("**⏳ Old copy from 30 min ago, not live.**")
+    assert "Stopped one" in trials_field.value
+    # The live rows are NOT repeated here — their one home is Models.
+    assert "Nearest-21" not in trials_field.value
     assert not any(f.name.endswith("OLD COPY") for f in embeds[2].fields)
 
 

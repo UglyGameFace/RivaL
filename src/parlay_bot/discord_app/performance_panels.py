@@ -154,8 +154,9 @@ def build(coin, horizon, reports, *, section, now, venues=(), details_renderer):
         embeds = details_renderer(coin, horizon, reports, now=now, venues=venues)
         record = reports.get("xmarket")
         if isinstance(record, dict) and record.get("status") == "recorded":
-            _add_field(embeds[1], reports.get("_stale") or {}, "XMarket activity · all timeframes",
-                       xmarket_summary(record, horizon=horizon), ("xmarket",))
+            # Menu untangle Phase 1: the XMarket block has ONE home (the
+            # Models view). Full evidence no longer repeats it; the trim
+            # loop below still guards the message size.
             for prefix in ("🏆 Best model", "🧬 Model Lab", "🎲 Polymarket contest"):
                 if sum(len(e) for e in embeds) <= 5900:
                     break
@@ -188,7 +189,6 @@ def build(coin, horizon, reports, *, section, now, venues=(), details_renderer):
         field("Polymarket · last 7 days",
               poly_summary(reports) + "\n" + after_fee_line(reports),
               "polymarket")
-        field(f"XMarket · {coin}", xmarket_summary(reports.get("xmarket"), horizon=horizon), "xmarket")
         board = reports.get("trials")
         if isinstance(board, dict):
             rows = board.get("rows") or []
@@ -249,9 +249,8 @@ def build(coin, horizon, reports, *, section, now, venues=(), details_renderer):
     else:
         embed.description = "Operational activity and baseline evidence are different checks."
         field("Running and baseline checks", _health_text(coin, horizon, reports, now, venues), "benefit")
-        field("XMarket lifecycle", xmarket_summary(reports.get("xmarket"), horizon=horizon), "xmarket")
     if stale:
         embed.description = "⚠️ Sections marked OLD COPY are cached after a failed read.\n" + embed.description
     embed.timestamp = now.astimezone(UTC)
-    embed.set_footer(text=f"{RESEARCH_FOOTER} · Snapshot — Refresh checks again · Full evidence keeps the detailed tables")
+    embed.set_footer(text=f"{RESEARCH_FOOTER} · Snapshot — Refresh checks again")
     return [embed]

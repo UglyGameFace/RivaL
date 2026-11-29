@@ -15,6 +15,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from parlay_bot.config import Settings
+from parlay_bot.perpetuals.xmarket_model import record_inner_gate_run
 from parlay_bot.research.archive_training import _git_sha, load_frames_manifests
 from parlay_bot.research.publish import _drive
 from parlay_bot.research.xmarket_history import read_verified_inputs_only
@@ -25,6 +26,7 @@ from parlay_bot.research.xmarket_training import (
     train_run,
     validate,
 )
+from parlay_bot.storage.hot import PostgresHotStore
 
 OKX_SOURCE = "okx-v5-public-history-5m-v1"
 INNER_MIN_DAYS = 7
@@ -95,6 +97,8 @@ def evaluate(*, asset: str, manifests: Path, as_of: date,
             result["scopes"].append({
                 "horizon_minutes": horizon, "status": "source_blocked",
                 "inner_eval_days": None, "missing_inner_days": None,
+                "inner_eval_targets": None, "inner_fit_rows": None,
+                "inner_gate_passed": False,
                 "offline_gate_passed": False, "published": False,
             })
         return result
@@ -118,14 +122,20 @@ def evaluate(*, asset: str, manifests: Path, as_of: date,
         days, targets, fit_rows = (fold.get(k) for k in (
             "eval_days", "eval_targets", "fit_rows",
         ))
+        # The inner gate itself: the measured fold triple against the
+        # frozen minimums. Emitted in full (fit_rows included) so the
+        # stored record carries the exact numbers the gate judged.
+        gate_passed = bool(
+            type(days) is int and days >= INNER_MIN_DAYS
+            and type(targets) is int and targets >= INNER_MIN_TARGETS
+            and type(fit_rows) is int and fit_rows >= INNER_MIN_FIT_ROWS
+        )
         measured = bool(
             report.get("training_status") == "research_only"
             and ablation.get("status") == "measured_train_only"
             and ablation.get("can_publish_model") is False
             and ablation.get("uses_outer_validation_or_test") is False
-            and type(days) is int and days >= INNER_MIN_DAYS
-            and type(targets) is int and targets >= INNER_MIN_TARGETS
-            and type(fit_rows) is int and fit_rows >= INNER_MIN_FIT_ROWS
+            and gate_passed
         )
         scope = {
             "horizon_minutes": horizon,
@@ -134,6 +144,8 @@ def evaluate(*, asset: str, manifests: Path, as_of: date,
             "missing_inner_days": max(0, INNER_MIN_DAYS - days)
                                   if type(days) is int else None,
             "inner_eval_targets": targets if type(targets) is int else None,
+            "inner_fit_rows": fit_rows if type(fit_rows) is int else None,
+            "inner_gate_passed": gate_passed,
             "offline_gate_passed": False, "published": False,
         }
         result["scopes"].append(scope)
@@ -178,6 +190,28 @@ def evaluate(*, asset: str, manifests: Path, as_of: date,
     return result
 
 
+def _record_inner_gates(result: dict) -> bool:
+    """Mirror one run's inner-gate record into the database when configured.
+
+    The JSON report stays the run's primary output. On a host with the
+    production database configured, one row per scope lands in
+    rival_xmarket_inner_gates so inner-gate progress is trackable from
+    the record for every scope, fitted or not (Bucket C audit,
+    2026-11-28, Section 5). Never raises and never changes the run's
+    outcome: the returned flag is printed in the run's own output, so
+    a storage gap is visible rather than silent.
+    """
+    try:
+        url = Settings().rival_database_url
+        if url is None:
+            return False
+        store = PostgresHotStore(url.get_secret_value())
+        written = record_inner_gate_run(store, result)
+        return written == len(result.get("scopes") or ())
+    except Exception:  # noqa: BLE001 - report already produced; flag says so
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Guarded XMarket native-to-model lifecycle")
     parser.add_argument("--asset", choices=("BTC", "ETH", "SOL", "XRP"), required=True)
@@ -203,6 +237,7 @@ def main(argv: list[str] | None = None) -> int:
         failed = True
     else:
         failed = False
+        result["inner_gates_recorded"] = _record_inner_gates(result)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, sort_keys=True, indent=2) + "\n",
                         encoding="utf-8")

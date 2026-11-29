@@ -1335,9 +1335,11 @@ def _trials_sections(reports: dict, *, full: bool = False) -> dict:
 
     Keys: name (field name), leader (closest-to-passing line), table (the
     grouped code block), missing (the partial-read note, attached to the
-    table), how_to_read (definitions + all-markets line), count (rows, or
-    None when the read itself is unavailable). ``_trials_text`` joins them
-    exactly as the single-embed page did.
+    table), how_to_read (definitions + all-markets line), proving (the
+    proving tier: live challengers' records as progress toward the
+    qualification floors, labeled PROVING — not qualified), count (rows,
+    or None when the read itself is unavailable). ``_trials_text`` joins
+    them exactly as the single-embed page did.
 
     The section board (full=False) lists live contenders only and counts
     the retired/early-stopped rows it hides in one summary line; Full
@@ -1347,16 +1349,25 @@ def _trials_sections(reports: dict, *, full: bool = False) -> dict:
     """
     from parlay_bot.discord_app import trial_board
 
+    proving_head = ("🔬 **PROVING — not qualified**\n"
+                    f"-# To qualify: {trial_board.MIN_RESULTS}+ graded outcomes, "
+                    f"{trial_board.MIN_DAYS}+ days, 80%+ quote coverage, and positive "
+                    "after-cost performance. Until then a model is proving, "
+                    "not qualified.")
     board = reports.get("trials")
     if "trials" not in reports:
         return {"name": "🧪 Test models",
                 "leader": "Trial results aren't available on this server.",
-                "table": "", "missing": "", "how_to_read": "", "count": None}
+                "table": "", "missing": "", "how_to_read": "", "proving": "",
+                "count": None}
     if not isinstance(board, dict) or board.get("unavailable"):
         return {"name": "🧪 Test models",
                 "leader": ("⚠️ Couldn't load the trial table right now. Press Refresh; "
                            "this is a slow read, not missing results."),
-                "table": "", "missing": "", "how_to_read": "", "count": None}
+                "table": "", "missing": "", "how_to_read": "",
+                "proving": (proving_head + "\n⚠️ Couldn't load the proving "
+                            "record right now."),
+                "count": None}
     if full:
         rows = board.get("all_rows")
         if rows is None:
@@ -1386,6 +1397,9 @@ def _trials_sections(reports: dict, *, full: bool = False) -> dict:
                 "how_to_read": (f"-# All markets: {trials_n} stopped trial "
                                 f"comparison(s) on record · {passed_n} qualified · "
                                 f"{int(board.get('stops') or 0)} early-stop records"),
+                "proving": (proving_head + "\n⏸ Test models are paused — "
+                            "nothing is accruing new results, so nothing "
+                            "is proving."),
                 "count": 0}
     # A stop is recorded per model/exchange/contract, not necessarily one
     # globally retired model. Distinguish live comparisons from those records.
@@ -1403,7 +1417,10 @@ def _trials_sections(reports: dict, *, full: bool = False) -> dict:
                     if hidden else "")
         return {"name": "🧪 Test models here (0)",
                 "leader": "No active scored model comparisons here." + inactive,
-                "table": "", "missing": "", "how_to_read": all_markets, "count": 0}
+                "table": "", "missing": "", "how_to_read": all_markets,
+                "proving": (proving_head + "\nNo model is on trial here "
+                            "right now, so nothing is proving."),
+                "count": 0}
     from parlay_bot.discord_app.data_dashboard import VENUE_NAMES
 
     venues = [VENUE_NAMES.get(v, v) for v in board.get("venues") or ()]
@@ -1424,10 +1441,23 @@ def _trials_sections(reports: dict, *, full: bool = False) -> dict:
                    + (f"\n-# {hidden} retired or early-stopped design(s) hidden from "
                       "this active table — full record in Full evidence."
                       if hidden else ""))
+    # The proving tier always reads the LIVE contenders (issuance on, not
+    # cut), in both section and Full modes: a frozen record is not proving,
+    # however complete the Full table below it looks.
+    live = board.get("rows") or []
+    contenders = [r for r in live if not r.passed]
+    if contenders:
+        proving = proving_head + "\n" + trial_board.proving_table(contenders)
+    elif live:
+        proving = proving_head + "\nEvery live test model here has qualified."
+    else:
+        proving = (proving_head + "\n⏸ Nothing is proving right now — no "
+                   "live trial is accruing new results.")
     return {"name": f"🧪 Test models here ({len(rows)})",
             "leader": trial_board.leader_line(rows),
             "table": trial_board.table(rows),
-            "missing": missing, "how_to_read": how_to_read, "count": len(rows)}
+            "missing": missing, "how_to_read": how_to_read,
+            "proving": proving, "count": len(rows)}
 
 
 def _trials_text(reports: dict) -> tuple[str, str]:
@@ -1440,6 +1470,8 @@ def _trials_text(reports: dict) -> tuple[str, str]:
         return sections["name"], body
     body = (sections["table"] + sections["leader"] + sections["missing"] + "\n"
             + sections["how_to_read"])
+    if sections.get("proving"):
+        body += "\n" + sections["proving"]
     return sections["name"], body
 
 
@@ -1681,6 +1713,9 @@ def performance_embeds(coin: str, horizon: int, reports: dict, *, now: datetime,
                    trials["table"] + trials["missing"], ("trials",))
         _add_field(second, stale, "How to read this table", trials["how_to_read"],
                    ("trials",))
+        if trials["proving"]:
+            _add_field(second, stale, "🔬 Proving — not qualified",
+                       trials["proving"], ("trials",))
     elif trials["how_to_read"]:
         second.description = f"{trials['leader']}\n{trials['how_to_read']}"
     leaders, lab = _best_sections(reports)

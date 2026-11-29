@@ -281,6 +281,37 @@ def table(rows: list[TrialRow]) -> str:
     return text
 
 
+def proving_table(rows: list[TrialRow]) -> str:
+    """The proving tier: each live challenger's prospective record as
+    progress toward the qualification floors — graded results out of
+    MIN_RESULTS, days out of MIN_DAYS, and the paired edge over the main
+    model. A qualified row is not proving and never appears here; under
+    TOO_FEW results the edge reads "few", never a number. Empty when no
+    live challenger is left proving."""
+    contenders = [r for r in rows if not r.passed]
+    items = []
+    for row in contenders[:MAX_ROWS]:
+        res = f"{_tiny_count(row.results)}/{MIN_RESULTS}"
+        day = f"{min(row.days, 99)}/{MIN_DAYS}"
+        edge = _pts(row.gain) if row.results >= TOO_FEW else "few"
+        metrics = f"{res:>8} {day:>5} {edge:>5}"
+        name = row.name if row.family.startswith("lab_") else row.name[:11]
+        if len(name) <= 11:
+            line = f"{name:<11} {metrics}"
+        else:
+            line = "\n".join((*textwrap.wrap(name, width=PHONE_WIDTH,
+                                             break_long_words=False),
+                              f"{'':11} {metrics}"))
+        items.append((row.status, line))
+    if not items:
+        return ""
+    text = grouped(f"{'Model':<11} {'Res/' + str(MIN_RESULTS):>8} "
+                   f"{'Day':>5} {'Edge':>5}", items)
+    if len(contenders) > MAX_ROWS:
+        text = text[:-4] + f"\n… and {len(contenders) - MAX_ROWS} more\n```\n"
+    return text
+
+
 def best(rows: list[TrialRow]) -> TrialRow | None:
     """The top model here: a passed one first, else the biggest edge among
     those ahead of the main model, discounted for few results (an edge on

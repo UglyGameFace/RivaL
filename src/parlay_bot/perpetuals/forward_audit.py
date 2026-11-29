@@ -338,6 +338,31 @@ def _boosted_families(conn, asset: str, now: datetime) -> list[str] | None:
     return sorted(names)
 
 
+def _boosted_families_from_shadow(conn, asset: str, cutoff: str) -> list[str]:
+    """Boosted families with actual shadow rows inside the window.
+
+    Fallback for ``_boosted_families``: promotion evidence only covers
+    venues with an on-host quote observer, so a boosted family issuing
+    anywhere else (dYdX) is invisible to it while its rows fill the
+    shadow table — the production history screen then reported "0
+    forecasts" for live families. Bounded per horizon so the
+    (asset, horizon, family, issued_at) index serves the prefix range
+    instead of scanning the coin's whole table.
+    """
+    names: set[str] = set()
+    for horizon in HORIZONS:
+        try:
+            rows = conn.execute(
+                "SELECT DISTINCT family FROM rival_model_shadow_forecasts "
+                "WHERE asset=? AND horizon_minutes=? "
+                "AND family LIKE 'boosted_%' AND issued_at>=?",
+                (asset, horizon, cutoff)).fetchall()
+        except Exception:  # noqa: BLE001 - no shadow table yet
+            return []
+        names |= {str(row["family"]) for row in rows}
+    return sorted(names)
+
+
 def _ensure_lineage_features_column(conn, store) -> None:
     """Idempotently add the decision-time feature vector to lineage rows.
 
@@ -2115,6 +2140,13 @@ class ForwardAccuracyMonitor:
             # already lists every family the ledger saw in the same 30 days;
             # with exact names each timeframe is an index range read.
             families = _boosted_families(conn, asset, stamp)
+            if families is not None and not families:
+                # Promotion evidence ran but named no boosted family.
+                # That evidence never covers venues without an on-host
+                # quote observer, so families issuing only there would
+                # read as zero forecasts; discover them from their own
+                # shadow rows instead.
+                families = _boosted_families_from_shadow(conn, asset, cutoff)
             if families is None:
                 match, match_params = "s.family LIKE 'boosted_%'", ()
             else:

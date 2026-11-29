@@ -1109,8 +1109,8 @@ def _best_sections(reports: dict) -> tuple[str | None, str | None]:
                      else f"{top.results:,} results over {top.days} day"
                           f"{'s' if top.days != 1 else ''}, not proven yet")
             leaders.append(f"**{h}m** · **{top.name}** {trial_board._pts(top.gain)} edge · {proof}")
-    footnote = ("-# Edge = less error than the main model, in points. Proven = 21 days, "
-                "150 results and a win after fees.")
+    footnote = ("-# Edge vs main (error pts) = less error than the main model. "
+                "Proven = 21 days, 150 results and a win after fees.")
     lab_text = None
     if lab_busy:
         testing = sum(len(v["active"]) for v in lab.values())
@@ -1216,8 +1216,9 @@ def _calibration_sections(reports: dict) -> tuple[str, str]:
     conditions = "**Where it's right** (market calm vs wild when it called):\n"
     conditions += "```\n" + "\n".join(table) + "\n```\n"
     if best is not None and best[1] > 0:
-        conditions += (f"-# Best in **{best[0].lower()}** markets. Edge = less error than the "
-                       "base-rate forecast, in points. A lead here is a clue, not proof.")
+        conditions += (f"-# Best in **{best[0].lower()}** markets. Edge vs base rate "
+                       "(error pts) = less error than the base-rate forecast. "
+                       "A lead here is a clue, not proof.")
     else:
         conditions += "-# No market condition where it beats the base-rate forecast yet."
     return confidence, conditions
@@ -1432,8 +1433,8 @@ def _trials_sections(reports: dict, *, full: bool = False) -> dict:
                "its own." if board.get("partial") else "")
     how_to_read = (f"-# Scored on {where} (the hourly check rotates exchanges). Day = days of "
                    f"results, Res = graded results, Right = its up/down calls that came true "
-                   f"(last {trial_board.HIT_DAYS} days), Edge = less error than the main model "
-                   "in points (+ is better; \"few\" under 20 results). To replace it: "
+                   f"(last {trial_board.HIT_DAYS} days), Edge vs main (error pts) = less "
+                   "error than the main model (+ is better; \"few\" under 20 results). To replace it: "
                    f"{trial_board.MIN_DAYS} days, {trial_board.MIN_RESULTS} results and a win "
                    "after fees.\n-# Lab: vol = volatility; RSI/MACD includes Bollinger. "
                    "Slow/steady/fast/rapid = learning speed, not accuracy.\n"
@@ -1549,7 +1550,7 @@ def _contest_text(reports: dict) -> str | None:
     return (_contest_verdict(rows) + "\n"
             + (takeaway + "\n" if takeaway else "")
             + trial_board.contest_table(rows)
-            + "-# Edge = less error than Polymarket's own odds, in points. Fees = practice "
+            + "-# Edge vs market (error pts) = less error than Polymarket's own odds. Fees = practice "
             f"result per contract after Polymarket's fee. To qualify: "
             f"{trial_board.CONTEST_CONTRACTS} contracts and a statistical pass.")
 
@@ -1620,7 +1621,9 @@ def _health_text(coin: str, horizon: int, reports: dict, now: datetime,
                 if benefit.get("status") == "insufficient" and days < 7 else "")
         lines.append(f"**Baseline skill:** {reason} ({counted:,} {unit} over "
                      f"{days} day{'s' if days != 1 else ''}{need})")
-        lines.append("**Improvement over time:** not established by this baseline comparison.")
+        lines.append("**Improvement over time:** not measured by this check — it scores "
+                     "the current policy over 14 days and does not compare earlier "
+                     "against later results.")
     elif isinstance(benefit, TimeoutError):
         lines.append("**Baseline skill:** still calculating (a long check); "
                      "press Refresh in a minute")
@@ -2294,9 +2297,15 @@ class GuidedHome(discord.ui.View):
                         count = evidence["candidate_forward_resolved"]
                         candidate = evidence["candidate_brier"]
                         market_baseline = evidence["kalshi_quote_baseline_brier"]
+                        # The pooled cross-series number is demoted to a
+                        # footnote: pooling can never qualify anything
+                        # (approval is per series), so it must not sit in
+                        # the progress list as if it were a gate measure.
                         comparison = (
-                            f"Cross-series pooled Brier (NOT eligible): {candidate:.4f}; "
-                            f"pooled quote baseline: {market_baseline:.4f}"
+                            f"-# Cross-series pooled Brier (display only — pooled "
+                            f"numbers can never qualify a model; approval is per "
+                            f"series): {candidate:.4f}; pooled quote baseline: "
+                            f"{market_baseline:.4f}"
                             if candidate is not None and market_baseline is not None
                             else "No independent model-vs-Kalshi outcome comparison yet."
                         )
@@ -2308,9 +2317,9 @@ class GuidedHome(discord.ui.View):
                             f"Legacy summary-price settlements excluded: "
                             f"**{evidence['legacy_unverified_settlements']}**\n"
                             f"Book-backed forward outcomes: **{count}**\n"
-                            f"{comparison}\n"
                             "Research only. Model approval requires prospective "
-                            "evidence and verified after-fee advantage."
+                            "evidence and verified after-fee advantage.\n"
+                            f"{comparison}"
                         )
                     except Exception:  # noqa: BLE001
                         _LOG.exception("Kalshi forward evidence unavailable")

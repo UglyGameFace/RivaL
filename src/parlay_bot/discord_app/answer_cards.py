@@ -290,7 +290,7 @@ def proof_card(proof: dict, *, raw_text: str) -> AnswerCard:
         answer="Not yet — no test model passed proof.",
         reason=f"{name} is still missing: {_missing_checks(candidate)}.",
         next_step=(
-            f"Day {days} of {PROOF_MIN_DAYS} — {targets:,} targets so far."
+            f"Day {days} ({PROOF_MIN_DAYS} required) — {targets:,} targets so far."
         ),
         details=(
             f"{targets:,} graded targets over {days} days.",
@@ -298,7 +298,12 @@ def proof_card(proof: dict, *, raw_text: str) -> AnswerCard:
              f"{float(candidate.get('quote_coverage') or 0):.0%} on "
              f"{int(candidate.get('closed_quotes') or 0):,} of "
              f"{int(candidate.get('eligible_quotes') or 0):,} quotes."),
-            f"Needs {PROOF_MIN_TARGETS} targets to qualify.",
+            # The floor line prints only while the floor is actually
+            # unmet; the graded count above already states the number
+            # when it is met (the old unconditional line read as a
+            # shortfall next to counts in the thousands).
+            *((f"Needs {PROOF_MIN_TARGETS} targets to qualify.",)
+              if targets < PROOF_MIN_TARGETS else ()),
         ),
         raw=raw_text,
     )
@@ -408,9 +413,11 @@ def boosted_card(live_proof: dict, *, raw: str) -> AnswerCard:
             f"{int(live_proof.get('settled') or 0):,} graded in 30 days.",
         )
     else:
-        answer = "Not yet — none of the boosted history models passed screening."
-        reason = (f"{screened} of {imported} passed screening. (The separate 6-year model "
-                  "is a different test, shown in Test models.)")
+        answer = (f"Not yet — {screened} of {imported} passed screening; "
+                  "none qualified for practice.")
+        reason = ("Passing screening is only the first stage; none has a fresh "
+                  "practice qualification. (The separate 6-year model is a "
+                  "different test, shown in Test models.)")
         details = (
             f"Holding them back: {blocker_text}.",
             f"{int(live_proof.get('issued') or 0):,} forecasts logged in 30 days.",
@@ -489,7 +496,8 @@ def engine_card(
             answer="Yes — the learning loop is running.",
             reason=f"Last run {age_minutes} min ago; every stage passed.",
             next_step="Next run is due every 5 minutes.",
-            details=(f"Made {issued:,} predictions, checked {settled:,} results.",),
+            details=((f"Made {issued:,} predictions this cycle; checked {settled:,} "
+                    "results, including ones issued in earlier cycles."),),
             raw=raw,
         )
     if state == "failed":
@@ -499,7 +507,8 @@ def engine_card(
             answer="No — a step failed on the last run.",
             reason=f"Last run {age_minutes} min ago with a failed stage.",
             next_step="Needs a clean run with every stage passing.",
-            details=(f"Made {issued:,} predictions, checked {settled:,} results.",),
+            details=((f"Made {issued:,} predictions this cycle; checked {settled:,} "
+                    "results, including ones issued in earlier cycles."),),
             raw=raw,
         )
     if state == "stale":
@@ -509,7 +518,8 @@ def engine_card(
             answer="No — the learning loop has stalled.",
             reason=f"Last run {age_minutes} min ago, past the 12-minute limit.",
             next_step="Needs a fresh run within 12 minutes.",
-            details=(f"Made {issued:,} predictions, checked {settled:,} results.",),
+            details=((f"Made {issued:,} predictions this cycle; checked {settled:,} "
+                    "results, including ones issued in earlier cycles."),),
             raw=raw,
         )
     return AnswerCard(

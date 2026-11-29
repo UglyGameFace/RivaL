@@ -130,6 +130,8 @@ def test_baseline_comparison_never_claims_a_temporal_improvement_test():
     assert "Baseline skill:" in text
     assert "has not passed the base-rate and coin-flip checks" in text
     assert "Improvement over time:" in text
+    assert "not measured by this check" in text
+    assert "not established by this baseline comparison" not in text
     assert "Getting more accurate?" not in text
 
 

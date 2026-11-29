@@ -76,8 +76,8 @@ def compare_embed(reports: dict[str, dict | None], *, asset: str,
     embed = discord.Embed(
         title=f"{'📡 Live watch' if live else '🧪 Compare'} · {asset} · {len(names)} models",
         description=("Each model next to the others, scored like the main model on the "
-                     "same candles. Edge = less error than the main model, in points "
-                     "(+ is better)."),
+                     "same candles. Edge vs main (Brier pts) = less error than the "
+                     "main model (+ is better)."),
         color=discord.Color.blurple(),
     )
     missing = [labels[name] for name, report in reports.items() if not report or not report["horizons"]]

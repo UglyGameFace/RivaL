@@ -1247,7 +1247,7 @@ class RivalDiscordClient(discord.Client):
                 )
                 if target is None or target.price_goal is None:
                     await interaction.edit_original_response(
-                        content="No saved exact-price target. Set one in /rival → Advanced → Manual Price Target."
+                        content="No saved exact-price target. Set one in /rival → More → Manual Price Target."
                     )
                     return
                 market = self.perp_collector.market if self.perp_collector else None

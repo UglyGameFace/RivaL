@@ -181,10 +181,14 @@ _FIELD_GROUPS = {
                      "Forward 15-minute evaluation", "Research verdict",
                      "Forward 5m calibration", "Forward 15m calibration",
                      "Prediction ledger · prospective"),
+        # Menu untangle Phase 1: the learning explainer ("How is RivaL
+        # learning?") is NOT a landing field any more — it repeated on
+        # the Test models landing, in Math & History and behind its own
+        # button. Its one home is its detail topic (the lineage table);
+        # the landing keeps the proof/skills/tracking headlines.
         "better": ("Future model proof",
                    "Prospective skill by market",
                    "Prospective skill by market regime",
-                   "How is RivaL learning?",
                    "Are boosted history models ready?",
                    "Are advanced models ready?",
                    "Prediction tracking",

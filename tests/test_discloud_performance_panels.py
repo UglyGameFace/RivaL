@@ -17,7 +17,7 @@ def _report():
         "sends_discord_messages": False, "proves_edge": False,
         "panels": {key: {"embeds": 1, "characters": 1700,
                          "all_timeframes_visible": True, "ledger_counts_match": True}
-                   for key in ("overview", "models")},
+                   for key in ("models",)},
         "scopes": [{"asset": a, "horizon_minutes": h, "usable_imports": 1,
                     "issued_24h": 26, "settled_24h": 8, "private_document": "never print"}
                    for a in ("BTC", "ETH", "SOL", "XRP") for h in (5, 15, 60)],
@@ -44,7 +44,7 @@ def test_incomplete_render_or_mutating_probe_cannot_pass(problem):
     if problem == "missing_scope":
         report["scopes"].pop()
     elif problem == "no_xmarket":
-        report["panels"]["overview"]["all_timeframes_visible"] = False
+        report["panels"]["models"]["all_timeframes_visible"] = False
     elif problem == "count_mismatch":
         report["panels"]["models"]["ledger_counts_match"] = False
     else:

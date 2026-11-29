@@ -460,8 +460,10 @@ async def test_advanced_tools_and_legacy_pages_do_not_duplicate_metrics(tmp_path
         assert "Home" in _labels(home)
         embeds = await home.render_embeds()
         assert embeds[0].title == "📊 Bitcoin · 5-min · Health"
+        # Phase 1 dedup: the XMarket block's one home is the Models
+        # view; Health no longer repeats it.
         assert [f.name for e in embeds for f in e.fields] == [
-            "Running and baseline checks", "XMarket lifecycle",
+            "Running and baseline checks",
         ]
         assert all(len(field.value) < 1025 for e in embeds for field in e.fields)
     finally:

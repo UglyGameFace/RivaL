@@ -453,6 +453,12 @@ async def test_performance_page_uses_the_one_name_set(tmp_path, monkeypatch):
     try:
         embeds = await home.render_embeds()
         fields = _all_fields(embeds)
+        # Phase 1: the live trial table's one home is the Models view;
+        # the name set must hold across both surfaces.
+        home.performance_section = "models"
+        model_embeds = await home.render_embeds()
+        fields.update(_all_fields(model_embeds))
+        embeds = [*embeds, *model_embeds]
     finally:
         await _close(bot, home)
     page = "\n".join([*(e.description or "" for e in embeds), *fields.values()])

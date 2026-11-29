@@ -1016,7 +1016,6 @@ def workbench_text(record: object, *, full: bool = False) -> str:
         f"{killed} killed · {pending} not measurable yet · "
         f"{blocked} data-blocked."
     )
-    takeaway = workbench_takeaway(record)
     if full:
         def _names(verdict: str | None = None,
                    status: str | None = None) -> list[str]:
@@ -1027,10 +1026,11 @@ def workbench_text(record: object, *, full: bool = False) -> str:
                     else c.get("status") == status)
             ]
 
-        # The Full evidence view carries the full blocker texts
-        # below, so it leads with the takeaway's verdict line only;
-        # the compact board carries the whole takeaway.
-        parts = ([takeaway.split("\n", 1)[0]] if takeaway else []) + [summary]
+        # Menu untangle Phase 1: the takeaway has ONE home — the top
+        # of the Models board (workbench_takeaway, rendered by the
+        # section view). Neither workbench rendering repeats it; this
+        # one carries the per-candidate detail only.
+        parts = [summary]
         if passed:
             parts.append("Passed: " + "; ".join(_names(verdict="PASS")) + ".")
         # Every blocked candidate gets its own line with its specific
@@ -1064,7 +1064,7 @@ def workbench_text(record: object, *, full: bool = False) -> str:
         while len(parts) > 1 and len("\n".join(parts)) > 1024:
             parts.pop()
         return "\n".join(parts)
-    lines = ([takeaway] if takeaway else []) + [summary]
+    lines = [summary]
     for cand in candidates[:6]:
         line = f"• {cand.get('display') or cand.get('candidate_id')} — {_state(cand)}"
         if cand.get("graded_rows"):
@@ -1664,14 +1664,15 @@ def _add_field(embed: discord.Embed, stale: dict, name: str, value: str,
 
 def performance_embeds(coin: str, horizon: int, reports: dict, *, now: datetime,
                        venues: tuple[str, ...] = ()) -> list[discord.Embed]:
-    """Bot Performance as three embeds in one message, nothing removed.
+    """Bot Performance as three embeds in one message.
 
     1. The main model: verdict first, then the scoreboard (one fact per
        line, label first), whether its confidence can be trusted, and where
-       it is right. 2. Test models: the closest to passing, the table
-       grouped by plain status headings, how to read it, the best model per
-       timeframe, and the Model Lab. 3. The Polymarket contest and whether
-       the bot is running and learning.
+       it is right. 2. Test models: the stopped trial record (the live
+       table's one home is the Models view), the best model per timeframe,
+       the Model Lab and the full replay workbench. 3. Whether the bot is
+       running and learning (the contest table's one home is the
+       Polymarket view).
 
     Built only from what the readers returned, so it is tested without
     Discord or a database. A reader that failed shows as "couldn't load",
@@ -1701,26 +1702,43 @@ def performance_embeds(coin: str, horizon: int, reports: dict, *, now: datetime,
     if conditions:
         _add_field(first, stale, "📊 Where it's right", conditions, ("calibration",))
 
+    # Menu untangle Phase 1: every fact has ONE canonical home. The
+    # live trial table + proving tier live on the Models view and the
+    # contest table on the Polymarket view, so Full evidence no longer
+    # regenerates them. What stays here is what those views do NOT
+    # carry: the stopped trial record (rows whose issuance is off —
+    # the section board counts them but never lists them), the
+    # leaders/lab summaries and the full workbench detail.
+    from parlay_bot.discord_app import trial_board
+
     trials = _trials_sections(reports, full=True)
     asset = ASSET_NAMES.get(coin, coin)
+    board = reports.get("trials")
+    stopped_rows = []
+    if isinstance(board, dict) and not board.get("unavailable"):
+        live_families = {r.family for r in board.get("rows") or []}
+        stopped_rows = [r for r in board.get("all_rows") or []
+                        if r.family not in live_families]
+    if trials["count"]:
+        second_description = ("Live comparisons are on the Models view — "
+                              "one table, one home.")
+    elif trials["how_to_read"]:
+        # Empty or paused state (or an unavailable read): the leader
+        # line is the summary — it also lives on the Models view, and
+        # one summary line is all Full evidence repeats.
+        second_description = f"{trials['leader']}\n{trials['how_to_read']}"
+    else:
+        second_description = trials["leader"]
     second = discord.Embed(
-        title=(f"🧪 Test models here ({trials['count']}) — {asset} · {horizon}-min"
-               if trials["count"] is not None
-               else f"🧪 Test models — {asset} · {horizon}-min"),
-        description=trials["leader"],
+        title=f"🧪 Test models — {asset} · {horizon}-min",
+        description=second_description,
         color=(discord.Color.orange()
                if any(s in stale for s in ("trials", "best")) else discord.Color.blurple()),
     )
-    if trials["table"]:
-        _add_field(second, stale, trials["name"],
-                   trials["table"] + trials["missing"], ("trials",))
-        _add_field(second, stale, "How to read this table", trials["how_to_read"],
+    if stopped_rows:
+        _add_field(second, stale, "🧪 Stopped trial record",
+                   trial_board.table(stopped_rows) + trials["missing"],
                    ("trials",))
-        if trials["proving"]:
-            _add_field(second, stale, "🔬 Proving — not qualified",
-                       trials["proving"], ("trials",))
-    elif trials["how_to_read"]:
-        second.description = f"{trials['leader']}\n{trials['how_to_read']}"
     leaders, lab = _best_sections(reports)
     if leaders:
         _add_field(second, stale, f"🏆 Best model per timeframe ({coin})", leaders,
@@ -1732,13 +1750,10 @@ def performance_embeds(coin: str, horizon: int, reports: dict, *, now: datetime,
                    workbench_text(reports.get("workbench"), full=True),
                    ("workbench",))
 
-    contest = _contest_text(reports)
     third = discord.Embed(
-        title="🎲 Polymarket contest" if contest else "⚙️ Running and learning",
+        title="⚙️ Running and learning",
         color=discord.Color.orange() if "benefit" in stale else discord.Color.blurple(),
     )
-    if contest:
-        _add_field(third, stale, "🎲 Polymarket contest", contest, ())
     _add_field(third, stale, "⚙️ Running and learning",
                _health_text(coin, horizon, reports, now, venues),
                ("benefit",))
@@ -1750,7 +1765,6 @@ def performance_embeds(coin: str, horizon: int, reports: dict, *, now: datetime,
     # the optional sections, least important first, as the single-embed
     # page did.
     for embed, optional in ((second, "🔁 Replay workbench"),
-                            (third, "🎲 Polymarket contest"),
                             (second, f"🏆 Best model per timeframe ({coin})"),
                             (second, "🧬 Model Lab")):
         if sum(len(e) for e in embeds) <= 5900:
@@ -1759,8 +1773,6 @@ def performance_embeds(coin: str, horizon: int, reports: dict, *, now: datetime,
             if f.name.startswith(optional):
                 embed.remove_field(index)
                 break
-    if not any(f.name.startswith("🎲 Polymarket contest") for f in third.fields):
-        third.title = "⚙️ Running and learning"
     return embeds
 
 

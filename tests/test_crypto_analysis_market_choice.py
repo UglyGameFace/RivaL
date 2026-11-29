@@ -253,7 +253,10 @@ async def test_polymarket_stats_do_not_require_exchange_or_drive(tmp_path):
         home.navigate("trust")
         assert home.page == "performance"
         detail = await home.render_embeds()
-        assert len({x.name for e in detail for x in e.fields}) == 2
+        # Phase 1 dedup: Health keeps only its own checks field; the
+        # XMarket block's one home is the Models view.
+        assert {x.name for e in detail for x in e.fields} == {
+            "Running and baseline checks"}
     finally:
         home.stop()
         await bot.zip_resolver.aclose()

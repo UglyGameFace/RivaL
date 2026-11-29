@@ -104,7 +104,7 @@ async def test_page_is_verdict_first_then_scoreboard_trials_and_health(tmp_path,
         embeds = await home.render_embeds()
         assert len(embeds) == 3
         assert embeds[0].title == "📊 Bitcoin · 5-min · Bot performance"
-        assert embeds[1].title == "🧪 Test models here (0) — Bitcoin · 5-min"
+        assert embeds[1].title == "🧪 Test models — Bitcoin · 5-min"
         assert embeds[2].title == "⚙️ Running and learning"   # no contest in this fixture
         fields = _all_fields(embeds)
         # The replay workbench standings ride the test-models embed
@@ -217,12 +217,13 @@ async def test_every_model_on_trial_is_one_row_from_the_hourly_check(tmp_path, m
 
     One family's trial is switched on for this test: with every trial
     stopped the section shows its paused state instead (test_trial_board
-    covers that case); this test covers the full record's shape while a
-    trial is live."""
+    covers that case); this test covers the table's shape while a trial
+    is live. Menu untangle Phase 1: the table's one home is the Models
+    view, so this renders that section."""
     from parlay_bot.perpetuals import forward_audit
     from parlay_bot.perpetuals.early_stop import EarlyStop
 
-    bot, home = _make_home(tmp_path, section="details")
+    bot, home = _make_home(tmp_path, section="models")
     _patch_live_reads(monkeypatch)
     monkeypatch.setattr(forward_audit, "ISSUE_REGIME_V1_CHALLENGERS", True)
     monkeypatch.setattr(home_module, "_trial_board_record", _real_trial_board_record)
@@ -266,13 +267,14 @@ async def test_every_model_on_trial_is_one_row_from_the_hourly_check(tmp_path, m
         assert "▲ Ahead of the main model" in value
         assert "⏳ Too early to judge" in value
         assert '✂ Cut for losing' not in value
-        # The leader line lives in the trials embed's description now, and
-        # the all-markets count in the how-to-read field under the table.
+        # The leader line lives in the Models embed's description, and
+        # the all-markets count in the comparison-scope field under
+        # the table.
         assert ("Closest on current evidence: **Trend-only** (ahead on 2 of 2 exchanges, "
                 "nonpositive aggregate after-fee comparison). Still needs 9 more days; "
-                "then all promotion checks must pass.") in embeds[1].description
+                "then all promotion checks must pass.") in embeds[0].description
         assert "All markets: 4 active trial comparisons · 0 qualified · 2 early-stop records" in fields[
-            "How to read this table"]
+            "Comparison scope"]
     finally:
         await _close(bot, home)
 
@@ -285,11 +287,12 @@ def _real_trial_board_record(market, asset, horizon):
 
 @pytest.mark.asyncio
 async def test_polymarket_contest_table_shows_only_when_scores_exist(tmp_path, monkeypatch):
-    bot, home = _make_home(tmp_path, section="details")
+    # Phase 1: the contest table's one home is the Polymarket view.
+    bot, home = _make_home(tmp_path, section="polymarket")
     _patch_live_reads(monkeypatch)
     try:
         home.contest_models = lambda *_: None        # league not computed yet
-        assert "🎲 Polymarket contest" not in _all_fields(await home.render_embeds())
+        assert "Polymarket contest" not in _all_fields(await home.render_embeds())
         home.contest_models = lambda *_: [
             {"model": "digital-gbm-ewma-v1", "label": "GBM + EWMA", "contracts": 412,
              "trades": 160, "improvement": -.0012, "net_per_contract": -.004,
@@ -298,7 +301,7 @@ async def test_polymarket_contest_table_shows_only_when_scores_exist(tmp_path, m
              "contracts": 12, "trades": 0, "improvement": 0., "net_per_contract": 0.,
              "significant": False},
         ]
-        contest = _all_fields(await home.render_embeds())["🎲 Polymarket contest"]
+        contest = _all_fields(await home.render_embeds())["Polymarket contest"]
         from tests.test_trial_board import _grouped
 
         assert _grouped(contest) == [("early", ["Odds-lag", "12", "+0.0", "—"]),

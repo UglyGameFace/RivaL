@@ -42,7 +42,9 @@ def host_report():
         dummy = SimpleNamespace()
         panels = {}
         btc_lifecycle = None
-        for section, horizon in (("overview", 5), ("models", 15)):
+        # Menu untangle Phase 1: the XMarket block has ONE home — the
+        # Models view — so the probe renders that view only.
+        for section, horizon in (("models", 15),):
             home = GuidedHome(owner_id=1, location=dummy, builder=dummy, collector=None,
                 market=market, targets=dummy, paper=dummy, quotes=dummy, profit=None,
                 polymarket_status=lambda a, h: learner.summary(asset=a, horizon=h))
@@ -116,7 +118,7 @@ def checked_report(stdout: str, expected: dict) -> dict:
             or report.get("proves_edge") is not False):
         raise ValueError("unverified renderer source or probe contract")
     panels = report["panels"]
-    for key in ("overview", "models"):
+    for key in ("models",):
         part = panels[key]
         if (part["embeds"] != 1 or not 0 < part["characters"] <= 5900
                 or part["all_timeframes_visible"] is not True
@@ -136,7 +138,7 @@ def checked_report(stdout: str, expected: dict) -> dict:
     return {"read_only": True, "proves_edge": False, "scopes": scopes,
             "panels": {k: {n: panels[k][n] for n in (
                 "embeds", "characters", "all_timeframes_visible", "ledger_counts_match")}
-                for k in ("overview", "models")}}
+                for k in ("models",)}}
 
 
 def main() -> int:

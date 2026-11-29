@@ -1109,7 +1109,7 @@ def _best_sections(reports: dict) -> tuple[str | None, str | None]:
                      else f"{top.results:,} results over {top.days} day"
                           f"{'s' if top.days != 1 else ''}, not proven yet")
             leaders.append(f"**{h}m** · **{top.name}** {trial_board._pts(top.gain)} edge · {proof}")
-    footnote = ("-# Edge vs main (Brier pts) = less error than the main model. "
+    footnote = ("-# Edge vs main (error pts) = less error than the main model. "
                 "Proven = 21 days, 150 results and a win after fees.")
     lab_text = None
     if lab_busy:
@@ -1217,7 +1217,7 @@ def _calibration_sections(reports: dict) -> tuple[str, str]:
     conditions += "```\n" + "\n".join(table) + "\n```\n"
     if best is not None and best[1] > 0:
         conditions += (f"-# Best in **{best[0].lower()}** markets. Edge vs base rate "
-                       "(Brier pts) = less error than the base-rate forecast. "
+                       "(error pts) = less error than the base-rate forecast. "
                        "A lead here is a clue, not proof.")
     else:
         conditions += "-# No market condition where it beats the base-rate forecast yet."
@@ -1433,7 +1433,7 @@ def _trials_sections(reports: dict, *, full: bool = False) -> dict:
                "its own." if board.get("partial") else "")
     how_to_read = (f"-# Scored on {where} (the hourly check rotates exchanges). Day = days of "
                    f"results, Res = graded results, Right = its up/down calls that came true "
-                   f"(last {trial_board.HIT_DAYS} days), Edge vs main (Brier pts) = less "
+                   f"(last {trial_board.HIT_DAYS} days), Edge vs main (error pts) = less "
                    "error than the main model (+ is better; \"few\" under 20 results). To replace it: "
                    f"{trial_board.MIN_DAYS} days, {trial_board.MIN_RESULTS} results and a win "
                    "after fees.\n-# Lab: vol = volatility; RSI/MACD includes Bollinger. "
@@ -1550,7 +1550,7 @@ def _contest_text(reports: dict) -> str | None:
     return (_contest_verdict(rows) + "\n"
             + (takeaway + "\n" if takeaway else "")
             + trial_board.contest_table(rows)
-            + "-# Edge vs market (Brier pts) = less error than Polymarket's own odds. Fees = practice "
+            + "-# Edge vs market (error pts) = less error than Polymarket's own odds. Fees = practice "
             f"result per contract after Polymarket's fee. To qualify: "
             f"{trial_board.CONTEST_CONTRACTS} contracts and a statistical pass.")
 

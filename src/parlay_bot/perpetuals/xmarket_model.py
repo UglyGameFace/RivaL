@@ -212,6 +212,103 @@ class XmarketModelSet:
         self._loaded_at = time.monotonic()
 
 
+class XmarketInnerGateLog:
+    """Stored inner-fold gate record for every XMarket scope.
+
+    The inner gate (eval_days / eval_targets / fit_rows against the
+    frozen minimums) is measured only inside the unattended lifecycle
+    tool, and before this table existed the numbers were stored
+    nowhere: fitted scopes kept only an aggregate gates bit and the
+    unfitted scopes had no row of any kind (Bucket C audit, 2026-11-28,
+    Section 5). One row per (asset, horizon) per lifecycle run is
+    stored here -- fitted scopes with the exact triple the run
+    computed, unfitted or source-blocked scopes with NULL numbers --
+    so per-scope progress toward the gate is trackable from the
+    record for all 12 scopes. Storage only: nothing here fits,
+    gates, or serves a model.
+    """
+
+    def __init__(self, store) -> None:
+        self.store = store
+        self._ready = False
+
+    def initialize(self) -> None:
+        if self._ready:
+            return
+        with self.store.connect() as conn:
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS rival_xmarket_inner_gates (
+                    asset TEXT NOT NULL, horizon_minutes INTEGER NOT NULL,
+                    as_of_utc TEXT NOT NULL,
+                    eval_days INTEGER, eval_targets INTEGER, fit_rows INTEGER,
+                    gates_passed INTEGER NOT NULL, status TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL
+                )"""
+            )
+            conn.execute(
+                """CREATE INDEX IF NOT EXISTS idx_rival_xmarket_inner_gates_scope
+                   ON rival_xmarket_inner_gates
+                   (asset, horizon_minutes, recorded_at)"""
+            )
+        self._ready = True
+
+    def record_run(self, *, asset: str, as_of_utc: str, scopes) -> int:
+        """Store one row per scope dict; returns the rows written.
+
+        Scope dicts are the lifecycle tool's own records: the
+        ``inner_eval_days`` / ``inner_eval_targets`` / ``inner_fit_rows``
+        triple (None when the fold never measured), the
+        ``inner_gate_passed`` flag, and the scope ``status``.
+        """
+        self.initialize()
+        recorded_at = datetime.now(UTC).isoformat()
+        written = 0
+        with self.store.connect() as conn:
+            for scope in scopes:
+                row = conn.execute(
+                    """INSERT INTO rival_xmarket_inner_gates
+                       (asset,horizon_minutes,as_of_utc,eval_days,eval_targets,
+                        fit_rows,gates_passed,status,recorded_at)
+                       VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (asset, int(scope["horizon_minutes"]), as_of_utc,
+                     scope.get("inner_eval_days"),
+                     scope.get("inner_eval_targets"),
+                     scope.get("inner_fit_rows"),
+                     int(scope.get("inner_gate_passed") is True),
+                     str(scope.get("status") or "unknown"), recorded_at),
+                )
+                written += row.rowcount
+        return written
+
+    def latest(self, asset: str, horizon: int) -> dict | None:
+        """Newest stored gate record for one scope, or None."""
+        self.initialize()
+        with self.store.connect() as conn:
+            row = conn.execute(
+                """SELECT asset,horizon_minutes,as_of_utc,eval_days,
+                       eval_targets,fit_rows,gates_passed,status,recorded_at
+                   FROM rival_xmarket_inner_gates
+                   WHERE asset=? AND horizon_minutes=?
+                   ORDER BY recorded_at DESC LIMIT 1""",
+                (asset, int(horizon)),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+
+def record_inner_gate_run(store, report: dict) -> int:
+    """Persist one lifecycle run's inner-gate record; rows written.
+
+    ``report`` is the lifecycle tool's result dict (asset, as_of_utc,
+    scopes). A run with no scopes writes nothing.
+    """
+    scopes = report.get("scopes") or []
+    if not scopes:
+        return 0
+    return XmarketInnerGateLog(store).record_run(
+        asset=str(report["asset"]), as_of_utc=str(report["as_of_utc"]),
+        scopes=scopes)
+
+
 def xmarket_calls(model_set, *, asset, horizon, vector,
                  now: datetime | None = None) -> list[dict]:
     """One shadow call for the active xmarket artifact, or none.

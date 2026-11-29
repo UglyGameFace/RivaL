@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from parlay_bot.perpetuals import retention, shadow_score_hours
 from parlay_bot.perpetuals.model_competition import ShadowModelCompetition
 from parlay_bot.storage.hot import SQLiteHotStore
@@ -244,5 +246,75 @@ def test_new_path_target_rows_obey_existing_45_day_prediction_retention(tmp_path
                 "SELECT issued_at FROM rival_forward_path_targets"
             ).fetchall()
         assert [row["issued_at"] for row in values] == [recent]
+    finally:
+        store.close()
+
+
+def _fail_on(monkeypatch, marker):
+    """Make _delete_batched raise for parts whose predicate contains
+    ``marker``; every other part runs the real batched delete."""
+    original = retention._delete_batched
+
+    def flaky(store, table, where, params):
+        if marker in where:
+            raise RuntimeError(f"injected failure: {marker}")
+        return original(store, table, where, params)
+
+    monkeypatch.setattr(retention, "_delete_batched", flaky)
+
+
+def test_one_part_failure_does_not_starve_later_parts(tmp_path, monkeypatch):
+    """The folded part times out (its predicate carries the SUBSTR fold
+    check); the candle part runs last and must still delete, and run()
+    must still surface the failure after every part had its chance."""
+    store = SQLiteHotStore(tmp_path / "isolation.sqlite")
+    try:
+        ShadowModelCompetition(store).initialize()
+        shadow_score_hours.initialize(store)
+        old = NOW - timedelta(days=20)
+        with store.connect() as conn:
+            _row(conn, "knn21_v1", issued=old, ref=1)   # folded: would delete
+            _fold(conn, "knn21_v1", old)
+            conn.execute("CREATE TABLE perp_market_candles (venue TEXT, "
+                         "contract TEXT, quote TEXT, interval_minutes INTEGER, "
+                         "opened_at TEXT)")
+            conn.execute("CREATE TABLE perp_candle_archive_receipts (venue TEXT, "
+                         "contract TEXT, quote TEXT, interval_minutes INTEGER, "
+                         "opened_at TEXT, batch_id TEXT, archived_at TEXT)")
+            _candle(conn, opened=NOW - timedelta(days=100))
+            _receipt(conn, opened=NOW - timedelta(days=100))
+        _fail_on(monkeypatch, "SUBSTR")
+        with pytest.raises(retention.RetentionPartFailure) as caught:
+            retention.run(store, now=NOW)
+        assert "folded_shadow_calls" in str(caught.value)
+        with store.connect() as conn:
+            # The candle part (last) ran despite the folded failure...
+            assert conn.execute("SELECT COUNT(*) AS n FROM perp_market_candles"
+                                ).fetchone()["n"] == 0
+            # ...and the folded rows were not deleted by anything else.
+            assert conn.execute(
+                "SELECT COUNT(*) AS n FROM rival_model_shadow_forecasts"
+            ).fetchone()["n"] == 1
+    finally:
+        store.close()
+
+
+def test_first_part_failure_does_not_starve_the_folded_part(tmp_path, monkeypatch):
+    """Symmetric: the retired part (first) fails; the folded part must
+    still delete exactly its folded rows before run() re-raises."""
+    store = SQLiteHotStore(tmp_path / "isolation2.sqlite")
+    try:
+        ShadowModelCompetition(store).initialize()
+        shadow_score_hours.initialize(store)
+        old = NOW - timedelta(days=20)
+        with store.connect() as conn:
+            _row(conn, "knn21_v1", issued=old, ref=1)   # folded: deleted
+            _fold(conn, "knn21_v1", old)
+            _row(conn, "gaussian_nb_v1", issued=old, ref=2)  # unfolded: held
+        _fail_on(monkeypatch, "family LIKE")
+        with pytest.raises(retention.RetentionPartFailure) as caught:
+            retention.run(store, now=NOW)
+        assert "retired_model_calls" in str(caught.value)
+        assert _families(store) == [("gaussian_nb_v1", 1)]
     finally:
         store.close()

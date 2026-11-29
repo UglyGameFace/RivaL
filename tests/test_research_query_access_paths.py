@@ -193,3 +193,31 @@ def test_live_calibration_reuses_one_bounded_read_without_caching_historical_clo
         assert len(calls) == 2
     finally:
         store.close()
+
+
+def test_retention_folded_rule_has_settled_issued_index(tmp_path):
+    """Retention's folded rule batch-selects settled shadow rows by
+    issued_at range. Without this partial index the PostgreSQL planner
+    drove the select from the score-hours side and a 5,000-row batch
+    took ~73 s on production (2026-11-29), past the statement timeout.
+    The index's partial predicate must match the rule's settled
+    condition exactly, or the planner cannot use it for the rule."""
+    from parlay_bot.perpetuals.model_competition import ShadowModelCompetition
+
+    store = SQLiteHotStore(tmp_path / "folded-index.sqlite")
+    try:
+        ShadowModelCompetition(store).initialize()
+        with store.connect() as conn:
+            assert _columns(conn, "idx_rival_model_shadow_folded_retention") == [
+                "issued_at"]
+            definition = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name=?",
+                ("idx_rival_model_shadow_folded_retention",),
+            ).fetchone()["sql"]
+            assert "WHERE settled_at IS NOT NULL" in definition
+        ShadowModelCompetition(store)._create_schema()  # DDL is idempotent
+        with store.connect() as conn:
+            assert _columns(conn, "idx_rival_model_shadow_folded_retention") == [
+                "issued_at"]
+    finally:
+        store.close()

@@ -1,6 +1,8 @@
 """Private, cache-only manual sports parlay picker."""
 from __future__ import annotations
 
+import time
+
 import discord
 
 from parlay_bot.discord_app.embed_text import fit_embed_field_value
@@ -63,7 +65,10 @@ class _Pick(discord.ui.Select):
         parent.legs.append(candidate)
         parent.page = 0
         parent.refresh_components()
-        await interaction.response.edit_message(embed=parent.render(), view=parent)
+        # Defer first (B5): the re-render must not hold Discord's
+        # acknowledgement window hostage to the selection scan.
+        await interaction.response.defer()
+        await interaction.edit_original_response(embed=parent.render(), view=parent)
 
 
 class ManualParlayView(discord.ui.View):
@@ -77,6 +82,8 @@ class ManualParlayView(discord.ui.View):
         self.game = None
         self.category = None
         self.page = 0
+        self._visible_key: tuple | None = None
+        self._visible_rows: list = []
         self.refresh_components()
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -86,18 +93,41 @@ class ManualParlayView(discord.ui.View):
         return False
 
     @property
+    def _fresh(self):
+        # Freshness scan, cached in 30-second buckets (B5): every
+        # component rebuild and render used to re-check every cached
+        # row several times per tap. Quote freshness is a 30-minute
+        # TTL, so a 30-second bucket cannot resurrect an expired quote.
+        bucket = int(time.time() // 30)
+        if getattr(self, "_fresh_bucket", None) != bucket:
+            self._fresh_bucket = bucket
+            self._fresh_rows = [r for r in self.rows if quote_is_fresh(r)]
+        return self._fresh_rows
+
+    @property
+    def _filtered(self):
+        legs_key = None
+        if self.legs:
+            legs_key = (self.legs[0]["bookmaker"],
+                        self.legs[0].get("provider"))
+        key = (self.sport, self.book, self.game, self.category, legs_key,
+               int(time.time() // 30))
+        if key != getattr(self, "_visible_key", None):
+            self._visible_key = key
+            self._visible_rows = [r for r in self._fresh if
+                    (self.sport is None or r["sport_name"] == self.sport) and
+                    (self.game is None or r["fixture_id"] == self.game) and
+                    (self.category is None or self._category(r) == self.category) and
+                    (self.book is None or r["bookmaker"] == self.book) and
+                    (not self.legs or (
+                        r["bookmaker"] == self.legs[0]["bookmaker"]
+                        and r.get("provider") == self.legs[0].get("provider")
+                    ))]
+        return self._visible_rows
+
+    @property
     def visible(self):
-        rows = [r for r in self.rows if
-                quote_is_fresh(r) and
-                (self.sport is None or r["sport_name"] == self.sport) and
-                (self.game is None or r["fixture_id"] == self.game) and
-                (self.category is None or self._category(r) == self.category) and
-                (self.book is None or r["bookmaker"] == self.book) and
-                (not self.legs or (
-                    r["bookmaker"] == self.legs[0]["bookmaker"]
-                    and r.get("provider") == self.legs[0].get("provider")
-                ))]
-        return rows[self.page * 25:(self.page + 1) * 25]
+        return self._filtered[self.page * 25:(self.page + 1) * 25]
 
     @staticmethod
     def _category(row):
@@ -112,7 +142,7 @@ class ManualParlayView(discord.ui.View):
 
     def refresh_components(self):
         self.clear_items()
-        fresh = [r for r in self.rows if quote_is_fresh(r)]
+        fresh = self._fresh
         if fresh:
             sports = sorted({r["sport_name"] for r in fresh if r["sport_name"]})
             self.add_item(_Filter(self, "sport", sports))
@@ -159,7 +189,7 @@ class ManualParlayView(discord.ui.View):
                 "**Quote expired:** Saved slip is for reference only. "
                 "Clear it and rebuild using current prices."
             )
-        fresh = [r for r in self.rows if quote_is_fresh(r)]
+        fresh = self._fresh
         if not fresh:
             lines.append("No fresh eligible upcoming prices. PASS; try again after the next scheduled refresh.")
         elif not self.visible:
@@ -172,7 +202,11 @@ class ManualParlayView(discord.ui.View):
 
     async def redraw(self, interaction):
         self.refresh_components()
-        await interaction.response.edit_message(embed=self.render(), view=self)
+        # Defer first (B5): acknowledge inside Discord's window, then
+        # edit the original response with the finished render.
+        if not interaction.response.is_done():
+            await interaction.response.defer()
+        await interaction.edit_original_response(embed=self.render(), view=self)
 
 
 class _Filter(discord.ui.Select):

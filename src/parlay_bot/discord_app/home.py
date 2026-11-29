@@ -2860,53 +2860,74 @@ class GuidedHome(discord.ui.View):
             else:
                 embed = quote_embed(price, quantity=0.001)
         elif p in ("practice", "results"):
-            stats = await asyncio.to_thread(self.paper.summary, str(self.owner_id))
-            money = stats["practice"]
-            embed = discord.Embed(
-                title=("💵 My Practice Money" if p == "practice" else "💵 My Practice Results"),
-                description=(
-                    "**100% imaginary funds.** Practice Buy expects prices to "
-                    "rise; Practice Sell expects a drop. Neither submits an order."
-                    if p == "practice" else
-                    "Only your personal imaginary trades appear here. "
-                    "See Bot Performance for the bot's actual predictions."
-                ),
-                color=discord.Color.blurple(),
-            )
-            embed.add_field(
-                name="My Practice Balance",
-                value=f"**{money['equity']:,.2f} practice USDT**",
-                inline=False,
-            )
-            embed.add_field(
-                name="Available / Reserved",
-                value=f"{money['available']:,.2f} / {money['committed']:,.2f} USDT",
-                inline=False,
-            )
-            embed.add_field(
-                name="My Practice Results",
-                value=(
-                    f"{stats['open']} open, {money['completed']} finished\n"
-                    f"{money['wins']} wins, {money['losses']} losses\n"
-                    f"Estimated net: {money['realized']:+,.2f} USDT"
-                ), inline=False,
-            )
-            if p == "practice":
-                embed.add_field(
-                    name="Daily Safety Limit",
-                    value=(
-                        f"{money['day_loss']:,.2f} of "
-                        f"{money['daily_loss_cap']:,.2f} practice USDT used"
-                    ), inline=False,
+            # B5: cap this read like its neighbours (0.9-1.5s); it was
+            # the one uncapped read on the page, so a slow store hung
+            # the whole Practice screen past Discord's window.
+            try:
+                stats = await asyncio.wait_for(
+                    asyncio.to_thread(self.paper.summary, str(self.owner_id)),
+                    timeout=1.5,
+                )
+            except Exception:  # noqa: BLE001 - render a retry note instead
+                stats = None
+            if stats is None:
+                embed = discord.Embed(
+                    title=("💵 My Practice Money" if p == "practice"
+                           else "💵 My Practice Results"),
+                    description=(
+                        "Your practice summary is taking too long to load. "
+                        "Nothing is wrong with your practice account — "
+                        "tap Practice again in a moment."
+                    ),
+                    color=discord.Color.orange(),
                 )
             else:
+                money = stats["practice"]
+                embed = discord.Embed(
+                    title=("💵 My Practice Money" if p == "practice" else "💵 My Practice Results"),
+                    description=(
+                        "**100% imaginary funds.** Practice Buy expects prices to "
+                        "rise; Practice Sell expects a drop. Neither submits an order."
+                        if p == "practice" else
+                        "Only your personal imaginary trades appear here. "
+                        "See Bot Performance for the bot's actual predictions."
+                    ),
+                    color=discord.Color.blurple(),
+                )
                 embed.add_field(
-                    name="Practice is not performance",
-                    value="These are fictional balances and trades, not RivaL's forecast "
-                          "accuracy or actual profit. Open **Bot Performance** from Home "
-                          "to inspect scored predictions.",
+                    name="My Practice Balance",
+                    value=f"**{money['equity']:,.2f} practice USDT**",
                     inline=False,
                 )
+                embed.add_field(
+                    name="Available / Reserved",
+                    value=f"{money['available']:,.2f} / {money['committed']:,.2f} USDT",
+                    inline=False,
+                )
+                embed.add_field(
+                    name="My Practice Results",
+                    value=(
+                        f"{stats['open']} open, {money['completed']} finished\n"
+                        f"{money['wins']} wins, {money['losses']} losses\n"
+                        f"Estimated net: {money['realized']:+,.2f} USDT"
+                    ), inline=False,
+                )
+                if p == "practice":
+                    embed.add_field(
+                        name="Daily Safety Limit",
+                        value=(
+                            f"{money['day_loss']:,.2f} of "
+                            f"{money['daily_loss_cap']:,.2f} practice USDT used"
+                        ), inline=False,
+                    )
+                else:
+                    embed.add_field(
+                        name="Practice is not performance",
+                        value="These are fictional balances and trades, not RivaL's forecast "
+                              "accuracy or actual profit. Open **Bot Performance** from Home "
+                              "to inspect scored predictions.",
+                        inline=False,
+                    )
         elif p == "performance":
             return (await self.render_embeds())[0]
         elif p == "help":
@@ -3841,15 +3862,25 @@ class GuidedHome(discord.ui.View):
         )
         # A failed component must still leave a working button, instead of
         # the generic "Something went wrong" dead-end seen on production.
+        # B5: recovery keeps the user's place — _display_generation
+        # already carries page, back stack and selections forward, so
+        # don't reset them to home/defaults here. Only if the current
+        # page itself fails to render again do we fall back to home.
         fresh = self._display_generation()
-        fresh.page = "home"
-        fresh.back_stack = []
         fresh.note = (
             "That action couldn't be verified. No change was confirmed. "
-            "This is a fresh menu; your saved choices have not been erased."
+            "Your place and choices are kept below; saved records have "
+            "not been erased."
         )
         fresh._buttons()
-        content = await fresh.render()
+        try:
+            content = await fresh.render()
+        except Exception:  # noqa: BLE001 - the failing page must not dead-end
+            _LOG.exception("Guided recovery render failed; falling back home")
+            fresh.page = "home"
+            fresh.back_stack = []
+            fresh._buttons()
+            content = await fresh.render()
         try:
             if not interaction.response.is_done():
                 await interaction.response.send_message(

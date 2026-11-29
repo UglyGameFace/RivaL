@@ -44,7 +44,13 @@ class OwnerGate:
             if self._owners is not None:
                 return self._owners
             try:
-                info = await asyncio.wait_for(self._client.application_info(), timeout=5)
+                # 2.5s, not 5: this lookup runs inside interaction_check,
+                # before the handler can defer, and Discord's
+                # acknowledgement window is 3 seconds. The cache is
+                # warmed at startup, so a cold lookup means the startup
+                # attempt already failed; failing closed inside the
+                # window beats a dead "didn't respond in time" tap.
+                info = await asyncio.wait_for(self._client.application_info(), timeout=2.5)
             except (discord.HTTPException, TimeoutError):
                 _LOG.warning("RivaL owner lookup failed; refusing interactions for now")
                 return frozenset()

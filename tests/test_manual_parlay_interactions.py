@@ -42,22 +42,32 @@ async def test_other_user_cannot_interact():
     assert interaction.response.send_message.await_args.kwargs["ephemeral"] is True
 
 
+def _interaction():
+    """An interaction wired for the defer-then-edit redraw pattern."""
+    interaction = MagicMock()
+    interaction.response.is_done.return_value = False
+    interaction.response.defer = AsyncMock()
+    interaction.edit_original_response = AsyncMock()
+    return interaction
+
+
 @pytest.mark.asyncio
 async def test_selection_and_remove_buttons():
     view = picker()
     game = next(x for x in view.children if isinstance(x, _Filter) and x.kind == "game")
     game._values = ["game1"]
-    interaction = MagicMock()
-    interaction.response.edit_message = AsyncMock()
+    interaction = _interaction()
     await game.callback(interaction)
+    interaction.response.defer.assert_awaited()
+    interaction.edit_original_response.assert_awaited()
     category = next(x for x in view.children if isinstance(x, _Filter) and x.kind == "category")
     category._values = ["Full Game"]
     await category.callback(interaction)
     select = next(x for x in view.children if isinstance(x, _Pick))
     select._values = ["0"]
-    interaction = MagicMock()
-    interaction.response.edit_message = AsyncMock()
+    interaction = _interaction()
     await select.callback(interaction)
+    interaction.response.defer.assert_awaited()
     assert len(view.legs) == 1
     assert "50.0%" in view.render().description
     remove = next(x for x in view.children if isinstance(x, _Action) and x.action == "remove")

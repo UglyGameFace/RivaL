@@ -2512,25 +2512,78 @@ class ResearchDashboard(discord.ui.View):
                             # first ("Can RivaL predict yet?"); the
                             # per-exchange explanation stays behind the
                             # venue select as the detail layer.
-                            readiness_raw = (
-                                f"**{ready}/{configured}** exchange streams "
-                                "eligible for 5m and 15m shadow evaluation.\n"
-                                f"Longest unbroken live run: **{streak}** candles "
-                                f"(needs {readiness['min_live_bars']}).\n"
-                                f"Best 5m causal samples: "
-                                f"**{readiness['best_causal_5m']}**, "
-                                f"evaluated **{readiness['best_evaluated_5m']}** "
-                                f"(minimum {readiness['min_evaluations']}).\n"
-                                f"Stale/blocked: **{readiness['stale_or_blocked']}** "
-                                f"· awaiting live history: "
-                                f"**{readiness['waiting_history']}**.\n"
-                                f"{blocker} No betting permission implied."
-                            )
+                            # Phase 2 / B3: on the venue detail view the
+                            # headline and raw numbers are the SELECTED
+                            # exchange's own; the cross-exchange bests
+                            # appear only as one explicitly labeled line.
+                            venue_focus = "venue" in topics
+                            if venue_focus:
+                                record = next(
+                                    (row for row in readiness["streams"]
+                                     if row["venue"] == self.selected_venue),
+                                    None,
+                                )
+                                if record is None:
+                                    readiness_raw = (
+                                        f"**{self.selected_venue}** is not "
+                                        "configured for this market; no "
+                                        "readiness record exists for it.\n"
+                                        f"Across all exchanges (not this "
+                                        f"exchange): **{ready}/{configured}** "
+                                        f"streams eligible, longest streak "
+                                        f"**{streak}**, best 5m causal "
+                                        f"**{readiness['best_causal_5m']}**.\n"
+                                        "No betting permission implied."
+                                    )
+                                else:
+                                    readiness_raw = (
+                                        f"**{self.selected_venue}** · "
+                                        f"{str(record['status']).replace('_', ' ')}\n"
+                                        f"Its live streak: "
+                                        f"**{record['recent_live_streak']}** "
+                                        f"candles (needs "
+                                        f"{readiness['min_live_bars']}).\n"
+                                        f"Its 5m causal samples: "
+                                        f"**{record['causal_5m']}**, evaluated "
+                                        f"**{record['evaluated_5m']}** "
+                                        f"(minimum "
+                                        f"{readiness['min_evaluations']}).\n"
+                                        f"Stored bars: "
+                                        f"**{record['observations']}**.\n"
+                                        f"Across all exchanges (not this "
+                                        f"exchange): **{ready}/{configured}** "
+                                        f"streams eligible, longest streak "
+                                        f"**{streak}**, best 5m causal "
+                                        f"**{readiness['best_causal_5m']}**, "
+                                        f"evaluated "
+                                        f"**{readiness['best_evaluated_5m']}**, "
+                                        f"stale/blocked "
+                                        f"**{readiness['stale_or_blocked']}**.\n"
+                                        "No betting permission implied."
+                                    )
+                            else:
+                                readiness_raw = (
+                                    f"**{ready}/{configured}** exchange streams "
+                                    "eligible for 5m and 15m shadow evaluation.\n"
+                                    f"Longest unbroken live run on any exchange: "
+                                    f"**{streak}** candles "
+                                    f"(needs {readiness['min_live_bars']}).\n"
+                                    f"Best 5m causal samples on any exchange: "
+                                    f"**{readiness['best_causal_5m']}**, "
+                                    f"evaluated **{readiness['best_evaluated_5m']}** "
+                                    f"(minimum {readiness['min_evaluations']}).\n"
+                                    f"Stale/blocked: **{readiness['stale_or_blocked']}** "
+                                    f"· awaiting live history: "
+                                    f"**{readiness['waiting_history']}**.\n"
+                                    f"{blocker} No betting permission implied."
+                                )
                             embed.add_field(
                                 name="Mathematical forecast readiness · LIVE",
                                 value=fit_embed_field_value(
                                     readiness_card(
                                         readiness, raw=readiness_raw,
+                                        venue=(self.selected_venue
+                                               if venue_focus else None),
                                     ).field_value()),
                                 inline=False,
                             )

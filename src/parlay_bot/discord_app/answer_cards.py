@@ -434,12 +434,85 @@ def boosted_card(live_proof: dict, *, raw: str) -> AnswerCard:
     )
 
 
-def readiness_card(readiness: dict, *, raw: str | None = None) -> AnswerCard:
+def _venue_readiness_card(readiness: dict, *, venue: str,
+                          raw: str | None) -> AnswerCard:
+    """The readiness card for ONE selected exchange (B3).
+
+    Every number comes from that exchange's own stream record. The
+    cross-exchange bests are never borrowed: a venue with no record
+    says so instead of inheriting another venue's streak.
+    """
+    record = next(
+        (row for row in readiness.get("streams") or []
+         if row.get("venue") == venue),
+        None,
+    )
+    needed = int(readiness.get("min_live_bars") or 0)
+    if record is None:
+        return AnswerCard(
+            question="Can RivaL predict yet?",
+            verdict="Not yet",
+            answer=f"Not yet — {venue} is not configured for this market.",
+            reason=(
+                "No readiness record exists for that exchange, so no "
+                "numbers are borrowed from other exchanges."
+            ),
+            next_step="Pick a configured exchange to see its own readiness.",
+            details=(),
+            raw=raw,
+        )
+    streak = int(record.get("recent_live_streak") or 0)
+    causal = int(record.get("causal_5m") or 0)
+    evaluated = int(record.get("evaluated_5m") or 0)
+    if record.get("status") == "eligible_shadow":
+        return AnswerCard(
+            question="Can RivaL predict yet?",
+            verdict="Yes",
+            answer=f"Yes — {venue} can predict.",
+            reason=(
+                f"{venue} is eligible for test-model evaluation on its "
+                "own live record."
+            ),
+            next_step="Next: check the graded results on this page.",
+            details=(
+                f"{venue} live streak: {streak} candles (needs {needed}).",
+                f"{venue} 5m causal samples: {causal}, evaluated {evaluated}.",
+            ),
+            raw=raw,
+        )
+    return AnswerCard(
+        question="Can RivaL predict yet?",
+        verdict="Not yet",
+        answer=f"Not yet — {venue} cannot predict yet.",
+        reason=(
+            f"{venue} status: "
+            f"{str(record.get('status') or 'unknown').replace('_', ' ')}. "
+            "Collecting is not training: RivaL needs continuous live candles."
+        ),
+        next_step=(
+            f"Needs {needed} live bars on {venue}; its streak is {streak}."
+        ),
+        details=(
+            f"{venue} 5m causal samples: {causal}, evaluated {evaluated}.",
+            f"Stored bars on {venue}: {int(record.get('observations') or 0)}.",
+        ),
+        raw=raw,
+    )
+
+
+def readiness_card(readiness: dict, *, raw: str | None = None,
+                   venue: str | None = None) -> AnswerCard:
     """Answer-first card for "Can RivaL predict yet?".
 
-    ``readiness`` is ``forecast_readiness()``. The raw per-exchange
-    explanation stays behind the venue select (it is the detail layer).
+    ``readiness`` is ``forecast_readiness()``. Without ``venue`` the
+    card is the cross-exchange summary and its bests are labeled as
+    best-across-exchanges; with ``venue`` every number is that
+    exchange's own (see ``_venue_readiness_card``). The raw
+    per-exchange explanation stays behind the venue select (it is the
+    detail layer).
     """
+    if venue is not None:
+        return _venue_readiness_card(readiness, venue=venue, raw=raw)
     ready = int(readiness.get("eligible") or 0)
     configured = int(readiness.get("configured") or 0)
     streak = int(readiness.get("best_live_streak") or 0)
@@ -455,8 +528,9 @@ def readiness_card(readiness: dict, *, raw: str | None = None) -> AnswerCard:
             ),
             next_step="Next: check the graded results on this page.",
             details=(
-                f"Longest unbroken live run: {streak} candles (needs {needed}).",
-                (f"Best 5m causal samples: "
+                (f"Longest unbroken live run on any exchange: {streak} "
+                 f"candles (needs {needed})."),
+                (f"Best 5m causal samples on any exchange: "
                  f"{int(readiness.get('best_causal_5m') or 0)}, evaluated "
                  f"{int(readiness.get('best_evaluated_5m') or 0)}."),
             ),
@@ -468,10 +542,11 @@ def readiness_card(readiness: dict, *, raw: str | None = None) -> AnswerCard:
         answer=f"Not yet — {ready} of {configured} exchanges can predict.",
         reason="Collecting is not training: RivaL needs continuous live candles.",
         next_step=(
-            f"Needs {needed} live bars; longest streak is {streak}."
+            f"Needs {needed} live bars; the longest streak on any "
+            f"exchange is {streak}."
         ),
         details=(
-            (f"Best 5m causal samples: "
+            (f"Best 5m causal samples on any exchange: "
              f"{int(readiness.get('best_causal_5m') or 0)}, evaluated "
              f"{int(readiness.get('best_evaluated_5m') or 0)}."),
             f"Stale or blocked: {int(readiness.get('stale_or_blocked') or 0)}.",

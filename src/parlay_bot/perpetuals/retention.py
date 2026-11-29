@@ -86,13 +86,23 @@ AGED_TABLES = (
 
 # A shadow row is folded when a score-hours bucket exists on exactly the
 # key the tally groups by (venue, contract, quote, horizon, family, hour).
-_FOLDED = """EXISTS (SELECT 1 FROM rival_shadow_score_hours AS folded
+# The check is a scalar COUNT, never an EXISTS: the correlation is on the
+# score-hours primary key, so the count is 0 or 1 and the matched set is
+# identical either way — but an EXISTS here is pulled up into a semi-join,
+# and on 2026-11-29 the planner drove that join from the score-hours side
+# (one full stream-history scan per bucket, ~35M buffer touches), taking
+# ~73 s for one 5,000-row batch: past the 60 s statement timeout, so every
+# cleanup run aborted before its later parts. As a scalar subquery the
+# check stays a per-row probe (~0.02 ms), and with the settled/issued_at
+# partial index (idx_rival_model_shadow_folded_retention) the same batch
+# select measured 0.19 s.
+_FOLDED = """(SELECT COUNT(*) FROM rival_shadow_score_hours AS folded
     WHERE folded.venue = rival_model_shadow_forecasts.venue
       AND folded.contract = rival_model_shadow_forecasts.contract
       AND folded.quote = rival_model_shadow_forecasts.quote
       AND folded.horizon_minutes = rival_model_shadow_forecasts.horizon_minutes
       AND folded.family = rival_model_shadow_forecasts.family
-      AND folded.hour = SUBSTR(rival_model_shadow_forecasts.issued_at,1,13))"""
+      AND folded.hour = SUBSTR(rival_model_shadow_forecasts.issued_at,1,13)) > 0"""
 
 # A candle is archived when a verified Drive archive receipt exists on
 # exactly the candle's key (the receipts table's primary key). Receipts
@@ -132,79 +142,110 @@ def _exists(store, table: str) -> bool:
         return False
 
 
+class RetentionPartFailure(RuntimeError):
+    """One or more cleanup parts failed; the rest still ran to completion."""
+
+
+def _part(done: dict[str, int], failures: list, key: str,
+          store, table: str, where: str, params: tuple) -> None:
+    """Run one cleanup part; a failure is logged and recorded, never fatal
+    to the parts after it. run() re-raises once every part has had its
+    chance, so the caller still sees the failure — but one slow or broken
+    part can no longer starve the parts behind it (on 2026-11-29 the
+    folded part's statement timeout aborted every run before the candle
+    part, which runs last, was ever reached)."""
+    try:
+        done[key] = _delete_batched(store, table, where, params)
+    except Exception as exc:  # noqa: BLE001 - isolation is the point
+        _LOG.warning("RivaL prediction cleanup part %s failed: %r", key, exc)
+        failures.append((key, exc))
+
+
 def run(store, now: datetime | None = None) -> dict[str, int]:
-    """One cleanup pass; returns rows deleted per part. Safe to repeat."""
+    """One cleanup pass; returns rows deleted per part. Safe to repeat.
+
+    Parts are failure-isolated: a part that raises is logged and the
+    remaining parts still run; if any part failed, RetentionPartFailure
+    is raised after the pass so the caller still sees the failure."""
     stamp = (now or datetime.now(UTC)).astimezone(UTC)
     done: dict[str, int] = {}
+    failures: list = []
     if _exists(store, "rival_model_shadow_forecasts"):
         marks = ",".join("?" for _ in RETIRED_FAMILIES)
-        done["retired_model_calls"] = _delete_batched(
-            store, "rival_model_shadow_forecasts",
-            f"(family IN ({marks}) OR family LIKE ?)",
-            (*RETIRED_FAMILIES, f"%{RETIRED_SUFFIX}"))
-        done["ungradable_calls"] = _delete_batched(
-            store, "rival_model_shadow_forecasts",
-            "settled_at IS NULL AND target_opened_at<?",
-            ((stamp - UNGRADABLE_AFTER).isoformat(),))
+        _part(done, failures, "retired_model_calls",
+              store, "rival_model_shadow_forecasts",
+              f"(family IN ({marks}) OR family LIKE ?)",
+              (*RETIRED_FAMILIES, f"%{RETIRED_SUFFIX}"))
+        _part(done, failures, "ungradable_calls",
+              store, "rival_model_shadow_forecasts",
+              "settled_at IS NULL AND target_opened_at<?",
+              ((stamp - UNGRADABLE_AFTER).isoformat(),))
         exempt = ",".join("?" for _ in GATE_EXEMPT_FAMILIES)
         folded_cutoff = (stamp - FOLDED_AFTER).isoformat()
         if _exists(store, "rival_shadow_score_hours"):
-            done["folded_shadow_calls"] = _delete_batched(
-                store, "rival_model_shadow_forecasts",
-                f"""settled_at IS NOT NULL AND issued_at<?
+            _part(done, failures, "folded_shadow_calls",
+                  store, "rival_model_shadow_forecasts",
+                  f"""settled_at IS NOT NULL AND issued_at<?
                     AND family NOT IN ({exempt}) AND {_FOLDED}""",
-                (folded_cutoff, *GATE_EXEMPT_FAMILIES))
+                  (folded_cutoff, *GATE_EXEMPT_FAMILIES))
         # Gate-exempt designs keep the plain 45-day age rule until the
         # exemption is lifted after the Dec 1 pooled gate read.
-        done[f"older_than_{KEEP_DAYS}d:rival_model_shadow_forecasts"] = _delete_batched(
-            store, "rival_model_shadow_forecasts",
-            f"family IN ({exempt}) AND issued_at<?",
-            (*GATE_EXEMPT_FAMILIES, (stamp - timedelta(days=KEEP_DAYS)).isoformat()))
+        _part(done, failures,
+              f"older_than_{KEEP_DAYS}d:rival_model_shadow_forecasts",
+              store, "rival_model_shadow_forecasts",
+              f"family IN ({exempt}) AND issued_at<?",
+              (*GATE_EXEMPT_FAMILIES, (stamp - timedelta(days=KEEP_DAYS)).isoformat()))
     if _exists(store, "rival_liq1_features"):
-        done["retired_liq_inputs"] = _delete_batched(store, "rival_liq1_features", "1=1", ())
+        _part(done, failures, "retired_liq_inputs",
+              store, "rival_liq1_features", "1=1", ())
     cutoff = (stamp - timedelta(days=KEEP_DAYS)).isoformat()
     for table, column in AGED_TABLES:
         if _exists(store, table):
-            done[f"older_than_{KEEP_DAYS}d:{table}"] = _delete_batched(
-                store, table, f"{column}<?", (cutoff,))
+            _part(done, failures, f"older_than_{KEEP_DAYS}d:{table}",
+                  store, table, f"{column}<?", (cutoff,))
     post = (stamp - timedelta(days=POST_SETTLEMENT_DAYS)).isoformat()
     if _exists(store, "rival_forward_paths"):
-        done[f"settled_older_than_{POST_SETTLEMENT_DAYS}d:rival_forward_paths"] = \
-            _delete_batched(
-                store, "rival_forward_paths",
-                "(state='settled' OR settled_at IS NOT NULL) AND issued_at<?",
-                (post,))
+        _part(done, failures,
+              f"settled_older_than_{POST_SETTLEMENT_DAYS}d:rival_forward_paths",
+              store, "rival_forward_paths",
+              "(state='settled' OR settled_at IS NOT NULL) AND issued_at<?",
+              (post,))
     for table in ("rival_family_quote_shadow", "rival_stream_shadow"):
         if _exists(store, table):
             # MISSED_EXIT rows have exit_at NULL: held, never matched here.
-            done[f"exited_older_than_{POST_SETTLEMENT_DAYS}d:{table}"] = \
-                _delete_batched(
-                    store, table,
-                    "state='EXIT_QUOTED' AND exit_at IS NOT NULL AND issued_at<?",
-                    (post,))
+            _part(done, failures,
+                  f"exited_older_than_{POST_SETTLEMENT_DAYS}d:{table}",
+                  store, table,
+                  "state='EXIT_QUOTED' AND exit_at IS NOT NULL AND issued_at<?",
+                  (post,))
     if _exists(store, "rival_polymarket_observations"):
-        done[f"learned_older_than_{POST_SETTLEMENT_DAYS}d:"
-             "rival_polymarket_observations"] = _delete_batched(
-                store, "rival_polymarket_observations",
-                "observed_at<? AND learned_at IS NOT NULL AND expires_at<?",
-                (post, stamp.isoformat()))
+        _part(done, failures,
+              f"learned_older_than_{POST_SETTLEMENT_DAYS}d:"
+              "rival_polymarket_observations",
+              store, "rival_polymarket_observations",
+              "observed_at<? AND learned_at IS NOT NULL AND expires_at<?",
+              (post, stamp.isoformat()))
     if _exists(store, "odds_changes"):
-        done[f"archived_older_than_{POST_SETTLEMENT_DAYS}d:odds_changes"] = \
-            _delete_batched(
-                store, "odds_changes",
-                "archived_batch_id IS NOT NULL AND first_seen<? AND last_seen<?",
-                (post, post))
+        _part(done, failures,
+              f"archived_older_than_{POST_SETTLEMENT_DAYS}d:odds_changes",
+              store, "odds_changes",
+              "archived_batch_id IS NOT NULL AND first_seen<? AND last_seen<?",
+              (post, post))
     if _exists(store, "perp_market_candles") and \
             _exists(store, "perp_candle_archive_receipts"):
         # DB diet Step 3: failure-atomic — the receipt check is inside
         # the predicate, so an unreceipted candle can never match, and
         # the age check keeps every candle inside the hot window.
-        done[f"archived_older_than_{CANDLE_HOT_DAYS}d:perp_market_candles"] = \
-            _delete_batched(
-                store, "perp_market_candles",
-                f"opened_at<? AND {_ARCHIVED}",
-                ((stamp - timedelta(days=CANDLE_HOT_DAYS)).isoformat(),))
+        _part(done, failures,
+              f"archived_older_than_{CANDLE_HOT_DAYS}d:perp_market_candles",
+              store, "perp_market_candles",
+              f"opened_at<? AND {_ARCHIVED}",
+              ((stamp - timedelta(days=CANDLE_HOT_DAYS)).isoformat(),))
     if any(done.values()):
         _LOG.info("RivaL prediction cleanup deleted %s",
                   ", ".join(f"{k}={v}" for k, v in done.items() if v))
+    if failures:
+        keys = ", ".join(key for key, _ in failures)
+        raise RetentionPartFailure(
+            f"cleanup parts failed: {keys}") from failures[0][1]
     return done

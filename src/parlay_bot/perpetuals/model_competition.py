@@ -231,6 +231,21 @@ class ShadowModelCompetition:
                 WHERE settled_at IS NOT NULL AND outcome_up IN (0,1)
                   AND model_brier BETWEEN 0 AND 1
                   AND incumbent_brier BETWEEN 0 AND 1;
+            -- Retention's folded rule (DB diet Step 2) selects settled
+            -- rows by issued_at range in small batches. Without an
+            -- issued_at-led path the planner drove the batch select from
+            -- the score-hours side (one stream-history scan per bucket),
+            -- ~73 s per 5,000-row batch on production (2026-11-29) —
+            -- past the 60 s statement timeout, aborting every cleanup
+            -- run before its later parts. The partial predicate matches
+            -- the rule's settled condition exactly. On the live database
+            -- this index was built CONCURRENTLY ahead of the code deploy
+            -- (a plain build inside startup DDL would lock the 3.7M-row
+            -- ledger); this declaration keeps fresh installs identical
+            -- and is a no-op where the index already exists.
+            CREATE INDEX IF NOT EXISTS idx_rival_model_shadow_folded_retention
+                ON rival_model_shadow_forecasts (issued_at)
+                WHERE settled_at IS NOT NULL;
             """)
             # Stops recorded by early_stop: issue() reads this on every
             # stream, so it must exist wherever the ledger does.

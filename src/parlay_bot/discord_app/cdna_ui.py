@@ -17,14 +17,30 @@ _LOG = logging.getLogger(__name__)
 
 
 async def verify_cdna_owner(interaction: discord.Interaction, owner_id: int) -> bool:
-    """Both the private menu owner and the real application owner must match."""
+    """Both the private menu owner and the real application owner must match.
+
+    When the client carries the menu's OwnerGate, the gate decides (the
+    same pattern as the API-limits action): it knows team-owned
+    applications and configured owner IDs, while a direct
+    ``application_info().owner`` comparison locks the verified owner out
+    whenever the application belongs to a team. Without a gate, fall
+    back to application info and accept the application owner or any
+    member of the owning team.
+    """
     if interaction.user.id != owner_id:
         return False
+    gate = getattr(interaction.client, "owner_gate", None)
+    if gate is not None:
+        return await gate.allows(interaction)
     try:
         app = await asyncio.wait_for(interaction.client.application_info(), timeout=3)
     except (TimeoutError, discord.HTTPException):
         return False
-    return getattr(getattr(app, "owner", None), "id", None) == owner_id
+    if getattr(getattr(app, "owner", None), "id", None) == owner_id:
+        return True
+    members = getattr(getattr(app, "team", None), "members", None) or ()
+    return any(getattr(getattr(m, "user", None), "id", None) == owner_id
+               for m in members)
 
 
 def cdna_coin_embed(

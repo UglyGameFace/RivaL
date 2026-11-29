@@ -166,6 +166,74 @@ def test_while_building_the_background_refresh_keeps_its_last_verdict(store):
     assert first == {} and monitor.paired_scores()[0] == ()
 
 
+def _old_hour_rows(store, hour_start):
+    """Graded rows, one void settlement and one never-settled row, one hour."""
+    with store.connect() as conn:
+        for i, (family, m, b) in enumerate((("knn21_v1", .16, .25),
+                                            ("knn21_v1", .09, .36),
+                                            ("gaussian_nb_v1", .25, .25))):
+            issued = hour_start + timedelta(minutes=10 * i)
+            conn.execute(
+                """INSERT INTO rival_model_shadow_forecasts (venue,contract,quote,asset,
+                     horizon_minutes,family,reference_opened_at,issued_at,target_opened_at,
+                     probability_up,incumbent_up,baseline_up,training_count,training_sha256,
+                     settled_at,outcome_up,model_brier,incumbent_brier,baseline_brier)
+                   VALUES ('okx','BTC-USD','USD','BTC',60,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (family, (issued - timedelta(minutes=5)).isoformat(), issued.isoformat(),
+                 (issued + timedelta(minutes=60)).isoformat(), .5, .5, .5, 0, "s" * 64,
+                 issued.isoformat(), 1, m, b, .25))
+        void = hour_start + timedelta(minutes=40)
+        conn.execute(
+            """INSERT INTO rival_model_shadow_forecasts (venue,contract,quote,asset,
+                 horizon_minutes,family,reference_opened_at,issued_at,target_opened_at,
+                 probability_up,incumbent_up,baseline_up,training_count,training_sha256,
+                 settled_at,outcome_up,model_brier,incumbent_brier,baseline_brier)
+               VALUES ('okx','BTC-USD','USD','BTC',60,'knn21_v1',?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            ((void - timedelta(minutes=5)).isoformat(), void.isoformat(),
+             (void + timedelta(minutes=60)).isoformat(), .5, .5, .5, 0, "s" * 64,
+             void.isoformat(), None, None, None, None))
+
+
+def test_backfill_tallies_old_hours_exactly_and_idempotently(store):
+    hour_start = (NOW - timedelta(days=20)).replace(minute=0, second=0, microsecond=0)
+    _old_hour_rows(store, hour_start)
+    dry = tally.backfill(store, NOW, dry_run=True)
+    assert dry["hours"] == 1 and dry["buckets"] == 2
+    assert dry["graded_rows"] == 3 and dry["null_brier_rows"] == 1
+    with store.connect() as conn:      # the dry run wrote nothing
+        assert conn.execute("SELECT COUNT(*) AS n FROM rival_shadow_score_hours"
+                            ).fetchone()["n"] == 0
+        assert conn.execute("SELECT COUNT(*) AS n FROM rival_shadow_score_built"
+                            ).fetchone()["n"] == 0
+    done = tally.backfill(store, NOW)
+    assert done["hours"] == 1 and done["buckets"] == 2
+    assert done["graded_rows"] == 3 and done["null_brier_rows"] == 1
+    assert done["per_venue"]["okx"]["hours"] == 1
+    with store.connect() as conn:
+        expected = conn.execute(tally._TALLY, (
+            "okx", hour_start.isoformat(),
+            (hour_start + timedelta(hours=1)).isoformat())).fetchall()
+        stored = conn.execute(
+            "SELECT * FROM rival_shadow_score_hours WHERE venue='okx'").fetchall()
+    assert len(stored) == len(expected) == 2
+    for want in expected:
+        got = next(r for r in stored if r["family"] == want["family"])
+        assert int(got["n"]) == int(want["n"])
+        for col in ("model_sum", "incumbent_sum", "loss_sq_sum"):
+            assert float(got[col]) == pytest.approx(float(want[col]))
+    again = tally.backfill(store, NOW)     # re-running changes nothing
+    assert again["hours"] == 0 and again["buckets"] == 0
+    with store.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) AS n FROM rival_shadow_score_hours"
+                            ).fetchone()["n"] == 2
+
+
+def test_backfill_skips_hours_still_inside_the_live_window(store):
+    _rows(store, count=200, seed=7, minutes=6 * 24 * 60)  # inside the window
+    done = tally.backfill(store, NOW)
+    assert done["hours"] == 0
+
+
 def test_venue_hour_index_is_created_with_the_tally_schema(store):
     """The window read and the rebuild delete filter (venue, hour range)
     while the primary key puts hour last; initialize must create the

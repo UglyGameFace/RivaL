@@ -177,6 +177,121 @@ def _hours(start: datetime, end: datetime):
         hour += timedelta(hours=1)
 
 
+BACKFILL_CHUNK = timedelta(hours=24)
+
+
+def backfill(store, now: datetime | None = None, *, dry_run: bool = False) -> dict:
+    """Tally every old hour the live 7-day window builder will never reach.
+
+    The window builder only tallies hours inside ``now - WINDOW`` onward, so
+    settled rows older than that were never folded into
+    ``rival_shadow_score_hours`` — the fold gap the DB-diet replay found
+    (knn21_v1 / gaussian_nb_v1, ~200k graded rows). This walks every
+    (venue, hour) older than the window that ``rival_shadow_score_built``
+    does not cover and tallies it with the same ``_build`` mechanics, so a
+    re-run changes nothing (``_build`` deletes the range's buckets before
+    re-inserting, and the built marks upsert).
+
+    An hour is tallied only once all of its rows are final: the whole hour
+    must end at least ``GIVE_UP_AFTER`` before ``now``, so every row in it
+    is either settled or past the point where it ever will be. Rows with a
+    NULL model or incumbent Brier (void settlements) can never tally —
+    ``_TALLY`` excludes them by construction; they are counted and
+    reported, never forced in.
+
+    ``dry_run`` counts what would be tallied and writes nothing.
+    """
+    stamp = (now or datetime.now(UTC)).astimezone(UTC)
+    initialize(store)
+    # Hours the window builder can still reach start at first_whole; the
+    # backfill owns everything strictly before it.
+    window_start = _hour(stamp - WINDOW) + timedelta(hours=1)
+    # Finality guard: an hour [h, h+1h) is final once h+1h+GIVE_UP <= now.
+    final_end = _hour(stamp - GIVE_UP_AFTER)
+    horizon = min(window_start, final_end)
+    result: dict = {"hours": 0, "buckets": 0, "graded_rows": 0,
+                    "null_brier_rows": 0, "per_venue": {}}
+    with store.connect() as conn:
+        venues = [str(r["venue"]) for r in conn.execute(
+            "SELECT DISTINCT venue FROM rival_model_shadow_forecasts ORDER BY venue"
+        ).fetchall()]
+    for venue in venues:
+        with store.connect() as conn:
+            built = {str(r["hour"]) for r in conn.execute(
+                "SELECT hour FROM rival_shadow_score_built WHERE venue=? AND hour<?",
+                (venue, _key(horizon))).fetchall()}
+            present = [datetime.fromisoformat(str(r["hour"]) + ":00:00+00:00")
+                       for r in conn.execute(
+                           """SELECT DISTINCT SUBSTR(issued_at,1,13) AS hour
+                              FROM rival_model_shadow_forecasts
+                              WHERE venue=? AND issued_at<? ORDER BY hour""",
+                           (venue, horizon.isoformat())).fetchall()]
+        todo = [h for h in present if _key(h) not in built]
+        if not todo:
+            continue
+        venue_counts = {"hours": 0, "buckets": 0, "graded_rows": 0,
+                        "null_brier_rows": 0}
+        # Contiguous runs, tallied BACKFILL_CHUNK at a time so one _build
+        # statement set stays bounded however wide the gap is.
+        runs: list[tuple[datetime, datetime]] = []
+        start = prev = todo[0]
+        for hour in todo[1:]:
+            if hour != prev + timedelta(hours=1):
+                runs.append((start, prev + timedelta(hours=1)))
+                start = hour
+            prev = hour
+        runs.append((start, prev + timedelta(hours=1)))
+        for run_start, run_end in runs:
+            chunk_start = run_start
+            while chunk_start < run_end:
+                chunk_end = min(chunk_start + BACKFILL_CHUNK, run_end)
+                with store.connect() as conn:
+                    graded = int(conn.execute(
+                        """SELECT COUNT(*) AS n FROM rival_model_shadow_forecasts
+                           WHERE venue=? AND issued_at>=? AND issued_at<?
+                             AND settled_at IS NOT NULL
+                             AND model_brier IS NOT NULL
+                             AND incumbent_brier IS NOT NULL""",
+                        (venue, chunk_start.isoformat(),
+                         chunk_end.isoformat())).fetchone()["n"])
+                    void = int(conn.execute(
+                        """SELECT COUNT(*) AS n FROM rival_model_shadow_forecasts
+                           WHERE venue=? AND issued_at>=? AND issued_at<?
+                             AND settled_at IS NOT NULL
+                             AND (model_brier IS NULL OR incumbent_brier IS NULL)""",
+                        (venue, chunk_start.isoformat(),
+                         chunk_end.isoformat())).fetchone()["n"])
+                    if not dry_run:
+                        _build(conn, venue, chunk_start, chunk_end, stamp)
+                        buckets = int(conn.execute(
+                            """SELECT COUNT(*) AS n FROM rival_shadow_score_hours
+                               WHERE venue=? AND hour>=? AND hour<?""",
+                            (venue, _key(chunk_start),
+                             _key(chunk_end))).fetchone()["n"])
+                    else:
+                        buckets = int(conn.execute(
+                            """SELECT COUNT(*) AS n FROM (
+                                 SELECT DISTINCT contract,quote,horizon_minutes,
+                                        family,SUBSTR(issued_at,1,13) AS hour
+                                 FROM rival_model_shadow_forecasts
+                                 WHERE venue=? AND issued_at>=? AND issued_at<?
+                                   AND settled_at IS NOT NULL
+                                   AND model_brier IS NOT NULL
+                                   AND incumbent_brier IS NOT NULL) AS t""",
+                            (venue, chunk_start.isoformat(),
+                             chunk_end.isoformat())).fetchone()["n"])
+                hours = int((chunk_end - chunk_start) / timedelta(hours=1))
+                venue_counts["hours"] += hours
+                venue_counts["buckets"] += buckets
+                venue_counts["graded_rows"] += graded
+                venue_counts["null_brier_rows"] += void
+                chunk_start = chunk_end
+        result["per_venue"][venue] = venue_counts
+        for key in ("hours", "buckets", "graded_rows", "null_brier_rows"):
+            result[key] += venue_counts[key]
+    return result
+
+
 def window_scores(store, now: datetime) -> list[dict] | None:
     """Per stream, horizon and family: n, mean scores, loss square, days, last issued.
 

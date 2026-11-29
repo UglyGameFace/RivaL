@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-from parlay_bot.perpetuals import retention
+from parlay_bot.perpetuals import retention, shadow_score_hours
 from parlay_bot.perpetuals.model_competition import ShadowModelCompetition
 from parlay_bot.storage.hot import SQLiteHotStore
 
@@ -46,7 +46,9 @@ def test_cleanup_deletes_retired_ungradable_and_old_rows_only(tmp_path, monkeypa
                 _row(conn, "regime_v1", issued=recent, ref=100 + k)        # kept
                 _row(conn, "pooled_5m_1273de73aa15", issued=recent, ref=200 + k)  # kept
             _row(conn, "knn21_v1", issued=NOW - timedelta(days=20), settled=False)  # ungradable
-            _row(conn, "knn21_v1", issued=NOW - timedelta(days=50), ref=1)          # > 45 days
+            # > 45 days but settled and NOT folded into score hours: held by
+            # the DB-diet fold check (unfolded evidence exists nowhere else).
+            _row(conn, "knn21_v1", issued=NOW - timedelta(days=50), ref=1)
             _row(conn, "knn21_v1", issued=NOW - timedelta(days=40), ref=2)          # kept
             _row(conn, "knn21_v1", issued=NOW - timedelta(days=2), settled=False, ref=3)  # kept
             conn.execute("CREATE TABLE rival_liq1_features (issued_at TEXT)")
@@ -56,8 +58,8 @@ def test_cleanup_deletes_retired_ungradable_and_old_rows_only(tmp_path, monkeypa
         assert done["retired_model_calls"] == 12
         assert done["ungradable_calls"] == 1
         assert done["retired_liq_inputs"] == 5
-        assert done["older_than_45d:rival_model_shadow_forecasts"] == 1
-        assert _families(store) == [("knn21_v1", 2), ("pooled_5m_1273de73aa15", 3),
+        assert done["older_than_45d:rival_model_shadow_forecasts"] == 0
+        assert _families(store) == [("knn21_v1", 3), ("pooled_5m_1273de73aa15", 3),
                                     ("regime_v1", 3)]
         assert retention.run(store, now=NOW)["retired_model_calls"] == 0   # repeat is a no-op
     finally:
@@ -68,6 +70,105 @@ def test_cleanup_skips_tables_that_do_not_exist(tmp_path):
     store = SQLiteHotStore(tmp_path / "empty.sqlite")
     try:
         assert retention.run(store, now=NOW) == {}
+    finally:
+        store.close()
+
+
+def _fold(conn, family, issued):
+    """Insert the score-hours bucket a tally of this row's hour produces."""
+    conn.execute(
+        """INSERT INTO rival_shadow_score_hours (venue,contract,quote,horizon_minutes,
+             family,hour,n,model_sum,incumbent_sum,loss_sq_sum,first_day,last_day,
+             last_issued) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        ("okx", "BTC-USDT-SWAP", "USDT", 5, family, issued.isoformat()[:13],
+         1, .16, .25, .0081, "2026-12-01", "2026-12-01", issued.isoformat()))
+
+
+def test_folded_shadow_rule_deletes_only_folded_settled_old_nonexempt(tmp_path):
+    store = SQLiteHotStore(tmp_path / "diet.sqlite")
+    try:
+        ShadowModelCompetition(store).initialize()
+        shadow_score_hours.initialize(store)
+        old = NOW - timedelta(days=20)
+        exempt_old = NOW - timedelta(days=50)
+        with store.connect() as conn:
+            _row(conn, "knn21_v1", issued=old, ref=1)                 # folded: deleted
+            _fold(conn, "knn21_v1", old)
+            _row(conn, "gaussian_nb_v1", issued=old, ref=2)           # unfolded: held
+            _row(conn, "pooled_5m_1273de73aa15", issued=old, ref=3)   # exempt: held
+            _fold(conn, "pooled_5m_1273de73aa15", old)
+            _row(conn, "pooled_15m_1a10acfb6945", issued=exempt_old, ref=4)  # exempt >45d
+            # Unsettled with a >14d target: the pre-existing ungradable
+            # purge takes it (never the folded rule, which needs settled_at).
+            _row(conn, "knn21_v1", issued=old, settled=False, ref=5)
+            _row(conn, "knn21_v1", issued=NOW - timedelta(days=10), ref=6)   # folded, young
+            _fold(conn, "knn21_v1", NOW - timedelta(days=10))
+            _row(conn, "knn21_v1", issued=NOW - timedelta(days=10),
+                 settled=False, ref=7)                        # unsettled: held
+        done = retention.run(store, now=NOW)
+        assert done["folded_shadow_calls"] == 1
+        assert done["ungradable_calls"] == 1
+        assert done["older_than_45d:rival_model_shadow_forecasts"] == 1
+        assert _families(store) == [("gaussian_nb_v1", 1), ("knn21_v1", 2),
+                                    ("pooled_5m_1273de73aa15", 1)]
+    finally:
+        store.close()
+
+
+def test_post_settlement_rules_hold_unresolved_rows(tmp_path):
+    store = SQLiteHotStore(tmp_path / "post.sqlite")
+    try:
+        old = (NOW - timedelta(days=20)).isoformat()
+        recent = (NOW - timedelta(days=3)).isoformat()
+        with store.connect() as conn:
+            conn.execute("CREATE TABLE rival_forward_paths "
+                         "(state TEXT, settled_at TEXT, issued_at TEXT)")
+            conn.execute("INSERT INTO rival_forward_paths VALUES ('settled', ?, ?)",
+                         (old, old))                       # deleted
+            conn.execute("INSERT INTO rival_forward_paths VALUES ('ambiguous', ?, ?)",
+                         (old, old))                       # settled_at set: deleted
+            conn.execute("INSERT INTO rival_forward_paths VALUES ('pending', NULL, ?)",
+                         (old,))                           # pending: held
+            conn.execute("INSERT INTO rival_forward_paths VALUES ('settled', ?, ?)",
+                         (recent, recent))                 # young: held
+            for table in ("rival_family_quote_shadow", "rival_stream_shadow"):
+                conn.execute(f"CREATE TABLE {table} "
+                             "(state TEXT, exit_at TEXT, issued_at TEXT)")
+                conn.execute(f"INSERT INTO {table} VALUES ('EXIT_QUOTED', ?, ?)",
+                             (old, old))                   # deleted
+                conn.execute(f"INSERT INTO {table} VALUES ('MISSED_EXIT', NULL, ?)",
+                             (old,))                       # held: no exit time
+                conn.execute(f"INSERT INTO {table} VALUES ('OPEN', NULL, ?)",
+                             (old,))                       # held
+            conn.execute("CREATE TABLE rival_polymarket_observations "
+                         "(observed_at TEXT, learned_at TEXT, expires_at TEXT)")
+            conn.execute("INSERT INTO rival_polymarket_observations VALUES (?, ?, ?)",
+                         (old, old, old))                  # deleted
+            conn.execute("INSERT INTO rival_polymarket_observations VALUES (?, NULL, ?)",
+                         (old, old))                       # unlearned: held
+            conn.execute("INSERT INTO rival_polymarket_observations VALUES (?, ?, ?)",
+                         (old, old, (NOW + timedelta(days=1)).isoformat()))  # unexpired
+            conn.execute("CREATE TABLE odds_changes "
+                         "(archived_batch_id TEXT, first_seen TEXT, last_seen TEXT)")
+            conn.execute("INSERT INTO odds_changes VALUES ('b1', ?, ?)",
+                         (old, old))                       # deleted
+            conn.execute("INSERT INTO odds_changes VALUES (NULL, ?, ?)",
+                         (old, old))                       # unarchived: held
+            conn.execute("INSERT INTO odds_changes VALUES ('b2', ?, ?)",
+                         (old, recent))                    # last_seen young: held
+        done = retention.run(store, now=NOW)
+        assert done["settled_older_than_14d:rival_forward_paths"] == 2
+        assert done["exited_older_than_14d:rival_family_quote_shadow"] == 1
+        assert done["exited_older_than_14d:rival_stream_shadow"] == 1
+        assert done["learned_older_than_14d:rival_polymarket_observations"] == 1
+        assert done["archived_older_than_14d:odds_changes"] == 1
+        with store.connect() as conn:
+            assert conn.execute("SELECT COUNT(*) AS n FROM rival_forward_paths"
+                                ).fetchone()["n"] == 2
+            for table in ("rival_family_quote_shadow", "rival_stream_shadow"):
+                states = sorted(r["state"] for r in conn.execute(
+                    f"SELECT state FROM {table}"))
+                assert states == ["MISSED_EXIT", "OPEN"]
     finally:
         store.close()
 

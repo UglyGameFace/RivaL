@@ -162,7 +162,9 @@ _FIELD_GROUPS = {
         "five": ("Forward 5-minute evaluation", "Math 5m"),
         "fifteen": ("Forward 15-minute evaluation", "Math 15m"),
         "calibration": ("Forward 5m calibration", "Forward 15m calibration"),
-        "ledger": ("Prediction ledger · prospective",),
+        "ledger": ("Prediction ledger · graded",
+                   "Prediction ledger · awaiting outcome",
+                   "Prediction ledger · prospective"),
         "costs": ("Execution cost verification", "How accuracy is audited"),
         "method": ("How accuracy is audited",),
         # PR-5: Math's old "Is RivaL learning?" section, now a detail
@@ -180,6 +182,8 @@ _FIELD_GROUPS = {
         "accuracy": ("Forward 5-minute evaluation",
                      "Forward 15-minute evaluation", "Research verdict",
                      "Forward 5m calibration", "Forward 15m calibration",
+                     "Prediction ledger · graded",
+                     "Prediction ledger · awaiting outcome",
                      "Prediction ledger · prospective"),
         # Menu untangle Phase 1: the learning explainer ("How is RivaL
         # learning?") is NOT a landing field any more — it repeated on
@@ -2121,34 +2125,47 @@ class ResearchDashboard(discord.ui.View):
                 try:
                     issued = await asyncio.to_thread(
                         ForwardAccuracyMonitor(self.market).recent_issued,
-                        asset=self.asset, limit=3,
+                        asset=self.asset, limit=8,
                     )
-                    lines = []
+                    # B6: settled and awaiting predictions are separate
+                    # labeled groups; the newest rows are almost always
+                    # unsettled, so one mixed list hid every settled row.
+                    grouped: dict[str, list[str]] = {
+                        "Prediction ledger · graded": [],
+                        "Prediction ledger · awaiting outcome": [],
+                    }
                     for pred in issued:
                         when = datetime.fromisoformat(
                             str(pred["issued_at"])
                         )
                         if when.utcoffset() is None:
                             continue
-                        done = (
-                            "settled" if pred["settled_at"] else "awaiting outcome"
-                        )
-                        lines.append(
+                        grouped[
+                            "Prediction ledger · graded"
+                            if pred["settled_at"] else
+                            "Prediction ledger · awaiting outcome"
+                        ].append(
                             f"**{pred['horizon_minutes']}m** "
                             f"{pred['venue']} · P(up) "
                             f"**{float(pred['probability_up']):.3f}** · "
-                            f"issued {discord.utils.format_dt(when, style='R')} "
-                            f"· {done}"
+                            f"issued {discord.utils.format_dt(when, style='R')}"
                         )
-                    embed.add_field(
-                        name="Prediction ledger · prospective",
-                        value=fit_embed_field_value(
-                            "\n".join(lines) if lines else
-                            "No pre-outcome mathematical predictions "
-                            "have been issued yet. Do not fabricate signals."
-                        ),
-                        inline=False,
-                    )
+                    rendered = False
+                    for name, lines in grouped.items():
+                        if lines:
+                            rendered = True
+                            embed.add_field(
+                                name=name,
+                                value=fit_embed_field_value("\n".join(lines)),
+                                inline=False,
+                            )
+                    if not rendered:
+                        embed.add_field(
+                            name="Prediction ledger · prospective",
+                            value="No pre-outcome mathematical predictions "
+                                  "have been issued yet. Do not fabricate signals.",
+                            inline=False,
+                        )
                 except Exception:  # noqa: BLE001
                     _LOG.exception("RivaL forward prediction ledger unavailable")
                     embed.add_field(

@@ -39,7 +39,9 @@ async def test_legacy_feed_link_shows_real_cycle_health_on_one_page(tmp_path) ->
         assert home.page == "performance"
         embeds = await home.render_embeds()
         fields = _all_fields(embeds)
-        assert len(fields) == 2
+        # Phase 1 dedup: Health is this one field now; the XMarket
+        # block's one home is the Models view.
+        assert set(fields) == {"Running and baseline checks"}
         health = fields["Running and baseline checks"]
         assert "⚠️ 0/1 exchanges live (behind: hyperliquid)" in health
         assert "⚠️ predictions: no run recorded yet" in health
@@ -133,7 +135,8 @@ async def test_feed_read_failure_does_not_hide_recorded_cycle(tmp_path, monkeypa
         status = _all_fields(embeds)["Running and baseline checks"]
         assert "feeds: couldn't check" in status
         assert "✅ predictions just now" in status
-        assert len(_all_fields(embeds)) == 2
+        # Phase 1 dedup: Health renders its one field only.
+        assert len(_all_fields(embeds)) == 1
     finally:
         home.stop()
         await bot.zip_resolver.aclose()

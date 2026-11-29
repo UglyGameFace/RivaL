@@ -228,12 +228,46 @@ def _missing_checks(candidate: dict) -> str:
     return ", ".join(missing) or "approval"
 
 
-def proof_card(proof: dict, *, raw_text: str) -> AnswerCard:
+def _headline_evaluation(evaluations: list, horizon: int | None) -> dict:
+    """Which evaluation the proof headline speaks for (B7).
+
+    The evaluations arrive sorted by horizon, so taking the first one
+    made the 5-minute scope the headline no matter which scope the
+    reader cared about — a 60m model's "missing" list could be its 5m
+    scope's. Prefer the screen's selected horizon when given; otherwise
+    headline the valid evaluation furthest along the binding gate
+    (most graded targets, then most days), never an invalid one while
+    a valid one exists.
+    """
+    if horizon is not None:
+        match = next(
+            (ev for ev in evaluations if ev.get("horizon") == horizon), None,
+        )
+        if match is not None:
+            return match
+
+    def progress(ev: dict) -> tuple[int, int, int]:
+        candidate = ev.get("candidate") or {}
+        if not candidate.get("valid", True):
+            return (-1, -1, 0)
+        return (
+            int(candidate.get("targets") or 0),
+            int(candidate.get("days") or 0),
+            -int(ev.get("horizon") or 0),
+        )
+
+    return max(evaluations, key=progress)
+
+
+def proof_card(proof: dict, *, raw_text: str,
+               horizon: int | None = None) -> AnswerCard:
     """Answer-first card for "Is any model proven better?".
 
     ``proof`` is the ``proof_progress()`` dict; ``raw_text`` is the
     original ``proof_progress_text(proof)`` — the full per-horizon
     check table, which keeps internal family ids under "Raw numbers:".
+    ``horizon`` is the screen's selected horizon when it has one; the
+    headline speaks for that scope (see ``_headline_evaluation``).
     """
     evaluations = proof.get("evaluations") or []
     if not evaluations:
@@ -270,7 +304,7 @@ def proof_card(proof: dict, *, raw_text: str) -> AnswerCard:
             ),
             raw=raw_text,
         )
-    top = evaluations[0]
+    top = _headline_evaluation(evaluations, horizon)
     candidate = top.get("candidate") or {}
     if not candidate.get("valid", True):
         return AnswerCard(
@@ -284,6 +318,15 @@ def proof_card(proof: dict, *, raw_text: str) -> AnswerCard:
     name = rename_text(str(candidate.get("name") or "test model"))
     targets = int(candidate.get("targets") or 0)
     days = int(candidate.get("days") or 0)
+    # With several scopes evaluated, name the one the headline speaks
+    # for; the rest stay under Raw numbers (B7).
+    scope_note: tuple[str, ...] = ()
+    if len(evaluations) > 1:
+        scope_note = (
+            (f"Headline check: the {int(top.get('horizon') or 0)}-minute "
+             "scope (furthest along); the other scopes are under "
+             "Raw numbers."),
+        )
     return AnswerCard(
         question="Is any model proven better?",
         verdict="Not yet",
@@ -294,6 +337,7 @@ def proof_card(proof: dict, *, raw_text: str) -> AnswerCard:
         ),
         details=(
             f"{targets:,} graded targets over {days} days.",
+            *scope_note,
             (f"Quote coverage "
              f"{float(candidate.get('quote_coverage') or 0):.0%} on "
              f"{int(candidate.get('closed_quotes') or 0):,} of "

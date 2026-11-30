@@ -29,7 +29,7 @@ def test_no_saved_evaluations_cannot_claim_profit(learning_store):
 
 
 def test_only_exact_fresh_paper_candidate_can_pass_all_gates(learning_store):
-    now = datetime(2026, 11, 2, 16, tzinfo=UTC)
+    now = datetime(2026, 12, 20, 16, tzinfo=UTC)
     winner = _seed(learning_store, now)
     decision = FamilyPromotion(learning_store).evaluate(
         now=now, contract="BTC", quote="USDC", horizon=5, **_scope(),
@@ -65,7 +65,7 @@ def test_only_exact_fresh_paper_candidate_can_pass_all_gates(learning_store):
 
 
 def test_inadequate_quotes_show_missing_coverage_not_a_win(learning_store):
-    now = datetime(2026, 11, 2, 16, tzinfo=UTC)
+    now = datetime(2026, 12, 20, 16, tzinfo=UTC)
     _seed(learning_store, now, quote_count=110)
     decision = FamilyPromotion(learning_store).evaluate(
         now=now, contract="BTC", quote="USDC", horizon=5, **_scope(),
@@ -82,7 +82,7 @@ def test_inadequate_quotes_show_missing_coverage_not_a_win(learning_store):
 
 def test_perfect_raw_quotes_are_not_full_qualification_without_minimum_counts(learning_store):
     """100% of 19 observed exits does not mean 150 qualified windows."""
-    now = datetime(2026, 11, 2, 16, tzinfo=UTC)
+    now = datetime(2026, 12, 20, 16, tzinfo=UTC)
     winner = _seed(learning_store, now)
     FamilyPromotion(learning_store).evaluate(
         now=now, contract="BTC", quote="USDC", horizon=5, **_scope(),
@@ -114,7 +114,7 @@ def test_perfect_raw_quotes_are_not_full_qualification_without_minimum_counts(le
 
 
 def test_bad_saved_proof_never_becomes_qualified(learning_store):
-    now = datetime(2026, 11, 2, 16, tzinfo=UTC)
+    now = datetime(2026, 12, 20, 16, tzinfo=UTC)
     _seed(learning_store, now)
     FamilyPromotion(learning_store).evaluate(
         now=now, contract="BTC", quote="USDC", horizon=5, **_scope(),
@@ -138,7 +138,7 @@ def test_bad_saved_proof_never_becomes_qualified(learning_store):
 
 def test_xmarket_candidate_keeps_its_own_source_exact_quote_verdict(learning_store):
     """The best incumbent rival cannot conceal XMarket's unqualified cost gap."""
-    now = datetime(2026, 11, 2, 16, tzinfo=UTC)
+    now = datetime(2026, 12, 20, 16, tzinfo=UTC)
     winner = _seed(learning_store, now)
     verdict = FamilyPromotion(learning_store).evaluate(
         now=now, contract="BTC", quote="USDC", horizon=5, **_scope(),
@@ -199,7 +199,7 @@ def test_xmarket_candidate_keeps_its_own_source_exact_quote_verdict(learning_sto
 
 @pytest.mark.asyncio
 async def test_progress_is_a_lightweight_navigable_results_section(learning_store):
-    now = datetime(2026, 11, 2, 16, tzinfo=UTC)
+    now = datetime(2026, 12, 20, 16, tzinfo=UTC)
     _seed(learning_store, now, quote_count=110)
     FamilyPromotion(learning_store).evaluate(
         now=now, contract="BTC", quote="USDC", horizon=5, **_scope(),
@@ -231,7 +231,7 @@ async def test_progress_is_a_lightweight_navigable_results_section(learning_stor
         panel.stop()
 
 def test_quote_gap_and_overlap_evidence_is_visible_and_fail_closed(learning_store):
-    now = datetime(2026, 11, 2, 16, tzinfo=UTC)
+    now = datetime(2026, 12, 20, 16, tzinfo=UTC)
     _seed(learning_store, now, quote_count=110)
     FamilyPromotion(learning_store).evaluate(
         now=now, contract="BTC", quote="USDC", horizon=5, **_scope(),

@@ -63,10 +63,10 @@ def _bot_scope(store, stamp):
     return slot, select_family_proof_scope(selection, hour_slot=slot)
 
 
-def _horizon5_stamp() -> datetime:
-    """First boundary at/after NOW whose rotation selects horizon 5."""
+def _horizon5_stamp(base: datetime = NOW) -> datetime:
+    """First boundary at/after `base` whose rotation selects horizon 5."""
     for step in range(3):
-        stamp = NOW + timedelta(minutes=20 * step)
+        stamp = base + timedelta(minutes=20 * step)
         slot = family_proof_review_slot(stamp)
         scope = select_family_proof_scope([STREAM], hour_slot=slot)
         if scope is not None and scope[3] == 5:
@@ -211,7 +211,10 @@ def test_shadow_canary_match_diff_and_computed(learning_store):
 
 
 def test_shadow_cycle_never_rolls_back_a_promotion(learning_store):
-    stamp = _horizon5_stamp()
+    # The promoting seed's window must sit after the venue quote
+    # recorder's start (2026-11-16) for its targets to be
+    # coverage-eligible, so the search starts in December.
+    stamp = _horizon5_stamp(datetime(2026, 12, 20, 16, 20, tzinfo=UTC))
     _seed_candle(learning_store, observed_at=stamp)
     _, scope = driver.select_proof_scope(learning_store, stamp)
     assert scope is not None and scope[3] == 5

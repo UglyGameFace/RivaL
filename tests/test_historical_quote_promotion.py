@@ -102,7 +102,10 @@ def test_invalid_or_wrong_source_historical_candidates_never_issue(tmp_path):
 
 
 def test_historical_paper_winner_cannot_serve_without_imported_artifact(learning_store):
-    stamp = datetime(2026, 11, 1, 16, tzinfo=UTC)
+    # December: the seed's window must sit after the venue quote
+    # recorder's start (2026-11-16) for its targets to be
+    # coverage-eligible.
+    stamp = datetime(2026, 12, 20, 16, tzinfo=UTC)
     original_family = _seed(learning_store, stamp)
     historical_family = "historical_" + "a" * 48
     # Independently future-issued, matched and settled synthetic paper receipts

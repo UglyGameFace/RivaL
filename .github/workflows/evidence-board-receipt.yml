@@ -32,6 +32,13 @@ on:
   schedule:
     - cron: "7,17,27,37,47,57 * * * *"
   workflow_dispatch:
+  # The external keepalive fires this event type: the fine-grained token it
+  # holds can create repository dispatch events but has no Actions
+  # permission, so workflow_dispatch answers 403 (measured 2026-11-28/29,
+  # while a repository dispatch probe answered 204). Like
+  # workflow_dispatch, a repository_dispatch run always collects.
+  repository_dispatch:
+    types: [evidence-receipt-keepalive]
 
 permissions:
   contents: read

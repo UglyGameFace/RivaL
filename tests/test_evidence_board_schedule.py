@@ -17,6 +17,8 @@ def test_evidence_board_cadence_preserves_signed_read_only_collection():
     assert "RIVAL_DRIVE_OAUTH_REFRESH_TOKEN: ${{ secrets.RIVAL_DRIVE_OAUTH_REFRESH_TOKEN }}" in content
     assert "workflow_dispatch:" in content
     assert "workflow_run:" in content
+    assert "repository_dispatch:" in content
+    assert "evidence-receipt-keepalive" in content
     # The trigger list and concurrency group are owned by the Delivery 1
     # scheduler patch (~/workspace/your_files/evidence-board-scheduler-
     # workflow.patch): the Production Release trigger is dropped and the

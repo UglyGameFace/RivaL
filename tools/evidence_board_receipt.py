@@ -41,7 +41,7 @@ AUDIENCE = "https://rival-evidence-collector.staytrippynlw.workers.dev"
 # runs are the cadence backbone and never coalesce.
 COALESCE_FRESH_SECONDS = 300
 HOST_READ_RETRY_DELAY_SECONDS = 60
-COLLECTION_EVENTS = ("schedule", "workflow_dispatch", "push", "workflow_run")
+COLLECTION_EVENTS = ("schedule", "workflow_dispatch", "push", "workflow_run", "repository_dispatch")
 # The collector rejects any receipt body over 128,000 bytes (413). The
 # freshness check must be able to read any legal stored receipt, so its
 # limit is this cap, not a smaller guess; the publisher also refuses to

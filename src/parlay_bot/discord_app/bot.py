@@ -59,6 +59,7 @@ from parlay_bot.perpetuals.archive_model import (
     is_archive_document,
 )
 from parlay_bot.perpetuals.autonomous import AutonomousResearch
+from parlay_bot.perpetuals.binance_history_recovery import BinanceHistoryRecovery
 from parlay_bot.perpetuals.bitget_history_recovery import BitgetHistoryRecovery
 from parlay_bot.perpetuals.collector import PerpetualMarketCollector
 from parlay_bot.perpetuals.deribit_history_recovery import DeribitHistoryRecovery
@@ -553,6 +554,13 @@ class RivalDiscordClient(discord.Client):
         )
         self.phemex_history_recovery: PhemexHistoryRecovery | None = (
             PhemexHistoryRecovery(
+                self.perp_collector.market, assets=self.perp_collector.assets,
+            )
+            if self.perp_collector is not None
+            and settings.rival_history_recovery_enabled else None
+        )
+        self.binance_history_recovery: BinanceHistoryRecovery | None = (
+            BinanceHistoryRecovery(
                 self.perp_collector.market, assets=self.perp_collector.assets,
             )
             if self.perp_collector is not None
@@ -1806,7 +1814,8 @@ class RivalDiscordClient(discord.Client):
              or self.deribit_history_recovery is not None
              or self.lighter_history_recovery is not None
              or self.dydx_history_recovery is not None
-             or self.phemex_history_recovery is not None)
+             or self.phemex_history_recovery is not None
+             or self.binance_history_recovery is not None)
             and self._history_task is None
         ):
             self._history_task = self._spawn_worker(
@@ -3423,6 +3432,7 @@ class RivalDiscordClient(discord.Client):
                 ("Lighter", self.lighter_history_recovery),
                 ("dYdX", self.dydx_history_recovery),
                 ("Phemex", self.phemex_history_recovery),
+                ("Binance", self.binance_history_recovery),
             ) if recovery is not None
         )
         recovery_cursor = 0
@@ -4281,6 +4291,7 @@ class RivalDiscordClient(discord.Client):
             ("kucoin_history_recovery", getattr(self, "kucoin_history_recovery", None)),
             ("bitget_history_recovery", getattr(self, "bitget_history_recovery", None)),
             ("okx_history_recovery", getattr(self, "okx_history_recovery", None)),
+            ("binance_history_recovery", getattr(self, "binance_history_recovery", None)),
             ("perp_collector", getattr(self, "perp_collector", None)),
             ("research_drive", getattr(self, "research_drive", None)),
             ("research_loop_drive", getattr(self, "research_loop_drive", None)),

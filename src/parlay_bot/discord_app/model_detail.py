@@ -674,9 +674,11 @@ def _gate_legs(report: dict) -> str:
          f"eligible · {gate['closed_quotes']:,}/{MIN_WINDOWS} with matched exits · "
          f"coverage {gate['quote_coverage']:.0%} (needs {MIN_COVERAGE:.0%}) · "
          f"{gate['trades']}/{MIN_TRADES} trades"),
-        (f"{tick(checks['after_cost_paper'])} Cost: severe and conservative "
-         "paper-cost proofs both qualified with lower bounds above zero "
-         "(detail in After costs below)"),
+        (f"{tick(checks['after_cost_paper'])} Cost: severe "
+         f"{'✅' if gate['severe_ok'] else '⬜'} · conservative "
+         f"{'✅' if gate['conservative_ok'] else '⬜'} — a scenario counts "
+         "only when its paper-cost proof qualified with both lower bounds "
+         "above zero (detail in After costs below)"),
         (f"{tick(checks['valid_records'])} Records: {gate['invalid_rows']} "
          "invalid rows (needs 0)"),
     ]

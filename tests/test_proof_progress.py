@@ -266,3 +266,36 @@ def test_quote_gap_and_overlap_evidence_is_visible_and_fail_closed(learning_stor
     invalid = proof_progress(learning_store, now=now, **_scope())
     assert not invalid["evaluations"][0]["candidate"]["valid"]
     assert not invalid["evaluations"][0]["paper_qualified"]
+
+
+
+def test_saved_proof_with_tolerated_invalid_row_still_passes_records(learning_store):
+    """The proof screen mirrors the gate's rate leg (policy audit
+    decision 3): a saved evaluation whose single invalid row sits
+    under the 0.1% bar at scale still shows records passing -- the
+    display never applies a stricter zero-tolerance re-check than
+    the gate itself used."""
+    now = datetime(2026, 12, 20, 16, tzinfo=UTC)
+    winner = _seed(learning_store, now)
+    FamilyPromotion(learning_store).evaluate(
+        now=now, contract="BTC", quote="USDC", horizon=5, **_scope(),
+    )
+    with learning_store.connect() as conn:
+        saved = conn.execute(
+            "SELECT evidence_json FROM rival_family_promotion"
+        ).fetchone()["evidence_json"]
+        evidence = json.loads(saved)
+        evidence[winner].update({
+            "targets": 5280, "invalid_rows": 1,
+            "invalid_rate": 1/5281,
+        })
+        conn.execute(
+            "UPDATE rival_family_promotion SET evidence_json=?",
+            (json.dumps(evidence),),
+        )
+    result = proof_progress(learning_store, now=now, **_scope())
+    candidate = result["evaluations"][0]["candidate"]
+    assert candidate["name"] == winner and candidate["valid"]
+    assert candidate["checks"]["valid_records"] is True
+    assert result["evaluations"][0]["paper_qualified"] is True
+    assert "records ✓" in proof_progress_text(result)

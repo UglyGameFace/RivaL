@@ -10,7 +10,7 @@ from parlay_bot.discord_app.answer_cards import RESEARCH_FOOTER
 from parlay_bot.perpetuals.markets import ASSET_NAMES
 
 SECTIONS = {
-    "overview": "Overview", "models": "Models", "polymarket": "Polymarket",
+    "overview": "Overview", "models": "Models", "contests": "Contests",
     "accuracy": "Accuracy", "health": "Health",
 }
 # Product pass PR-5: Bot Performance is the single results surface and its
@@ -18,8 +18,10 @@ SECTIONS = {
 # (the Step 3 pattern — a stale menu lands on the consolidated answer,
 # never a dead section): "exchanges" was renamed Accuracy, and Full
 # evidence ("details") left the selector but stays reachable from its own
-# button on the Performance page.
-LEGACY_SECTIONS = {"exchanges": "accuracy", "details": "details"}
+# button on the Performance page. Menu untangle Phase 3: the Polymarket
+# section is now Contests (the market-relative screen: Polymarket + Kalshi).
+LEGACY_SECTIONS = {"exchanges": "accuracy", "details": "details",
+                   "polymarket": "contests"}
 
 
 def resolve_section(section):
@@ -88,6 +90,27 @@ def after_fee_line(reports):
     return f"After-fee money result: {mean:+.1f}¢ per call {scope} (last 7 days)"
 
 
+def main_after_cost_line(reports):
+    """The main model's after-cost verdict as one permanent line.
+
+    The After-Cost Check button's replacement on the Models home: the
+    strict stream-shadow ledger's own status and severe-cost mean, read
+    from its report — never inferred from the Brier scoreboard.
+    """
+    record = reports.get("shadow")
+    if not isinstance(record, dict):
+        return "After-cost: not measured yet"
+    severe = ((record.get("costs") or {}).get("severe") or {}).get("mean_net_bps")
+    line = f"After-cost: {record.get('status') or 'NOT_PROVEN'}"
+    if isinstance(severe, (int, float)) and math.isfinite(severe):
+        line += f" · severe-cost mean {severe:+.1f} bps per trade"
+    closed = int(record.get("closed") or 0)
+    eligible = int(record.get("eligible_windows") or 0)
+    if eligible:
+        line += f" · {closed:,}/{eligible:,} windows with quoted exits"
+    return line
+
+
 def xmarket_summary(record, *, horizon):
     if not isinstance(record, dict) or record.get("status") != "recorded":
         return "XMarket lifecycle unavailable; missing data is not zero models. Press Refresh."
@@ -145,6 +168,7 @@ def build(coin, horizon, reports, *, section, now, venues=(), details_renderer):
         _health_text,
         _scoreboard_text,
         _trials_sections,
+        score_consistency_problems,
         workbench_takeaway,
         workbench_text,
     )
@@ -210,6 +234,22 @@ def build(coin, horizon, reports, *, section, now, venues=(), details_renderer):
             if "workbench" in reports else ""
         embed.description = f"**{coin} · {horizon}m comparisons**\n" \
             + ((takeaway + "\n") if takeaway else "") + trials["leader"]
+        # Menu untangle Phase 3: the Models home opens with the main
+        # model's own scoreboard header — right%, error vs the base-rate
+        # forecast, the one counts chain, and the permanent after-cost
+        # line — above the test models it is compared against.
+        exchange = reports.get("exchange")
+        part = (exchange.get("last_7d", {}).get(horizon)
+                if isinstance(exchange, dict) else None)
+        main_text = f"{headline}\n{main}"
+        if isinstance(part, dict) and not score_consistency_problems(part):
+            main_text += (
+                f"\nCounts: {int(part.get('issued') or 0):,} issued → "
+                f"{int(part.get('settled') or 0):,} settled → "
+                f"{int(part.get('scored', part.get('settled') or 0)):,} scored → "
+                f"{int(part.get('decided') or 0):,} decided")
+        main_text += f"\n{main_after_cost_line(reports)}"
+        field("Main model · last 7 days", main_text, "exchange", "shadow")
         field("XMarket activity · all timeframes", xmarket_summary(reports.get("xmarket"), horizon=horizon),
               "xmarket")
         rows = (reports.get("trials") or {}).get("rows", []) if isinstance(reports.get("trials"), dict) else []
@@ -224,6 +264,19 @@ def build(coin, horizon, reports, *, section, now, venues=(), details_renderer):
             if trials.get("proving"):
                 field("🔬 Proving — not qualified", trials["proving"], "trials")
         field("Comparison scope", trials["how_to_read"] or "No scored trial comparisons yet.", "trials")
+        # The stopped trial record's home is here now (it lived only in
+        # Full evidence): rows whose issuance is off or that were cut,
+        # which the live table counts but never lists.
+        board = reports.get("trials")
+        if isinstance(board, dict) and not board.get("unavailable"):
+            live_families = {r.family for r in board.get("rows") or []}
+            stopped_rows = [r for r in board.get("all_rows") or []
+                            if r.family not in live_families]
+            if stopped_rows:
+                from parlay_bot.discord_app import trial_board
+
+                field("🧪 Stopped trial record",
+                      trial_board.table(stopped_rows) + trials["missing"], "trials")
         leaders, lab = _best_sections(reports)
         if leaders:
             field(f"Leaders · {coin}", leaders, "best")
@@ -239,13 +292,27 @@ def build(coin, horizon, reports, *, section, now, venues=(), details_renderer):
         field("Confidence calibration", confidence, "calibration")
         if conditions:
             field("Market conditions", conditions, "calibration")
-    elif section == "polymarket":
+    elif section == "contests":
         headline, scores = _scoreboard_text(coin, horizon, reports, now, polymarket_only=True)
-        embed.description = headline + "\nPolymarket contracts only · last 7 days."
+        embed.description = headline + "\nMarket-relative contests only · last 7 days."
         field("Against the market's own odds", scores.replace("Its bets", "Practice bets"), "polymarket")
         contest = _contest_text(reports)
         if contest:
             field("Polymarket contest", contest)
+        # Kalshi is the second contest: same market-relative rule (the
+        # market's own odds are the baseline), its own field. Approval
+        # there is per series, so the field points at the per-series
+        # gate progress instead of pooling anything.
+        kalshi = (reports.get("polymarket") or {}).get("kalshi") or {} \
+            if isinstance(reports.get("polymarket"), dict) else {}
+        k_model, k_market = _number(kalshi.get("model_brier")), _number(kalshi.get("market_brier"))
+        if kalshi.get("contracts") and k_model is not None and k_market is not None:
+            state = "ahead of" if k_model < k_market else "behind" if k_model > k_market else "level with"
+            field("Kalshi · last 7 days",
+                  f"Main model: {state} Kalshi's odds · error {k_model:.3f} vs "
+                  f"{k_market:.3f} · {int(kalshi['contracts']):,} contracts\n"
+                  "Approval is per series — per-series gate progress is under "
+                  "Markets → Kalshi.", "polymarket")
     else:
         embed.description = "Operational activity and baseline evidence are different checks."
         field("Running and baseline checks", _health_text(coin, horizon, reports, now, venues), "benefit")

@@ -81,9 +81,12 @@ def test_contest_table_renders_on_polymarket_only():
 
 
 def test_stopped_record_renders_in_full_evidence_only():
+    # Phase 3 moves the stopped record's home to the Models view (its
+    # Full-evidence home is cut in the follow-up PR); until that cut
+    # lands, both render it — and no other surface does.
     surfaces = _surfaces()
     for section, text in surfaces.items():
-        if section == "details":
+        if section in ("details", "models"):
             assert "🧪 Stopped trial record" in text
             assert "Stopped one" in text
         else:

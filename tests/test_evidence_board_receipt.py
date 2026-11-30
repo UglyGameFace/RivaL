@@ -256,7 +256,7 @@ class ReceiptTests(unittest.TestCase):
              "missing_native_sources": [], "stale_native_sources": [],
              "model_document": {"private": "NEVER_PUBLISH"},
              "drive_file_id": "NEVER_PUBLISH"},
-            {"asset": "ETH", "horizon_minutes": 5, "status": "waiting_for_fit",
+            {"asset": "ETH", "horizon_minutes": 15, "status": "waiting_for_fit",
              "stored_gate_passing_artifacts": 0, "shadow_rows_24h": 0,
              "fresh_native_sources": 1,
              "missing_native_sources": ["kalshi", "PRIVATE"],
@@ -280,6 +280,26 @@ class ReceiptTests(unittest.TestCase):
         self.assertIsNone(summarize_host(None)[0]["xmarket_scope_progress"])
         self.assertIsNone(summarize_host({"xmarket": {
             "status": "waiting_for_fit"}})[0]["xmarket_scope_progress"])
+
+    def test_fitless_5m_scope_is_not_board_progress(self) -> None:
+        # Cleanup audit B4: a 5-minute scope with no imported fit can
+        # never issue, so it is not progress on the board. A 5m scope
+        # WITH a fit stays published.
+        samples = [
+            {"asset": "BTC", "horizon_minutes": 5, "status": "waiting_for_fit",
+             "stored_gate_passing_artifacts": 0, "shadow_rows_24h": 0,
+             "fresh_native_sources": 2, "expected_native_sources": 2,
+             "missing_native_sources": [], "stale_native_sources": []},
+            {"asset": "SOL", "horizon_minutes": 5, "status": "shadow_issuing",
+             "stored_gate_passing_artifacts": 1, "shadow_rows_24h": 12,
+             "fresh_native_sources": 2, "expected_native_sources": 2,
+             "missing_native_sources": [], "stale_native_sources": []},
+        ]
+        host, _ = summarize_host({"xmarket": {
+            "status": "shadow_issuing", "scope_progress": samples}})
+        rows = host["xmarket_scope_progress"]
+        self.assertEqual([(r["asset"], r["horizon"]) for r in rows],
+                         [("SOL", 5)])
 
     def test_source_and_fit_failures_remain_actionable(self) -> None:
         doc = {"schema": "rival-xmarket-model-v1", "asset": "BTC",

@@ -177,6 +177,14 @@ def _xmarket_scope_progress(value: object) -> list[dict] | None:
         asset, horizon = row.get("asset"), row.get("horizon_minutes")
         if asset not in ASSETS or type(horizon) is not int or horizon not in HORIZONS:
             continue
+        if horizon == 5 and not _nonnegative(
+                row.get("stored_gate_passing_artifacts")):
+            # Cleanup audit B4: no 5-minute fit has ever been imported
+            # for any asset, so a fitless 5m scope can never issue —
+            # on the board's progress display it is a placeholder, not
+            # progress. The host census keeps the scope; it returns
+            # here on its own if a 5m fit is ever imported.
+            continue
         if (asset, horizon) in seen or row.get("status") not in XMARKET_STAGES:
             continue
         seen.add((asset, horizon))

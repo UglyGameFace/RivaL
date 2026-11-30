@@ -171,6 +171,32 @@ async function main(){
  assert.equal(invalidGrade.live_model.last_7d.accuracy,null);
  assert.equal(invalidGrade.live_model.last_7d.baseline_accuracy,null);
  assert.equal(invalidGrade.live_model.last_7d.unique_target_windows,null);
+ // Finished tests and killed candidates publish in their own records,
+ // cleaned with the same contracts as the active lists (waste-stop
+ // B1/B2); the live model carries its baseline role (A1 relabel).
+ const archiveGrade=cx.cleanLiveGrading({
+  tests:[{id:'convergence',status:'ACCRUAL'}],
+  completed_tests:[{id:'fair_value_polymarket',status:'EVALUATED',
+   verdict:'KILL',calls:{n:5549,mean_net:-0.0131,win_rate:0.44}}],
+  live_model:{role:'baseline',qualified:false},
+  candidates:{counts:{total:34,passed:0,killed:18,not_measurable:15,
+   data_blocked:1,evaluated:18},
+   candidates:[{id:'cand-live',verdict:null,graded_rows:120}],
+   stopped_candidates:[{id:'cand-dead',verdict:'KILL',graded_rows:2100}]}});
+ assert.equal(archiveGrade.tests.length,1);
+ assert.equal(archiveGrade.tests[0].id,'convergence');
+ assert.equal(archiveGrade.completed_tests.length,1);
+ assert.equal(archiveGrade.completed_tests[0].id,'fair_value_polymarket');
+ assert.equal(archiveGrade.completed_tests[0].verdict,'KILL');
+ assert.equal(archiveGrade.completed_tests[0].calls.mean_net,-0.0131);
+ assert.equal(archiveGrade.live_model.role,'baseline');
+ assert.equal(archiveGrade.live_model.qualified,false);
+ assert.equal(archiveGrade.candidates.candidates.length,1);
+ assert.equal(archiveGrade.candidates.candidates[0].id,'cand-live');
+ assert.equal(archiveGrade.candidates.stopped_candidates.length,1);
+ assert.equal(archiveGrade.candidates.stopped_candidates[0].id,'cand-dead');
+ assert.equal(archiveGrade.candidates.stopped_candidates[0].verdict,'KILL');
+ assert.equal(archiveGrade.candidates.counts.killed,18);
  assert.equal(receipt.provenance.verified,true);
  assert.equal(receipt.host.recent_forward_calls.status,'observed');
  assert.equal(receipt.host.recent_forward_calls.rows.length,2);

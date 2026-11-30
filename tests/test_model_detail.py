@@ -180,14 +180,16 @@ def test_the_page_answers_how_it_works_how_accurate_and_whats_left(store):
     assert embed.title == "🧪 Trend-only · BTC · model detail"
     assert "only speaks when the market is trending" in embed.description
     assert "🟢 **Ahead so far**, not proven." in embed.description
-    assert "5-min: day 12/21 · 300/150 results (best single exchange) · ahead of the main model on 1 of 2" \
+    assert "5-minute: day 12/21 · 300/150 results (best single exchange) · ahead of the main model on 1 of 2" \
         in embed.description
     timeframes = fields["🏆 Winning? — accuracy by timeframe"].split("```")[1].strip().splitlines()
     assert timeframes[1].split() == ["5m", "75.0%", "50.0%", "+2.5", "300", "12/21"]
     assert timeframes[3].split()[:2] == ["60m", "—"]
-    exchanges = fields["🏦 By exchange (5-min)"].split("```")[1].strip().splitlines()
-    assert exchanges[1].split() == ["okx", "300", "+4.0", "ahead"]
-    assert exchanges[2].split() == ["bybit", "100", "-2.0", "behind"]
+    exchanges = fields["🏦 By exchange (5-minute)"].split("```")[1].strip().splitlines()
+    # Phase 4: the table carries the canonical venue name (the
+    # 12-char column truncates it, a width constraint, not a rename).
+    assert exchanges[1].split() == ["OKX", "Swaps", "300", "+4.0", "ahead"]
+    assert exchanges[2].split() == ["Bybit", "100", "-2.0", "behind"]
     # 58% calls came true 75% of the time over 40 calls: beyond noise (±13.7%).
     assert fields["🎚️ Is its confidence honest?"].startswith(
         "**Underconfident:** says 58% on average, right 75%.")
@@ -206,7 +208,7 @@ def test_the_page_answers_how_it_works_how_accurate_and_whats_left(store):
     assert "**NOT QUALIFIED** — first failing leg: outcomes" in legs
     assert "best scope okx · BTC · USDT" in embed.description
     graded = fields["🎯 Graded — how it's scored"]
-    assert "**Best scope:** okx · BTC · USDT · 5-min" in graded
+    assert "**Best scope:** OKX Swaps · BTC · USDT · 5-minute" in graded
     costs = fields["💸 After costs (best scope)"]
     assert "paired -0.5 bps per trade over 200 windows" in costs
     assert "paired +1.2 bps per trade over 200 windows" in costs
@@ -315,7 +317,7 @@ def test_the_page_explains_why_a_model_is_ahead_or_behind(store):
     text = model_detail.why(report)
     # 40 calls at 58%: 30 came true (quiet), 10 did not (turbulent); the main
     # model was right on 20 of them.
-    assert text.startswith("On its 5-min calls it is **ahead of** the main model")
+    assert text.startswith("On its 5-minute calls it is **ahead of** the main model")
     assert "Most of that comes from **calm markets**" in text
     assert "a lead to watch, not proof" in text
     fields = {f.name: f.value for f in model_embed(report, asset="BTC",

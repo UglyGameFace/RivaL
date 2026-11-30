@@ -41,8 +41,18 @@ HORIZONS = (5, 15, 60)
 
 
 def label(model: str) -> str:
-    return {BOOK: "Book logistic", FORMULA: "GBM + EWMA", JUMP: "Jump diffusion",
-            PRESSURE: "Queue pressure", LAG: "Odds-lag learner"}.get(model, "Pooled " + model[-8:] if model.startswith("pooled:") else model[:24])
+    known = {BOOK: "Book logistic", FORMULA: "GBM + EWMA", JUMP: "Jump diffusion",
+             PRESSURE: "Queue pressure", LAG: "Odds-lag learner"}.get(model)
+    if known:
+        return known
+    if model.startswith("pooled:"):
+        # Menu untangle Phase 4: the pooled family id carries its
+        # horizon (pooled_<h>m_<recipe digest>@<weights sha>) — name
+        # the horizon, never a slice of the weights SHA, which read
+        # as a name ("Pooled 5ee9") but identified nothing.
+        match = re.search(r"pooled_(\d+)m_", model)
+        return f"Pooled {match.group(1)}m" if match else "Pooled model"
+    return model[:24]
 
 
 def settlement_schema(notice) -> str | None:

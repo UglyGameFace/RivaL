@@ -62,10 +62,10 @@ def test_trial_table_and_proving_render_on_models_only():
     for section, text in surfaces.items():
         if section == "models":
             assert "🧪 Test models here (8)" in text
-            assert "🔬 Proving — not qualified" in text
+            assert "🔬 PROVING — not qualified" in text
         else:
             assert "🧪 Test models here (8)" not in text, section
-            assert "🔬 Proving — not qualified" not in text, section
+            assert "🔬 PROVING — not qualified" not in text, section
 
 
 def test_contest_table_renders_on_polymarket_only():

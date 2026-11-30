@@ -22,6 +22,7 @@ from parlay_bot.discord_app.cdna_ui import (
     cdna_coin_embed,
     verify_cdna_owner,
 )
+from parlay_bot.discord_app.data_dashboard import horizon_label
 from parlay_bot.discord_app.embed_text import (
     DISCORD_FIELD_LIMIT,  # noqa: F401  (re-exported)
     fit_embed_field_value,
@@ -215,7 +216,7 @@ class _Horizon(discord.ui.Select["GuidedHome"]):
             custom_id="rival:guided:horizon",
             options=[
                 discord.SelectOption(
-                    label=f"{n} minutes", value=str(n), default=n == selected,
+                    label=horizon_label(n), value=str(n), default=n == selected,
                 ) for n in RESEARCH_HORIZONS
             ],
         )
@@ -259,7 +260,7 @@ class _PolymarketHorizon(discord.ui.Select["GuidedHome"]):
             custom_id="rival:guided:horizon",
             options=[
                 discord.SelectOption(
-                    label="1 hour" if n == 60 else f"{n} minutes", value=str(n), default=n == selected,
+                    label=horizon_label(n), value=str(n), default=n == selected,
                 ) for n in (5, 15, 60)
             ],
         )
@@ -1101,14 +1102,14 @@ def _best_sections(reports: dict) -> tuple[str | None, str | None]:
     for h in (5, 15, 60):
         top = record["best"].get(h)
         if top == "error":
-            leaders.append(f"**{h}m** · couldn't load right now")
+            leaders.append(f"**{horizon_label(h, 'compact')}** · couldn't load right now")
         elif top is None:
-            leaders.append(f"**{h}m** · no test model is ahead of the main model yet")
+            leaders.append(f"**{horizon_label(h, 'compact')}** · no test model is ahead of the main model yet")
         else:
             proof = ("✅ passed every test" if top.status == "PASSED"
                      else f"{top.results:,} results over {top.days} day"
                           f"{'s' if top.days != 1 else ''}, not proven yet")
-            leaders.append(f"**{h}m** · **{top.name}** {trial_board._pts(top.gain)} edge · {proof}")
+            leaders.append(f"**{horizon_label(h, 'compact')}** · **{top.name}** {trial_board._pts(top.gain)} edge · {proof}")
     footnote = ("-# Edge vs main (error pts) = less error than the main model. "
                 "Proven = 21 days, 150 results and a win after fees.")
     lab_text = None
@@ -1433,9 +1434,9 @@ def _trials_sections(reports: dict, *, full: bool = False) -> dict:
                 "proving": (proving_head + "\nNo model is on trial here "
                             "right now, so nothing is proving."),
                 "count": 0}
-    from parlay_bot.discord_app.data_dashboard import VENUE_NAMES
+    from parlay_bot.discord_app.data_dashboard import venue_name
 
-    venues = [VENUE_NAMES.get(v, v) for v in board.get("venues") or ()]
+    venues = [venue_name(v) for v in board.get("venues") or ()]
     where = (" and ".join(venues) if 0 < len(venues) <= 3
              else f"{len(venues)} exchanges" if venues else "the judged exchange")
     # Every column of a row comes from the same exchange(s), so the
@@ -1628,7 +1629,7 @@ def _health_text(coin: str, horizon: int, reports: dict, now: datetime,
                   "insufficient": "too early to judge"}.get(benefit.get("status"), "can't confirm")
         days = int(benefit.get("days") or 0)
         counted = int(benefit.get("targets") or 0)
-        unit = "results" if horizon == 5 else f"separate {horizon}-min windows"
+        unit = "results" if horizon == 5 else f"separate {horizon_label(horizon, 'adjective')} windows"
         need = (", needs 7"
                 if benefit.get("status") == "insufficient" and days < 7 else "")
         lines.append(f"**Baseline skill:** {reason} ({counted:,} {unit} over "
@@ -3959,7 +3960,7 @@ class _StaleHorizon(discord.ui.Select["_StaleGuidedMenuBase"]):
         super().__init__(
             placeholder="Choose how far ahead", custom_id="rival:guided:horizon",
             options=[
-                discord.SelectOption(label=f"{n} minutes", value=str(n))
+                discord.SelectOption(label=horizon_label(n), value=str(n))
                 for n in RESEARCH_HORIZONS
             ],
         )

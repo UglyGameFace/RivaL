@@ -79,9 +79,68 @@ class KucoinHistoryRecovery(GateHistoryRecovery):
                     (asset,),
                 ).fetchone()
             assert row is not None
-            return align_forward_month_cursor(
+            aligned = align_forward_month_cursor(
                 conn, venue="kucoin", asset=asset, now=now, row=dict(row),
             )
+            return self._rewind_lost_prefix(conn, asset, now=now, row=aligned)
+
+    def _rewind_lost_prefix(self, conn, asset: str, *, now: datetime,
+                            row: dict) -> dict:
+        """Re-cover a walked prefix that was deleted behind the cursor.
+
+        The forward cursor never rewinds on its own, and gap repair by
+        design queues only small exact slots, so when stored bars behind
+        the cursor disappear the missing prefix can never refill: the
+        2026 DB diet's 90-day rule deleted this venue's walked May-June
+        head while its cursor sat at the frontier. Detect that signature
+        -- the walk previously inserted bars, the cursor sits beyond the
+        earliest stored bar, and that bar starts after the six-month
+        evidence floor -- and reset the cursor to the floor so the
+        ordinary forward walk re-covers the prefix. Live-probed
+        2026-11-30: the UTA endpoint serves full 200-bar pages for the
+        floor window, so the re-walk stays inside the source's proven
+        reach. The fourteen-day path-gap sampling bound in
+        _queue_due_path_gaps is a separate live-repair guard and is
+        deliberately not touched here.
+        """
+        floor = six_complete_months_start(now)
+        cursor = _utc(datetime.fromisoformat(str(row["next_opened_at"])))
+        if int(row["inserted_bars"] or 0) <= 0 or cursor <= floor:
+            return row
+        base = "XBT" if asset == "BTC" else asset
+        symbol = f"{base}USDTM"
+        found = conn.execute(
+            """SELECT MIN(opened_at) AS mn FROM perp_market_candles
+               WHERE venue='kucoin' AND contract=? AND quote='USDT'
+                 AND interval_minutes=5 AND opened_at>=?""",
+            (symbol, floor.isoformat()),
+        ).fetchone()
+        if found is None or found["mn"] is None:
+            return row
+        stored_start = _utc(datetime.fromisoformat(str(found["mn"])))
+        if not floor < stored_start < cursor:
+            return row
+        conn.execute(
+            """UPDATE perp_history_recovery SET
+               next_opened_at=?, status='progress', retry_after=NULL
+               WHERE venue='kucoin' AND asset=? AND next_opened_at=?""",
+            (floor.isoformat(), asset, row["next_opened_at"]),
+        )
+        fresh = conn.execute(
+            """SELECT * FROM perp_history_recovery
+               WHERE venue='kucoin' AND asset=?""",
+            (asset,),
+        ).fetchone()
+        if fresh is None:
+            raise RuntimeError(
+                "KuCoin recovery row disappeared during prefix rewind")
+        _LOG.warning(
+            "RivaL KuCoin lost-prefix rewind asset=%s stored_start=%s "
+            "cursor=%s floor=%s",
+            asset, stored_start.isoformat(), cursor.isoformat(),
+            floor.isoformat(),
+        )
+        return dict(fresh)
 
     def _advance(
         self, asset: str, *, now: datetime, next_open: datetime | None,

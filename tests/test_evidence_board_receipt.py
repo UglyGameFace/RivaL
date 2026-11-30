@@ -157,6 +157,48 @@ class ReceiptTests(unittest.TestCase):
         unknown, _ = summarize_host(None)
         self.assertIsNone(unknown["cycle_diagnostics"]["cycles_24h"])
 
+    def test_cycle_diagnostics_settled_split_requires_reconciliation(
+            self) -> None:
+        diag = {
+            "status": "recorded", "cycles_24h": 288,
+            "mean_selected_streams_24h": 33.6,
+            "mean_target_expired_24h": 0.5,
+            "mean_duplicate_forecasts_24h": 1.0,
+            "mean_insufficient_training_24h": 1.5,
+            "mean_stale_last_candle_24h": 0.5,
+            "mean_short_history_24h": 1.0,
+            "latest_selected_streams": 34, "latest_target_expired": 0,
+            "latest_duplicate_forecasts": 0, "latest_insufficient_training": 3,
+            "latest_stale_last_candle": 0, "latest_short_history": 2,
+            "latest_issued_forecasts": 96,
+            "latest_settled_forecasts": 103, "latest_settled_graded": 88,
+            "latest_settled_no_trade": 15,
+        }
+        host, _ = summarize_host({"path_targets": {"cycle_diagnostics": diag}})
+        cycle = host["cycle_diagnostics"]
+        self.assertEqual(cycle["status"], "recorded")
+        self.assertEqual(cycle["latest_settled_forecasts"], 103)
+        self.assertEqual(cycle["latest_settled_graded"], 88)
+        self.assertEqual(cycle["latest_settled_no_trade"], 15)
+        # A split that does not reconcile with the settled total is not
+        # published; the rest of the block still is.
+        bad, _ = summarize_host({"path_targets": {"cycle_diagnostics": {
+            **diag, "latest_settled_graded": 80,
+        }}})
+        self.assertEqual(bad["cycle_diagnostics"]["status"], "recorded")
+        self.assertIsNone(
+            bad["cycle_diagnostics"].get("latest_settled_graded"))
+        self.assertIsNone(
+            bad["cycle_diagnostics"].get("latest_settled_no_trade"))
+        # A host report without the split leaves it unknown, not zero.
+        missing, _ = summarize_host({"path_targets": {"cycle_diagnostics": {
+            key: value for key, value in diag.items()
+            if not key.startswith("latest_settled")
+        }}})
+        self.assertEqual(missing["cycle_diagnostics"]["status"], "recorded")
+        self.assertIsNone(
+            missing["cycle_diagnostics"].get("latest_settled_forecasts"))
+
     def test_live_call_delivery_shows_exact_opt_in_and_model_without_ids(self) -> None:
         host, _ = summarize_host({"advance_forecasts": {
             "channel_cards": {"status": "recorded", "active": 0,

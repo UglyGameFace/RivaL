@@ -697,6 +697,72 @@ def test_cycle_diagnostics_progress_reports_24h_means_and_latest_row(
     assert result["read_only"] is True
 
 
+def test_cycle_diagnostics_progress_reports_settled_split(learning_store):
+    """The receipt carries graded vs no-trade settlements separately.
+
+    Tracking audit 2026-11-30 section 3.4: the settled count alone
+    silently includes outcome-less no-trade settlements.
+    """
+    from parlay_bot.perpetuals.forward_audit import ForwardAccuracyMonitor
+    from parlay_bot.perpetuals.market_store import PerpetualMarketStore
+
+    stamp = datetime(2026, 11, 16, 17, tzinfo=UTC)
+    ForwardAccuracyMonitor(PerpetualMarketStore(learning_store)).initialize()
+    with learning_store.connect() as conn:
+        _insert_cycle_row(
+            conn, slot="2026-11-16T17:00:00+00:00",
+            checked="2026-11-16T17:00:00+00:00", selected=32, issued=96)
+        conn.execute(
+            """UPDATE perp_forward_cycle_diagnostics
+               SET settled_forecasts=9, settled_graded=7, settled_no_trade=2
+               WHERE slot_utc='2026-11-16T17:00:00+00:00'""")
+    result = host._cycle_diagnostics_progress(learning_store, stamp)
+    assert result["status"] == "recorded"
+    assert result["latest_settled_forecasts"] == 9
+    assert result["latest_settled_graded"] == 7
+    assert result["latest_settled_no_trade"] == 2
+
+
+def test_cycle_diagnostics_progress_split_unknown_on_legacy_table(
+    learning_store,
+):
+    """A host table created before the split reports it as unknown.
+
+    The split columns are absent, so graded / no-trade read as None --
+    never as a fabricated zero -- while the settled total still reads.
+    """
+    stamp = datetime(2026, 11, 16, 17, tzinfo=UTC)
+    with learning_store.connect() as conn:
+        conn.execute(
+            """CREATE TABLE perp_forward_cycle_diagnostics (
+                slot_utc TEXT PRIMARY KEY,
+                checked_at TEXT NOT NULL,
+                discovered_streams INTEGER NOT NULL,
+                selected_streams INTEGER NOT NULL,
+                short_history INTEGER NOT NULL,
+                stale_last_candle INTEGER NOT NULL,
+                invalid_data INTEGER NOT NULL,
+                insufficient_causal_labels INTEGER NOT NULL,
+                insufficient_training INTEGER NOT NULL,
+                target_expired INTEGER NOT NULL,
+                duplicate_forecasts INTEGER NOT NULL,
+                issued_forecasts INTEGER NOT NULL,
+                settled_forecasts INTEGER NOT NULL
+            )""")
+        _insert_cycle_row(
+            conn, slot="2026-11-16T17:00:00+00:00",
+            checked="2026-11-16T17:00:00+00:00", selected=32, issued=96)
+        conn.execute(
+            """UPDATE perp_forward_cycle_diagnostics
+               SET settled_forecasts=9
+               WHERE slot_utc='2026-11-16T17:00:00+00:00'""")
+    result = host._cycle_diagnostics_progress(learning_store, stamp)
+    assert result["status"] == "recorded"
+    assert result["latest_settled_forecasts"] == 9
+    assert result["latest_settled_graded"] is None
+    assert result["latest_settled_no_trade"] is None
+
+
 def test_cycle_diagnostics_progress_is_unavailable_without_rows(
     learning_store,
 ):

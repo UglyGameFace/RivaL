@@ -308,6 +308,24 @@ def test_split_columns_added_to_pre_change_diagnostics_table(tmp_path):
         store.close()
 
 
+def test_record_cycle_tolerates_metrics_without_split_keys(tmp_path):
+    """A metrics dict built before the split records zeros, not a crash."""
+    store = SQLiteHotStore(tmp_path / "legacy-metrics.sqlite")
+    market = PerpetualMarketStore(store)
+    monitor = ForwardAccuracyMonitor(market)
+    try:
+        monitor.initialize()
+        legacy = _cycle_metrics(settled_forecasts=3)
+        del legacy["settled_graded"], legacy["settled_no_trade"]
+        monitor._record_cycle(datetime.now(UTC), legacy)
+        result = monitor.latest_diagnostics()
+        assert result["settled_forecasts"] == 3
+        assert result["settled_graded"] == 0
+        assert result["settled_no_trade"] == 0
+    finally:
+        store.close()
+
+
 def test_failed_cycle_read_is_not_reported_as_no_cycle(tmp_path):
     store = SQLiteHotStore(tmp_path / 'unavailable.sqlite')
     market = PerpetualMarketStore(store)

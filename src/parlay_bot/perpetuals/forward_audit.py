@@ -790,6 +790,12 @@ class ForwardAccuracyMonitor:
             "issued_forecasts", "settled_forecasts",
             "settled_graded", "settled_no_trade",
         )
+        # The split keys default to 0 when a caller hands over a
+        # metrics dict built before they existed (the recorded split
+        # is then "not measured", matching the pre-change rows).
+        values = [metrics[x] for x in columns[:11]]
+        values += [int(metrics.get("settled_graded", 0)),
+                   int(metrics.get("settled_no_trade", 0))]
         with self.store.connect() as conn:
             conn.execute(
                 """INSERT INTO perp_forward_cycle_diagnostics
@@ -817,7 +823,7 @@ class ForwardAccuracyMonitor:
                      settled_no_trade=excluded.settled_no_trade
                    WHERE perp_forward_cycle_diagnostics.checked_at
                          <= excluded.checked_at""",
-                (slot, stamp.isoformat(), *(metrics[x] for x in columns)),
+                (slot, stamp.isoformat(), *values),
             )
 
     def learning_lineage_summary(

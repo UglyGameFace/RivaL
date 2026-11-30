@@ -65,6 +65,29 @@ connection, so no long lock and no long-held pooled connection):
    re-inserted candle matches its old receipt and was re-deleted.
    Candles fall out of the evidence window monthly and become deletable
    then (they are far past the hot window by construction).
+8. **Score-hours cap (owner-approved 2026-11-30).** The score-hours
+   buckets (``rival_shadow_score_hours``) and their built marks
+   (``rival_shadow_score_built``) keep ``SCORE_HOURS_DAYS`` (45 days) by
+   ``hour``. The only live reader is the watchdog's 7-day window; the
+   promotion gate and the Worker never read these tables. The window is
+   NOT sized to that reader: it is sized to the fold-proof coupling in
+   rule 3 — a settled raw row older than 35 days may be deleted only
+   while its bucket exists, and gate-exempt raw rows live the full
+   ``KEEP_DAYS`` (45 days) — so a shorter cap would strand raw rows
+   undeletable forever. This part therefore runs LAST in the pass,
+   after every shadow-forecast part has had its fold check. Measured
+   before adoption (2026-11-30): 450,673 buckets, oldest hour
+   2026-10-31, zero rows past the 45-day cutoff, so the first run
+   deletes 0 rows; equilibrium is ~340 MB flat instead of ~8 MB/day
+   unbounded.
+
+The recorder tables (``rival_kalshi_threshold_snapshots``,
+``rival_options_surface_snapshots``, ``rival_threshold_market_snapshots``,
+``rival_settlement_index_ticks``) are deliberately NOT touched here:
+they are frozen/active test evidence, and the owner-approved policy
+(2026-11-30, ``docs/RECORDER_TABLE_RETENTION.md``) is wholesale
+deletion of each table only after its test's verdict lands — never
+thinning, never pre-verdict deletion.
 
 Nothing else is touched: promotion records, early stops and the Model Lab
 tables stay.
@@ -93,6 +116,11 @@ POST_SETTLEMENT_DAYS = 14
 # was 10 distinct quote days against the 21-day floor).
 QUOTE_EVIDENCE_DAYS = 35
 CANDLE_HOT_DAYS = 90
+# Score-hours cap (rule 8): 45 days — the full raw-row lifetime (the
+# folded rule's 35 days, and the gate-exempt rows' KEEP_DAYS) plus the
+# batch cadence. Sized by the fold-proof coupling, NOT by the 7-day
+# watchdog reader; a reader-sized cap would strand raw rows.
+SCORE_HOURS_DAYS = 45
 BATCH = 5000
 MAX_BATCHES = 400        # per table per run: at most 2M rows, then the next run
 
@@ -293,6 +321,18 @@ def run(store, now: datetime | None = None) -> dict[str, int]:
               f"opened_at<? AND opened_at<? AND {_ARCHIVED}",
               ((stamp - timedelta(days=CANDLE_HOT_DAYS)).isoformat(),
                six_complete_months_start(stamp).isoformat()))
+    # Score-hours cap (rule 8) runs LAST, on purpose: the folded rule
+    # above may only delete a settled raw row while its score-hours
+    # bucket still exists, so no bucket may go before every shadow
+    # part has run its fold check in this same pass. Both tables are
+    # keyed by the hour prefix ("2026-11-11T13"), so the cutoff is the
+    # hour prefix of the 45-day line; the comparison is lexicographic
+    # on the same format the tally writes.
+    score_cutoff = (stamp - timedelta(days=SCORE_HOURS_DAYS)).isoformat()[:13]
+    for table in ("rival_shadow_score_hours", "rival_shadow_score_built"):
+        if _exists(store, table):
+            _part(done, failures, f"older_than_{SCORE_HOURS_DAYS}d:{table}",
+                  store, table, "hour<?", (score_cutoff,))
     if any(done.values()):
         _LOG.info("RivaL prediction cleanup deleted %s",
                   ", ".join(f"{k}={v}" for k, v in done.items() if v))

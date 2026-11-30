@@ -107,7 +107,8 @@ def test_selector_holds_exactly_five_sections_and_legacy_keys_resolve():
     # Product pass PR-5: one results surface, five selector entries.
     from parlay_bot.discord_app.performance_panels import resolve_section
 
-    assert list(SECTIONS) == ["overview", "models", "polymarket", "accuracy", "health"]
+    assert list(SECTIONS) == ["overview", "models", "contests", "accuracy", "health"]
+    assert resolve_section("polymarket") == "contests"
     assert resolve_section("exchanges") == "accuracy"
     assert resolve_section("details") == "details"
     assert resolve_section("overview") == "overview"

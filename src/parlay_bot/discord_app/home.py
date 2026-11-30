@@ -2028,6 +2028,36 @@ def crypto_snapshot_card(
     return embed
 
 
+def _kalshi_series_lines(by_series) -> list[str]:
+    """Per-series Kalshi gate progress, most outcomes first.
+
+    Approval is per series (count, days, error gain, calibration, daily
+    lower bound, no legacy settlements — kalshi_forward's own gate), so
+    this is the lead Kalshi evidence; the pooled cross-series number can
+    never qualify anything and stays a footnote. Reads the summary's
+    saved per-series evidence only — no leg is recomputed here.
+    """
+    if not isinstance(by_series, dict) or not by_series:
+        return []
+    from parlay_bot.perpetuals.kalshi_forward import MIN_DAYS as _K_DAYS
+    from parlay_bot.perpetuals.kalshi_forward import MIN_PROSPECTIVE as _K_MIN
+
+    ordered = sorted(by_series.items(),
+                     key=lambda kv: -int(kv[1].get("count") or 0))
+    lines = []
+    for series, data in ordered[:6]:
+        gain = data.get("brier_gain")
+        gain_text = (f"error gain {gain:+.3f}" if isinstance(gain, (int, float))
+                     else "error gain —")
+        state = ("✅ research gate passed" if data.get("research_gate_passed")
+                 else "gate not passed yet")
+        lines.append(f"**{series}**: {int(data.get('count') or 0)}/{_K_MIN} outcomes · "
+                     f"{int(data.get('days') or 0)}/{_K_DAYS} days · {gain_text} · {state}")
+    if len(ordered) > 6:
+        lines.append(f"+{len(ordered) - 6} more series")
+    return lines
+
+
 class GuidedHome(discord.ui.View):
     """One private menu; real actions are wired to existing authoritative services."""
 
@@ -2321,6 +2351,11 @@ class GuidedHome(discord.ui.View):
                             if candidate is not None and market_baseline is not None
                             else "No independent model-vs-Kalshi outcome comparison yet."
                         )
+                        series_lines = _kalshi_series_lines(evidence.get("by_series"))
+                        series_block = (
+                            "\n**Per-series gate progress** (the only numbers "
+                            "that can qualify a series):\n" + "\n".join(series_lines)
+                            if series_lines else "")
                         progress = (
                             "No validated Kalshi-specific RivaL model yet.\n"
                             f"Recorded Kalshi markets: **{evidence['observed']}**\n"
@@ -2328,7 +2363,8 @@ class GuidedHome(discord.ui.View):
                             f"Shadow weight updates (legacy may be included): **{evidence['trained_labels']}**\n"
                             f"Legacy summary-price settlements excluded: "
                             f"**{evidence['legacy_unverified_settlements']}**\n"
-                            f"Book-backed forward outcomes: **{count}**\n"
+                            f"Book-backed forward outcomes: **{count}**"
+                            f"{series_block}\n"
                             "Research only. Model approval requires prospective "
                             "evidence and verified after-fee advantage.\n"
                             f"{comparison}"
@@ -2970,9 +3006,10 @@ class GuidedHome(discord.ui.View):
         """Read only the selected panel's evidence; failed reads stay explicit."""
         required = {
             "overview": {"exchange", "polymarket", "xmarket", "trials", "cycles"},
-            "models": {"trials", "best", "xmarket", "workbench"},
+            "models": {"trials", "best", "xmarket", "workbench", "exchange", "shadow"},
             "accuracy": {"exchange", "calibration"},
             "polymarket": {"polymarket", "contest"},
+            "contests": {"polymarket", "contest"},
             "health": {"benefit", "cycles", "coverage", "feeds", "xmarket"},
         }.get(self.performance_section)
         refresh = {"refresh": True} if self._performance_refresh else {}
@@ -2999,6 +3036,12 @@ class GuidedHome(discord.ui.View):
         if self.polymarket_status is not None:
             specs["polymarket"] = (_cached_polymarket_status,
                 (self.polymarket_status, self.coin, self.horizon), refresh)
+        if self.stream_shadow is not None:
+            # The main model's after-cost verdict for the Models
+            # scoreboard header (Phase 3): the strict ledger's own
+            # report, read like every other panel source.
+            specs["shadow"] = (self.stream_shadow.report, (),
+                               {"asset": self.coin, "horizon_minutes": self.horizon})
         readers = {name: asyncio.wait_for(
             asyncio.to_thread(fn, *args, **kwargs), timeout=PERFORMANCE_READ_SECONDS)
             for name, (fn, args, kwargs) in specs.items()

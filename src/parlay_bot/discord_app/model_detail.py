@@ -1,7 +1,11 @@
-"""One model on trial, in detail: what it is, how accurate, where, and what is left.
+"""One model on trial, in detail: the four questions, answered from records.
 
 Detailed Research lists every model on trial for the chosen coin; picking
-one opens this page. Everything comes from records RivaL already keeps:
+one opens this card. The card answers, in order: **Graded** (metric,
+baseline, window, scope), **Winning?** (its record on that scope),
+**Learning?** (its mechanism, honestly), and **Edge real?** (the actual
+per-scope qualification legs from the promotion registry — never a
+cross-exchange proxy). Everything comes from records RivaL already keeps:
 
 - the hourly promotion check (``rival_family_promotion``): the trial clock,
   the deduplicated paired gain over the main model per exchange, the
@@ -11,6 +15,11 @@ one opens this page. Everything comes from records RivaL already keeps:
   and the main model's call on the same candle, so hit rates, confidence
   bands and market conditions (``perp_forward_regimes``) compare like with
   like.
+
+Venues where a model issues and is graded but the promotion check never
+runs (dYdX: no on-host bid/ask quote observer, so no scope there is ever
+selected for evaluation) are shown with their graded record and a plain
+NOT EVALUATED verdict — never silently absent, never dressed as a fail.
 
 Nothing here can promote a model or place a trade.
 """
@@ -33,6 +42,12 @@ from parlay_bot.discord_app.trial_board import (
     retired_families,
     short_name,
 )
+from parlay_bot.perpetuals.family_governance import (
+    MIN_COVERAGE,
+    MIN_TRADES,
+    MIN_WINDOWS,
+)
+from parlay_bot.perpetuals.proof_progress import scope_gate_summary
 from parlay_bot.storage.optional_reads import optional_rows
 
 HORIZONS = (5, 15, 60)
@@ -93,6 +108,39 @@ HOW_IT_WORKS = {
     "Nearest-21": "Finds the 21 most similar past moments and predicts what they did.",
 }
 
+# How each model learns — or that it does not. Written from each model's
+# own module documentation, like HOW_IT_WORKS. The improvement verdict is
+# separate and uniform: no screen measures a test model's improvement
+# trend, so the card says "not measured" rather than implying one.
+LEARNING = {
+    "Trend-only": (
+        "Does not learn itself — it replays the main model's call only in "
+        "trending markets. The main model underneath it is the learner."),
+    "Trend learn": "Learns live: keeps updating from graded results in trending markets.",
+    "Fast trend": "Learns live: updates from graded results in trending markets, twice as fast.",
+    "Trend v2": "Frozen offline model — trained once on past trending markets; live results do not change it.",
+    "Wild-only": (
+        "Does not learn itself — it replays the main model's call only in "
+        "wild markets. The main model underneath it is the learner."),
+    "Cross-exch": "Learns live: one learner per coin updates from graded outcomes across exchanges.",
+    "Cross-all": "Learns live: one shared learner updates from graded outcomes on every coin.",
+    "Liquidity": "Learned live from order-book and activity inputs (retired).",
+    "Order-flow 1": "Learned live from order flow (retired).",
+    "Order-flow 2": "Learned live from order flow (retired).",
+    "Order-flow 3": "Inputs are standardized and calibrated from live order flow.",
+    "Calibrated": "Learns live: how far to pull the main model's call is learned from graded results only.",
+    "6-year": (
+        "Frozen offline model — trained once on about six years of history. "
+        "Live results never change it; a retrain would be a new model with a new record."),
+    "Archive": "Frozen offline model — trained once on RivaL's verified archive; live results do not change it.",
+    "Boosted": "Frozen offline model — trained once on past candles; live results do not change it.",
+    "VolCal": "Frozen offline model — trained once per coin on past candles; live results do not change it.",
+    "XMarket": "Fit offline per import; live results do not update it.",
+    "History": "Frozen offline model — admitted on past data; live results do not change it.",
+    "Naive Bayes": "Learns live: refits on past results as new ones are graded.",
+    "Nearest-21": "Learns live: refits on matured live labels as they arrive.",
+}
+
 
 def _finite(value) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -101,15 +149,18 @@ def _finite(value) -> float | None:
 
 
 def _families(store, asset: str, now: datetime) -> tuple[dict[str, dict[int, list]], bool]:
-    """(name -> horizon -> [(venue, contract, family, info)], read_failed).
+    """(name -> horizon -> [(venue, contract, quote, family, info, selected)], read_failed).
 
     Best version per name. ``read_failed`` is True when the promotion read
     itself failed (optional_rows returned None): the mapping is then empty
-    because it is unknown, not because nothing is on trial.
+    because it is unknown, not because nothing is on trial. ``selected``
+    carries the registry's own selection for that scope (the row's status
+    is ``promoted_paper`` and its selected family is this one), so the
+    card's verdict reads the registry instead of inferring it.
     """
     since = (now - FRESH).isoformat()
     rows_read = optional_rows(
-        store, """SELECT venue,contract,horizon_minutes,evidence_json
+        store, """SELECT venue,contract,quote,horizon_minutes,status,selected_family,evidence_json
                   FROM rival_family_promotion WHERE asset=? AND evaluated_at>=?""",
         (asset, since), what="model page promotion read")
     rows = rows_read or []
@@ -134,14 +185,17 @@ def _families(store, asset: str, now: datetime) -> tuple[dict[str, dict[int, lis
                     or not isinstance(info.get("days"), int)):
                 continue
             key = family if family.startswith("lab_") else short_name(family)
+            selected = (str(row["status"]) == "promoted_paper"
+                        and str(row["selected_family"] or "") == family)
             found.setdefault(key, {}).setdefault(
                 int(row["horizon_minutes"]), {}).setdefault(family, []).append(
-                    (str(row["venue"]), str(row["contract"]), family, info))
+                    (str(row["venue"]), str(row["contract"]), str(row["quote"]),
+                     family, info, selected))
     out: dict[str, dict[int, list]] = {}
     for name, horizons in found.items():
         for horizon, versions in horizons.items():
             best = max(versions.values(), key=lambda scopes: (
-                max(i["days"] for *_, i in scopes), max(i["targets"] for *_, i in scopes)))
+                max(s[4]["days"] for s in scopes), max(s[4]["targets"] for s in scopes)))
             out.setdefault(name, {})[horizon] = best
     return out, rows_read is None
 
@@ -151,7 +205,7 @@ def trial_models(store, asset: str, now: datetime | None = None) -> list[str]:
     stamp = (now or datetime.now(UTC)).astimezone(UTC)
     found, _read_failed = _families(store, asset, stamp)
     return sorted(found, key=lambda name: (
-        -max(max(i["days"] for *_, i in scopes) for scopes in found[name].values()), name))
+        -max(max(s[4]["days"] for s in scopes) for scopes in found[name].values()), name))
 
 
 def _ledger(store, *, asset: str, horizon: int, family: str, since: str,
@@ -191,6 +245,41 @@ def _ledger(store, *, asset: str, horizon: int, family: str, since: str,
              AND s.model_brier BETWEEN 0 AND 1 AND s.incumbent_brier BETWEEN 0 AND 1
            GROUP BY 1,2,3""",
         (MODEL, asset, horizon, family, since, until), what="model page ledger read")
+
+
+def _venue_ledger(store, *, asset: str, horizon: int, family: str, since: str,
+                  until: str, evaluated: set[str]) -> list[dict]:
+    """Graded record on venues with NO promotion scope at this horizon.
+
+    Same validity filters as the ledger above, grouped per venue. These
+    venues grade the model's calls but the promotion check never runs
+    there, so no gate verdict exists for them — the card shows the record
+    and says NOT EVALUATED instead of leaving the venue invisible.
+    """
+    rows = optional_rows(store,
+        """SELECT s.venue, COUNT(*) AS n,
+                  SUM(CASE WHEN (s.probability_up>0.5 AND s.outcome_up=1)
+                             OR (s.probability_up<0.5 AND s.outcome_up=0)
+                           THEN 1 ELSE 0 END) AS right_calls,
+                  SUM(s.model_brier) AS model_sum,
+                  SUM(s.incumbent_brier) AS main_sum
+           FROM rival_model_shadow_forecasts s
+           WHERE s.asset=? AND s.horizon_minutes=? AND s.family=?
+             AND s.issued_at>=? AND s.issued_at<=?
+             AND s.settled_at IS NOT NULL AND s.outcome_up IN (0,1)
+             AND s.probability_up BETWEEN 0 AND 1 AND s.probability_up<>0.5
+             AND s.model_brier BETWEEN 0 AND 1 AND s.incumbent_brier BETWEEN 0 AND 1
+           GROUP BY s.venue""",
+        (asset, horizon, family, since, until), what="model page venue ledger read")
+    out = []
+    for row in rows or []:
+        venue = str(row["venue"])
+        n = int(row["n"])
+        if venue in evaluated or not n:
+            continue
+        out.append({"venue": venue, "n": n, "right": int(row["right_calls"] or 0),
+                    "edge": (float(row["main_sum"] or 0) - float(row["model_sum"] or 0)) / n})
+    return sorted(out, key=lambda u: -u["n"])
 
 
 def _empty() -> dict:
@@ -245,11 +334,12 @@ def model_report(store, asset: str, name: str, now: datetime | None = None) -> d
         scopes = found.get(horizon)
         if not scopes:
             continue
-        family = scopes[0][2]
+        family = scopes[0][3]
         weighted = weight = 0.0
         exchanges = []
         fees: dict[str, list[float]] = {}
-        for venue, contract, _family, info in scopes:
+        best_scope = None
+        for venue, contract, quote, _family, info, selected in scopes:
             gain, n = _finite(info.get("forward_gain")), int(info["targets"])
             if gain is not None and n:
                 weighted += gain * n
@@ -259,6 +349,9 @@ def model_report(store, asset: str, name: str, now: datetime | None = None) -> d
             exchanges.append({"venue": venue, "results": n, "gain": gain,
                               "days": int(info["days"]), "cut": cut,
                               "passed": bool(info.get("qualified"))})
+            if (best_scope is None or (n, int(info["days"]))
+                    > (best_scope[4]["targets"], best_scope[4]["days"])):
+                best_scope = (venue, contract, quote, family, info, selected)
             for scenario, proof in (info.get("cost_proof") or {}).items():
                 bps = _finite((proof or {}).get("paired_gain_bps"))
                 windows = int((proof or {}).get("windows") or 0)
@@ -276,6 +369,11 @@ def model_report(store, asset: str, name: str, now: datetime | None = None) -> d
             _add(overall, row)
             _add(bands[int(row["band"])], row)
             _add(conditions.setdefault(str(row["regime"]), _empty()), row)
+        # The card's gate legs are the BEST single scope's own saved
+        # evaluation, validated by the proof module's reader — never a
+        # cross-exchange average or max (the Phase 0 proxy checklist's
+        # defect), and never a recomputation of the gate.
+        gate = scope_gate_summary(family, best_scope[4], selected=best_scope[5])
         horizons[horizon] = {
             "family": family,
             "days": max(e["days"] for e in exchanges),
@@ -290,6 +388,14 @@ def model_report(store, asset: str, name: str, now: datetime | None = None) -> d
             "fee_windows": {k: v[1] for k, v in fees.items()},
             "ledger": overall, "ledger_ok": ledger_ok,
             "bands": bands, "conditions": conditions,
+            "scope": {"venue": best_scope[0], "contract": best_scope[1],
+                      "quote": best_scope[2]},
+            "scope_fees": best_scope[4].get("cost_proof") or {},
+            "gate": gate,
+            "unevaluated": _venue_ledger(
+                store, asset=asset, horizon=horizon, family=family,
+                since=since, until=stamp.isoformat(),
+                evaluated={e["venue"] for e in exchanges}),
         }
     from parlay_bot.perpetuals.model_lab import family_names
 
@@ -343,8 +449,12 @@ def _standing(report: dict) -> str:
         verdict = {"ahead": "🟢 **Ahead so far**", "level": "⚪ **About level**",
                    "behind": "🔴 **Behind the main model**",
                    "early": "⏳ **Too early to judge**"}[status] + ", not proven."
+    scope = h.get("scope") or {}
+    scope_line = (f" · best scope {scope['venue']} · {report['asset']} · {scope['quote']}"
+                  if scope else "")
     return (f"{verdict}\n{horizon}-min: day {h['days']}/{MIN_DAYS} · "
-            f"{h['results']:,}/{MIN_RESULTS} results (best single exchange) · {where}")
+            f"{h['results']:,}/{MIN_RESULTS} results (best single exchange) · {where}"
+            f"{scope_line}")
 
 
 def _timeframes(report: dict) -> str:
@@ -489,37 +599,154 @@ def why(report: dict) -> str | None:
     return "\n".join(lines)
 
 
-def _checklist(report: dict) -> str:
-    _, h = _lead(report)
-    severe = h["fees"].get("severe")
+def _graded(report: dict) -> str:
+    """Question 1 — Graded: metric, baseline, window, and the one scope
+    whose own saved evaluation the gate legs below are read from."""
+    horizon, h = _lead(report)
+    scope = h.get("scope") or {}
+    return (
+        "**Metric:** paired Brier (probability error) against the main model, "
+        "on the same targets, plus the qualification legs below.\n"
+        "**Window:** last 30 days, deduplicated targets, judged per single "
+        "market scope — never pooled across exchanges.\n"
+        f"**Best scope:** {scope.get('venue', '—')} · {report['asset']} · "
+        f"{scope.get('quote', '—')} · {horizon}-min. The legs in “Edge real?” "
+        "are this scope's own saved evaluation."
+    )
+
+
+def _learning(report: dict) -> str:
+    """Question 3 — Learning: the mechanism, and the honest verdict that
+    no screen measures a test model's improvement trend."""
+    line = LEARNING.get(report["name"]) or (
+        "A Model Lab design; whether it updates from live results follows "
+        "its design record (Detailed Research → lineage).")
+    return (f"{line}\n"
+            "**Getting better over time? Not measured** for test models — "
+            "RivaL records their score, not a trend, so no screen can "
+            "honestly claim improvement.")
+
+
+# The gate's own leg labels, in the gate's conjunction order. The first
+# failing leg is the one the verdict names.
+_LEG_LABELS = (
+    ("future_outcomes", "outcomes"),
+    ("beats_baselines", "baselines"),
+    ("quote_coverage", "quotes"),
+    ("after_cost_paper", "cost"),
+    ("valid_records", "records"),
+)
+
+
+def _gate_legs(report: dict) -> str:
+    """Question 4 — Edge real: the actual qualification legs for the best
+    single scope, read from that scope's saved evaluation exactly as the
+    proof module validates it. No leg is recomputed here."""
+    horizon, h = _lead(report)
+    gate = h.get("gate") or {}
+    scope = h.get("scope") or {}
+    where = (f"{scope.get('venue', '—')} · {report['asset']} · "
+             f"{scope.get('quote', '—')} · {horizon}-min")
+    if not gate.get("valid"):
+        return (f"⚠️ The saved evaluation for the best scope ({where}) can't "
+                f"be read as a verdict ({gate.get('reason', 'no saved evaluation')}). "
+                "No qualification claim is made from it.")
+    checks = gate["checks"]
     def tick(ok: bool) -> str:
         return "✅" if ok else "⬜"
     lines = [
-        f"{tick(h['days'] >= MIN_DAYS)} {MIN_DAYS} days of live results (has {h['days']})",
-        (f"{tick(h['results'] >= MIN_RESULTS)} {MIN_RESULTS} independent results "
-         f"(has {h['results']:,})"),
-        (f"{tick((h['gain'] or 0) > 0)} less error than the main model "
-         f"({_pts(h['gain'])} points)"),
-        f"{tick(severe is not None and severe > 0)} ahead after heavy trading costs "
-        + (f"({severe:+.1f} bps per trade over {h['fee_windows']['severe']:,} windows)"
-           if severe is not None else "(not measured yet)"),
-        ("🛑 cut for losing on " + f"{h['cut']} of {len(h['exchanges'])} exchanges"
-         if h["cut"] else
-         "❔ cut status unknown — the early-stop record couldn't be read"
-         if h.get("cut_unknown") else "✅ never cut for losing"),
+        (f"{tick(checks['future_outcomes'])} Outcomes: {gate['targets']:,}/{MIN_WINDOWS} "
+         f"independent targets · day {gate['days']} ({MIN_DAYS} required)"),
+        (f"{tick(checks['beats_baselines'])} Baselines: paired error gain "
+         f"{_pts(gate['gain'])} vs the main model · calibration "
+         f"{'passed' if gate['calibrated'] else 'not passed'}"),
+        (f"{tick(checks['quote_coverage'])} Quotes: {gate['eligible_quotes']:,}/{MIN_WINDOWS} "
+         f"eligible · {gate['closed_quotes']:,}/{MIN_WINDOWS} with matched exits · "
+         f"coverage {gate['quote_coverage']:.0%} (needs {MIN_COVERAGE:.0%}) · "
+         f"{gate['trades']}/{MIN_TRADES} trades"),
+        (f"{tick(checks['after_cost_paper'])} Cost: severe and conservative "
+         "paper-cost proofs both qualified with lower bounds above zero "
+         "(detail in After costs below)"),
+        (f"{tick(checks['valid_records'])} Records: {gate['invalid_rows']} "
+         "invalid rows (needs 0)"),
     ]
-    conservative = h["fees"].get("conservative")
-    if conservative is not None:
-        lines.append(f"-# With normal costs: {conservative:+.1f} bps per trade vs the main model.")
-    # These five are progress indicators on the model's best exchange and
-    # cross-exchange averages — NOT the qualification verdict. The real
-    # gate runs per single market scope (quote coverage, calibration,
-    # per-scenario cost lower bounds, zero invalid rows); a model counts
-    # as qualified only when the registry says so for a scope.
-    lines.append("-# Progress checks only — not the qualification verdict. "
-                 "Qualification is decided per single market scope; until a "
-                 "scope passes, this model is not qualified, however many "
-                 "boxes are ticked here.")
+    if gate["qualified_paper"]:
+        lines.append("✅ **QUALIFIED (paper)** — the registry selected this "
+                     "model for this scope. Paper only: real fills are not verified.")
+    elif all(checks.values()):
+        lines.append("⬜ **Every leg passes in this scope, but the registry has "
+                     "not selected this model here** — only the single best "
+                     "qualified model per scope is selected, so this is not "
+                     "a qualification.")
+    else:
+        first = next(label for key, label in _LEG_LABELS if not checks[key])
+        lines.append(f"⬜ **NOT QUALIFIED** — first failing leg: {first}.")
+    if h["cut"]:
+        lines.append(f"🛑 Also cut for losing on {h['cut']} of "
+                     f"{len(h['exchanges'])} exchanges (early stop).")
+    elif h.get("cut_unknown"):
+        lines.append("❔ Early-stop status unknown — that record couldn't be read.")
+    lines.append(f"-# Scope: {where} · the gate runs per single scope; "
+                 "other scopes have their own legs.")
+    return "\n".join(lines)
+
+
+def _after_cost(report: dict) -> str:
+    """The permanent after-cost line for the best scope (this replaces the
+    old After-Cost Check button's job on the model card): the scope's own
+    saved cost proof, severe and conservative, with lower bounds."""
+    _horizon, h = _lead(report)
+    gate = h.get("gate") or {}
+    info_fees = h.get("scope_fees") or {}
+    lines = []
+    for scenario, label in (("severe", "Severe costs (80 bps + venue fees)"),
+                            ("conservative", "Normal costs (14 bps + venue fees)")):
+        proof = info_fees.get(scenario) or {}
+        bps = _finite(proof.get("paired_gain_bps"))
+        windows = int(proof.get("windows") or 0)
+        if bps is None or not windows:
+            lines.append(f"**{label}:** not measured in this scope yet "
+                         "(needs matched entry and exit quotes).")
+            continue
+        line = (f"**{label}:** paired {bps:+.1f} bps per trade over "
+                f"{windows:,} windows")
+        lower = _finite(proof.get("candidate_net_lower_bps"))
+        if lower is not None:
+            line += f" · its own net lower bound {lower:+.1f} bps"
+        lines.append(line + ".")
+    if gate.get("valid"):
+        state = ("both scenarios qualified" if gate["checks"]["after_cost_paper"]
+                 else "not qualified in this scope")
+        lines.append(f"-# Paper-cost verdict for this scope: {state}. "
+                     "Assumed fees — real fills are NOT verified.")
+    return "\n".join(lines)
+
+
+def _unevaluated_text(report: dict) -> str | None:
+    """Venues that grade this model but never promotion-evaluate it.
+
+    dYdX is the standing case: it has no on-host bid/ask quote observer,
+    so no dYdX scope is ever selected for promotion evaluation and zero
+    promotion records exist for it. The record is real; the verdict is
+    NOT EVALUATED, which is not a fail and must not read as one.
+    """
+    horizon, h = _lead(report)
+    venues = h.get("unevaluated") or []
+    if not venues:
+        return None
+    lines = []
+    for u in venues:
+        reason = ("RivaL has no on-host bid/ask quote observer for dYdX, so "
+                  "the promotion check has never run there (0 promotion "
+                  "records) — its calls are graded, but no gate verdict "
+                  "exists." if u["venue"] == "dydx" else
+                  "No promotion evaluation is recorded for this scope, so "
+                  "no gate verdict exists for it.")
+        lines.append(
+            f"**{u['venue']}** ({horizon}-min, last {report['ledger_days']} days): "
+            f"{u['n']:,} graded calls · right {_rate(u['right'], u['n'])} · "
+            f"edge vs main {_pts(u['edge'])} (Brier pts)\n{reason} "
+            "**Verdict: NOT EVALUATED — that is not a fail.**")
     return "\n".join(lines)
 
 
@@ -551,9 +778,24 @@ def model_embed(report: dict | None, *, asset: str, name: str) -> discord.Embed:
                      f"\n\n{_standing(report)}"),
         color=discord.Color.blurple(),
     )
-    embed.add_field(name="📏 Accuracy by timeframe", value=_timeframes(report), inline=False)
+    # The four questions, in order (menu untangle Phase 3): Graded,
+    # Winning?, Learning?, Edge real? — then the permanent after-cost
+    # line and the deeper evidence (confidence, why, conditions).
+    embed.add_field(name="🎯 Graded — how it's scored", value=_graded(report),
+                    inline=False)
+    embed.add_field(name="🏆 Winning? — accuracy by timeframe",
+                    value=_timeframes(report), inline=False)
     title, table = _exchanges(report)
     embed.add_field(name=title, value=table, inline=False)
+    unevaluated = _unevaluated_text(report)
+    if unevaluated:
+        embed.add_field(name="🛰️ Graded but never promotion-evaluated",
+                        value=unevaluated, inline=False)
+    embed.add_field(name="🧠 Learning?", value=_learning(report), inline=False)
+    embed.add_field(name="🏁 Edge real? — qualification checks (best scope)",
+                    value=_gate_legs(report), inline=False)
+    embed.add_field(name="💸 After costs (best scope)", value=_after_cost(report),
+                    inline=False)
     embed.add_field(name="🎚️ Is its confidence honest?", value=_confidence(report),
                     inline=False)
     reason = why(report)
@@ -562,9 +804,7 @@ def model_embed(report: dict | None, *, asset: str, name: str) -> discord.Embed:
     conditions = _conditions(report)
     if conditions:
         embed.add_field(name="🌦️ Calm vs wild markets", value=conditions, inline=False)
-    embed.add_field(name="🏁 Progress toward replacing the main model",
-                    value=_checklist(report), inline=False)
     embed.set_footer(text="Research only. No real trades. · A test model never trades "
-                          "and takes over only after passing the full per-scope "
-                          "qualification — not the progress checks above alone.")
+                          "and takes over only after the registry qualifies it in a "
+                          "scope — see the qualification checks above.")
     return embed

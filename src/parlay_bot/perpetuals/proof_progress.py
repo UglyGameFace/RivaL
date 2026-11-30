@@ -78,11 +78,23 @@ def _candidate_summary(name: str, row: dict, *, selected: bool) -> dict:
         "name": name, "valid": True, "targets": targets, "days": days,
         "eligible_quotes": eligible, "closed_quotes": closed,
         "quote_coverage": coverage, "trades": trades, "gain": gain,
+        "calibrated": calibrated, "invalid_rows": invalid,
+        "severe_ok": severe_ok, "conservative_ok": conservative_ok,
         "missing_quote_windows": missing,
         "duplicate_target_rows": duplicate_targets,
         "severe_lower_bps": _finite(severe["candidate_net_lower_bps"]),
         "checks": checks, "qualified_paper": qualified,
     }
+
+
+def scope_gate_summary(name: str, row: dict, *, selected: bool) -> dict:
+    """One family's saved per-scope evaluation, validated for display.
+
+    The public entry to :func:`_candidate_summary` for screens outside the
+    proof card (the model card's gate legs). It reads the gate's own saved
+    outputs only — it never recomputes a leg, a threshold, or a verdict.
+    """
+    return _candidate_summary(name, row, selected=selected)
 
 
 def proof_progress(store, *, asset: str, venue: str,

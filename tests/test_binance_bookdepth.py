@@ -55,6 +55,52 @@ def _uniform(depth_bid_inner=40.0, depth_ask_inner=60.0):
     return values
 
 
+def _uniform_10():
+    return {band: (100.0 * abs(float(band)), 10000.0 * abs(float(band)))
+            for band in BANDS_10}
+
+
+def test_converter_era_transition_inside_one_file():
+    # Measured shape of 2026-01-15: 10 bands until 07:00:49, 12 bands
+    # from 07:01:04. The mixed 07:00 bucket keeps its wide features
+    # but must not claim 20 bps features.
+    raw = _zip("\n".join(
+        ["timestamp,percentage,depth,notional"]
+        + [f"2026-01-15 06:59:00,{b},{d},{n}"
+           for b, (d, n) in _uniform_10().items()]
+        + [f"2026-01-15 07:00:30,{b},{d},{n}"
+           for b, (d, n) in _uniform_10().items()]
+        + [f"2026-01-15 07:01:04,{b},{d},{n}"
+           for b, (d, n) in _uniform().items()]
+        + [f"2026-01-15 07:05:00,{b},{d},{n}"
+           for b, (d, n) in _uniform().items()]) + "\n",
+        name="BTCUSDT-bookDepth-2026-01-15.csv")
+    digest = hashlib.sha256(raw).hexdigest()
+    rows = convert_binance_bookdepth(raw, asset="BTC", source_sha256=digest)
+    by_bucket = {r["bucket_start"][11:16]: r for r in rows}
+    assert set(by_bucket) == {"06:55", "07:00", "07:05"}
+    assert by_bucket["06:55"]["extra"]["bin_bd_imb_20bps"] is None
+    assert by_bucket["06:55"]["extra"]["bin_bd_imb_500bps"] == pytest.approx(0.0)
+    assert by_bucket["07:00"]["fields"]["book_samples"] == 2
+    assert by_bucket["07:00"]["extra"]["bin_bd_imb_20bps"] is None
+    assert by_bucket["07:00"]["feature_labels"]["bin_bd_imb_20bps"] == "unavailable"
+    assert by_bucket["07:00"]["extra"]["bin_bd_imb_500bps"] == pytest.approx(0.0)
+    assert by_bucket["07:05"]["extra"]["bin_bd_imb_20bps"] == pytest.approx(-0.2)
+
+
+def test_converter_rejects_era_regression():
+    raw = _zip("\n".join(
+        ["timestamp,percentage,depth,notional"]
+        + [f"2026-01-15 00:00:30,{b},{d},{n}"
+           for b, (d, n) in _uniform().items()]
+        + [f"2026-01-15 00:01:00,{b},{d},{n}"
+           for b, (d, n) in _uniform_10().items()]) + "\n",
+        name="BTCUSDT-bookDepth-2026-01-15.csv")
+    with pytest.raises(HistoryImportError):
+        convert_binance_bookdepth(
+            raw, asset="BTC", source_sha256=hashlib.sha256(raw).hexdigest())
+
+
 def test_converter_features_and_labels_12_band():
     raw = _day([
         ("00:00:02", _uniform()),

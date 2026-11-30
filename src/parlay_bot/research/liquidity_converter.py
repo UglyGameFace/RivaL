@@ -253,10 +253,14 @@ def convert_binance_bookdepth(raw: bytes, *, asset: str,
     checksum before conversion. Timestamps are naive and read as UTC
     (Binance Vision convention; the file states no timezone). Rows are
     bucketed by floor(timestamp, 5 m); each band's depth/notional is
-    averaged over the bucket's snapshots. A snapshot missing a band, a
-    duplicated band, a band set that changes mid-file, a timestamp
-    outside the file's date, or a non-monotone timestamp order fails
-    the conversion -- partial days are never silently converted.
+    averaged over the bucket's snapshots that carry the band. A
+    snapshot missing a band, a duplicated band, a 12 -> 10 band-set
+    regression, a timestamp outside the file's date, or a
+    non-monotone timestamp order fails the conversion -- partial days
+    are never silently converted. The era may advance 10 -> 12 inside
+    one file (the venue switched mid-file on 2026-01-15, measured at
+    07:01:04 UTC); a bucket's inner-band features are emitted only
+    when every snapshot in the bucket carries the inner bands.
 
     Field mapping: ``book_samples`` EXACT (snapshots in the bucket);
     ``recorded_at`` EXACT (the retrospective cutoff, bucket + 5 m);
@@ -286,27 +290,38 @@ def convert_binance_bookdepth(raw: bytes, *, asset: str,
         header = text.readline().rstrip("\r\n")
         if header != "timestamp,percentage,depth,notional":
             raise HistoryImportError("Binance bookDepth header mismatch")
-        # bucket -> [snapshots, {band: [depth_sum, notional_sum]}, last_ts]
+        # bucket -> [snapshots, snapshots_with_inner_bands,
+        #             {band: [depth_sum, notional_sum, band_snapshots]},
+        #             last_ts]
+        # Era handling is per bucket, not per file: the venue switched
+        # from 10 to 12 bands mid-file on 2026-01-15 (07:01:04 UTC,
+        # measured), so a file may contain both sets, but never a
+        # 12 -> 10 regression, and a bucket's 20 bps features are only
+        # honest when EVERY snapshot in the bucket carries the inner
+        # bands.
         buckets: dict[str, list] = {}
-        era: tuple[float, ...] | None = None
+        seen_12 = False
         current_ts: str | None = None
+        current_slot: list | None = None
         current_bands: set[float] = set()
         previous_ts: str | None = None
 
         def close_snapshot() -> None:
-            nonlocal era
-            if current_ts is None:
+            nonlocal seen_12
+            if current_ts is None or current_slot is None:
                 return
             bands = _BINANCE_BD_BANDS_12 if -0.2 in current_bands else (
                 _BINANCE_BD_BANDS_10 if current_bands else None)
             if bands is None or set(bands) != current_bands:
                 raise HistoryImportError(
                     "Binance bookDepth snapshot has an incomplete band set")
-            if era is None:
-                era = bands
-            elif era != bands:
+            if bands is _BINANCE_BD_BANDS_10 and seen_12:
                 raise HistoryImportError(
-                    "Binance bookDepth band set changes inside one file")
+                    "Binance bookDepth band set regresses from 12 to 10")
+            if bands is _BINANCE_BD_BANDS_12:
+                seen_12 = True
+                current_slot[1] += 1
+            current_slot[0] += 1
 
         for line in text:
             parts = line.rstrip("\r\n").split(",")
@@ -318,9 +333,15 @@ def convert_binance_bookdepth(raw: bytes, *, asset: str,
                     "Binance bookDepth timestamp outside the file date")
             if previous_ts is not None and ts < previous_ts:
                 raise HistoryImportError("Binance bookDepth timestamps regress")
+            minute = int(ts[14:16])
+            bucket_key = f"{ts[:14]}{minute - minute % 5:02d}"
+            slot = buckets.get(bucket_key)
+            if slot is None:
+                slot = buckets[bucket_key] = [0, 0, {}, ts]
             if ts != current_ts:
                 close_snapshot()
                 current_ts = ts
+                current_slot = slot
                 current_bands = set()
                 previous_ts = ts
             band = round(float(pct_text), 2)
@@ -336,36 +357,26 @@ def convert_binance_bookdepth(raw: bytes, *, asset: str,
                     and depth >= 0 and notional >= 0):
                 raise HistoryImportError("Binance bookDepth negative/non-finite value")
             current_bands.add(band)
-            minute = int(ts[14:16])
-            bucket_key = f"{ts[:14]}{minute - minute % 5:02d}"
-            slot = buckets.get(bucket_key)
-            if slot is None:
-                slot = buckets[bucket_key] = [0, {}, ts]
-            if band not in slot[1]:
-                # First sighting of this band in this bucket is also the
-                # first snapshot counted below; keep sums per band.
-                slot[1][band] = [0.0, 0.0]
-            sums = slot[1][band]
+            if band not in slot[2]:
+                slot[2][band] = [0.0, 0.0, 0]
+            sums = slot[2][band]
             sums[0] += depth
             sums[1] += notional
-            slot[2] = ts
-            if band == _BINANCE_BD_BANDS_12[0]:
-                # Bands arrive in file order starting at -5 for every
-                # snapshot; count snapshots on their first band only.
-                slot[0] += 1
+            sums[2] += 1
+            slot[3] = ts
         close_snapshot()
     if not buckets:
         raise HistoryImportError("Binance bookDepth file has no snapshots")
     rows = []
     for bucket_key in sorted(buckets):
-        count, sums, last_ts = buckets[bucket_key]
+        count, count_12, sums, last_ts = buckets[bucket_key]
         if count <= 0:
             raise HistoryImportError("Binance bookDepth bucket without snapshots")
-        mean = {band: (vals[0] / count, vals[1] / count)
+        mean = {band: (vals[0] / vals[2], vals[1] / vals[2])
                 for band, vals in sums.items()}
         bucket = datetime.strptime(bucket_key, "%Y-%m-%d %H:%M").replace(
             tzinfo=UTC)
-        has_inner = -0.2 in mean and 0.2 in mean
+        has_inner = count_12 == count and -0.2 in mean and 0.2 in mean
 
         def qty(band: float, _mean=mean) -> float:
             return _mean[band][0]

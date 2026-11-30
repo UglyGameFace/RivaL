@@ -4,9 +4,14 @@ Runs the single pre-registered fair-value measurement against the bot's
 hot store: for each venue separately, prices native 15-minute Up/Down
 windows from the venue's own recorded settlement index (Chainlink TWAP
 for Polymarket, CF Benchmarks BRTI for Kalshi) and applies the frozen
-criteria in ``parlay_bot.perpetuals.fair_value_evaluation``. SELECT-only
--- it never writes to the store, never issues a forecast, and is not
-wired into any bot loop or schedule. Below the section-7 floors
+criteria in ``parlay_bot.perpetuals.fair_value_evaluation``. The
+evaluation is SELECT-only -- it never writes to the research tables,
+never issues a forecast, and is not wired into any bot loop or
+schedule. The one write the CLI makes is appending this run's
+exclusion counters to ``rival_frozen_test_exclusion_runs`` (the stored
+intake-health series; tracking audit 2026-11-30 section 8.6), after
+the report is computed; a failure of that write warns on stderr and
+never changes the report or the exit code. Below the section-7 floors
 (>= 7 recording days, >= 2,500 evaluated windows, >= 250 triggered
 calls, per venue) it reports the ACCRUAL state and refuses to print a
 PASS/KILL verdict. ``--extension-used`` marks that the one
@@ -32,9 +37,26 @@ from parlay_bot.perpetuals.fair_value_evaluation import (
     evaluate_fair_value,
     load_windows,
 )
+from parlay_bot.perpetuals.frozen_test_exclusions import (
+    record_fair_value_exclusions,
+)
 from parlay_bot.storage.hot import PostgresHotStore, SQLiteHotStore
 
 MARKER = "RIVAL_FAIR_VALUE_EVALUATION="
+
+
+def _record_exclusions(store, report) -> None:
+    """Best-effort append of this run's exclusion counters.
+
+    The frozen report is the run's product: a failed audit write warns
+    on stderr and never changes the report, the marker line, or the
+    exit code.
+    """
+    try:
+        record_fair_value_exclusions(store, report)
+    except Exception as exc:  # noqa: BLE001 - audit write must not fail the run
+        print(f"warning: exclusion record not stored: {exc}",
+              file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -63,6 +85,7 @@ def main(argv: list[str] | None = None) -> int:
     windows = load_windows(store)
     report = evaluate_fair_value(
         windows, now=datetime.now(UTC), extension_used=args.extension_used)
+    _record_exclusions(store, report)
     if args.output is not None:
         args.output.write_text(json.dumps(report, indent=2, sort_keys=True))
     print(MARKER + json.dumps(report, sort_keys=True))

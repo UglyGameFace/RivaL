@@ -30,6 +30,12 @@ def deribit_reply(req: httpx.Request) -> httpx.Response:
             "counter_currency": "USDC", "settlement_currency": "USDC",
             "is_active": True, "state": "open",
         }})
+    if req.url.path.endswith("ticker"):
+        return httpx.Response(200, json={"jsonrpc": "2.0", "result": {
+            "instrument_name": symbol, "mark_price": 101.5,
+            "index_price": 101.75, "funding_8h": -0.0000041,
+            "current_funding": 0.0, "open_interest": 2170.7042,
+        }})
     assert req.url.params["resolution"] == "5"
     end = int(req.url.params["end_timestamp"])
     assert end + 1 == cutoff()
@@ -75,7 +81,21 @@ async def test_perpetual_candles_persist_with_true_venue_and_volume(
     store = SQLiteHotStore(tmp_path / "data.sqlite")
     try:
         batch = await client(raw).collect(assets=("BTC",), bars=2)
-        assert batch.contexts == ()
+        if venue == "deribit":
+            # Context uses funding_8h, never the instantaneous
+            # current_funding (0.0 in this fixture, as on live probes).
+            assert len(batch.contexts) == 1
+            ctx = batch.contexts[0]
+            assert (ctx.venue, ctx.contract, ctx.quote) == (
+                "deribit", "BTC_USDC-PERPETUAL", "USDC",
+            )
+            assert ctx.mark_price == pytest.approx(101.5)
+            assert ctx.oracle_price == pytest.approx(101.75)
+            assert ctx.funding_rate == pytest.approx(-0.0000041)
+            assert ctx.open_interest_base == pytest.approx(2170.7042)
+            assert ctx.observed_at == batch.observed_at
+        else:
+            assert batch.contexts == ()
         assert len(batch.candles) == 2
         assert all(
             c.venue == venue and c.contract == contract and c.quote == quote
@@ -85,7 +105,9 @@ async def test_perpetual_candles_persist_with_true_venue_and_volume(
         assert batch.candles[0].volume_base == pytest.approx(1.25 if venue == "deribit" else 2.5)
         assert batch.candles[0].trades == (-1 if venue == "deribit" else 51)
         market = PerpetualMarketStore(store)
-        assert market.ingest(batch).inserted_candles == 2
+        written = market.ingest(batch)
+        assert written.inserted_candles == 2
+        assert written.context_count == (1 if venue == "deribit" else 0)
         assert market.ingest(batch).unchanged_candles == 2
         rows = market.recent_candles(
             venue=venue, contract=contract, quote=quote, interval_minutes=5,

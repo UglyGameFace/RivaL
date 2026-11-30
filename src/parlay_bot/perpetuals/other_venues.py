@@ -2,7 +2,9 @@
 
 Bitget V3 reports base volume; Gate V4 reports contract-count volume, which
 must be multiplied by the public direct-contract quanto_multiplier.
-No account, key, order endpoint, fake trade counts or funding is used.
+No account, key, order endpoint or fake trade counts are used. Bitget's
+public ticker also supplies the live mark/index/funding/open-interest
+context stored alongside its candles; Gate supplies candles only.
 """
 from __future__ import annotations
 
@@ -18,6 +20,7 @@ import httpx
 from parlay_bot.perpetuals.hyperliquid import (
     MarketBatch,
     MarketCandle,
+    MarketContext,
     MarketDataError,
 )
 
@@ -34,6 +37,19 @@ def _number(value: Any, *, positive: bool = False) -> float:
         raise MarketDataError("invalid source numeric value") from exc
     if not math.isfinite(number) or (positive and number <= 0) or (not positive and number < 0):
         raise MarketDataError("invalid source numeric value")
+    return number
+
+
+def _signed_number(value: Any) -> float:
+    """A funding rate: finite, but legitimately negative on any venue."""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        raise MarketDataError("invalid source funding rate")
+    try:
+        number = float(value)
+    except (ValueError, OverflowError) as exc:
+        raise MarketDataError("invalid source funding rate") from exc
+    if not math.isfinite(number):
+        raise MarketDataError("invalid source funding rate")
     return number
 
 
@@ -104,6 +120,7 @@ class BitgetMarketClient(_HttpSource):
         cutoff = int(started.timestamp() * 1000) // duration * duration
         earliest = cutoff - bars * duration
         candles: list[MarketCandle] = []
+        contexts: list[MarketContext] = []
         for asset in assets:
             symbol = f"{asset}USDT"
             instrument = await self._get(
@@ -122,6 +139,28 @@ class BitgetMarketClient(_HttpSource):
                 )
             ):
                 raise MarketDataError("Bitget active perpetual instrument unavailable")
+            ticker = await self._get(
+                "https://api.bitget.com/api/v3/market/tickers",
+                {"category": "USDT-FUTURES", "symbol": symbol},
+            )
+            rows = ticker.get("data") if isinstance(ticker, dict) else None
+            if (
+                not isinstance(ticker, dict) or ticker.get("code") != "00000"
+                or not isinstance(rows, list) or len(rows) != 1
+                or not isinstance(rows[0], dict)
+                or rows[0].get("symbol") != symbol
+            ):
+                raise MarketDataError("Bitget ticker context unavailable")
+            tick = rows[0]
+            contexts.append(MarketContext(
+                venue="bitget", contract=symbol, quote="USDT",
+                observed_at=started,
+                mark_price=_number(tick.get("markPrice"), positive=True),
+                oracle_price=_number(tick.get("indexPrice"), positive=True),
+                funding_rate=_signed_number(tick.get("fundingRate")),
+                # Bitget reports openInterest in base-coin units.
+                open_interest_base=_number(tick.get("openInterest")),
+            ))
             result = await self._get(
                 "https://api.bitget.com/api/v3/market/candles",
                 {"category": "USDT-FUTURES", "symbol": symbol,
@@ -157,7 +196,11 @@ class BitgetMarketClient(_HttpSource):
             if added == 0:
                 raise MarketDataError("Bitget returned no completed candles")
         observed = datetime.now(UTC)
-        return MarketBatch((), tuple(replace(c, observed_at=observed) for c in candles), interval_minutes, observed)
+        return MarketBatch(
+            tuple(replace(x, observed_at=observed) for x in contexts),
+            tuple(replace(c, observed_at=observed) for c in candles),
+            interval_minutes, observed,
+        )
 
 
 class GateMarketClient(_HttpSource):

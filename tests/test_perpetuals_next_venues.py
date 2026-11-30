@@ -47,6 +47,8 @@ def kucoin_response(request: httpx.Request) -> httpx.Response:
             "symbol": sym, "baseCurrency": asset, "quoteCurrency": "USDT",
             "settleCurrency": "USDT", "status": "Open",
             "expireDate": None, "isInverse": False, "multiplier": "0.001",
+            "markPrice": 101.5, "indexPrice": 101.75,
+            "fundingFeeRate": "-0.000081", "openInterest": "10266845",
         }})
     assert request.url.host == "api.kucoin.com"
     assert request.url.params["tradeType"] == "FUTURES"
@@ -75,7 +77,22 @@ async def test_two_public_venues_store_exact_contract_and_base_volume(
     store = SQLiteHotStore(tmp_path / "rival.sqlite")
     try:
         batch = await provider(raw).collect(assets=("BTC",), bars=2)
-        assert batch.contexts == ()
+        if name == "kucoin":
+            # Context comes from the contract record itself: open interest
+            # is counted in contracts and converted by the same multiplier
+            # as candle volume (10266845 x 0.001 = 10266.845 base).
+            assert len(batch.contexts) == 1
+            ctx = batch.contexts[0]
+            assert (ctx.venue, ctx.contract, ctx.quote) == (
+                "kucoin", "XBTUSDTM", "USDT",
+            )
+            assert ctx.mark_price == pytest.approx(101.5)
+            assert ctx.oracle_price == pytest.approx(101.75)
+            assert ctx.funding_rate == pytest.approx(-0.000081)
+            assert ctx.open_interest_base == pytest.approx(10266.845)
+            assert ctx.observed_at == batch.observed_at
+        else:
+            assert batch.contexts == ()
         assert len(batch.candles) == 2
         expected_base = 3.5 if name == "okx" else 2
         assert all(
@@ -85,7 +102,9 @@ async def test_two_public_venues_store_exact_contract_and_base_volume(
             for c in batch.candles
         )
         market = PerpetualMarketStore(store)
-        assert market.ingest(batch).inserted_candles == 2
+        written = market.ingest(batch)
+        assert written.inserted_candles == 2
+        assert written.context_count == (1 if name == "kucoin" else 0)
         assert market.ingest(batch).unchanged_candles == 2
         saved = market.recent_candles(
             venue=name, contract=contract, quote="USDT", interval_minutes=5,

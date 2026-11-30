@@ -3753,6 +3753,10 @@ class RivalDiscordClient(discord.Client):
                             except (ValueError, UnicodeError):
                                 _LOG.warning("RivaL regime_v2 model failed verification")
                             continue
+                        from parlay_bot.research.free_history import (
+                            HistoryImportError,
+                        )
+
                         try:
                             # Cross-check the candidate's claimed source
                             # months against the Drive manifests before
@@ -3778,6 +3782,11 @@ class RivalDiscordClient(discord.Client):
                                 source_manifests=source_manifests,
                             )
                             saved += imported
+                        except HistoryImportError:
+                            _LOG.warning(
+                                "RivaL source-manifest cross-check unavailable "
+                                "for %s; deferring import this cycle", file_id,
+                            )
                         except ValueError:
                             _LOG.warning(
                                 "RivaL offline research candidate failed "

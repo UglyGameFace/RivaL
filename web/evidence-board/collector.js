@@ -165,7 +165,7 @@ function cleanPerformance(p) {
 // frozen evaluators remain the only verdict sources; this cleaner only
 // bounds and whitelists what the board may render.
 function cleanLiveGrading(value){
-  if(!value||typeof value!=='object')return {status:'read_unavailable',tests:[],live_model:null};
+  if(!value||typeof value!=='object')return {status:'read_unavailable',tests:[],completed_tests:[],live_model:null};
   // Scores, confidence bounds and net outcomes are signed and often much
   // smaller than a cent. The operations-metric helper rejects negatives
   // and rounds to two decimals; using it here erased improvements/losses.
@@ -228,10 +228,7 @@ function cleanLiveGrading(value){
       delta_brier_ci95:ci(g.delta_brier_ci95),accuracy:probability(g.accuracy),
       baseline_accuracy:probability(g.baseline_accuracy),days:cnt(g.days)};
   };
-  const tests=[];
-  for(const t of (Array.isArray(value.tests)?value.tests.slice(0,8):[])){
-    if(!t||typeof t!=='object')continue;
-    tests.push({
+  const cleanTest=(t)=>{return {
       id:str(t.id,40),title:str(t.title,80),kind:str(t.kind,30),venue:str(t.venue,30),
       status:str(t.status,40),verdict:str(t.verdict,20),
       floors:floors(t.floors),legs:legs(t.legs),
@@ -253,28 +250,41 @@ function cleanLiveGrading(value){
         deadline:str(t.registered.deadline,20),rule:str(t.registered.rule,300)}:null,
       live_counters:null,
       note:str(t.note,500)
-    });
-  }
+    };};
+  const cleanTests=(list)=>{const out=[];
+    for(const t of (Array.isArray(list)?list.slice(0,8):[])){
+      if(!t||typeof t!=='object')continue;
+      out.push(cleanTest(t));
+    }
+    return out;};
+  const tests=cleanTests(value.tests);
+  // Finished tests (a frozen verdict has been issued) ride in their own
+  // completed record, out of the active list; same cleaning as tests.
+  const completedTests=cleanTests(value.completed_tests);
   const lm=(value.live_model&&typeof value.live_model==='object')?value.live_model:null;
   let perHorizon={};
   if(lm&&lm.per_horizon_7d&&typeof lm.per_horizon_7d==='object'){
     for(const k of Object.keys(lm.per_horizon_7d).slice(0,6))perHorizon[k]=grade(lm.per_horizon_7d[k]);
   }
   const cb=(value.candidates&&typeof value.candidates==='object')?value.candidates:null;
-  const candList=[];
-  if(cb&&Array.isArray(cb.candidates)){
-    for(const c of cb.candidates.slice(0,40)){
-      if(!c||typeof c!=='object')continue;
-      candList.push({
+  const cleanCand=(c)=>{return {
         id:str(c.id,60),display:str(c.display,90),screen:str(c.screen,10),
         status:str(c.status,30),verdict:str(c.verdict,10),
         graded_rows:cnt(c.graded_rows),calls:cnt(c.calls),days:cnt(c.days),
         blocker:str(c.blocker,300),progress:str(c.progress,90),
         grading_version:str(c.grading_version,60),
         cluster_unit:c.cluster_unit==='asset_target_clock'?c.cluster_unit:null,
-        floors:floors(c.floors),evaluated_at:isoOrNull(c.evaluated_at)});
+        floors:floors(c.floors),evaluated_at:isoOrNull(c.evaluated_at)};};
+  const cleanCands=(list)=>{const out=[];
+    for(const c of (Array.isArray(list)?list.slice(0,40):[])){
+      if(!c||typeof c!=='object')continue;
+      out.push(cleanCand(c));
     }
-  }
+    return out;};
+  const candList=cb?cleanCands(cb.candidates):[];
+  // Killed candidates ride in the stopped archive record, out of the
+  // active grading table; same cleaning as active candidates.
+  const stoppedList=cb?cleanCands(cb.stopped_candidates):[];
   const candCounts=(cb&&cb.counts&&typeof cb.counts==='object')?{
     total:cnt(cb.counts.total),passed:cnt(cb.counts.passed),
     killed:cnt(cb.counts.killed),not_measurable:cnt(cb.counts.not_measurable),
@@ -284,12 +294,15 @@ function cleanLiveGrading(value){
     computed_at:isoOrNull(value.computed_at),
     status:str(value.status,40),
     tests,
+    completed_tests:completedTests,
     live_model:lm?{id:'live_model',title:str(lm.title,90),status:str(lm.status,40),
+      role:str(lm.role,20),qualified:lm.qualified===true,
       baseline_kind:lm.baseline_kind==='smoothed_historical_up_rate'?lm.baseline_kind:null,
       last_24h:grade(lm.last_24h),last_7d:grade(lm.last_7d),
       per_horizon_7d:perHorizon,note:str(lm.note,400)}:null,
     candidates:cb?{status:str(cb.status,30),snapshot_at:isoOrNull(cb.snapshot_at),
-      counts:candCounts,candidates:candList,note:str(cb.note,300)}:null
+      counts:candCounts,candidates:candList,stopped_candidates:stoppedList,
+      note:str(cb.note,300)}:null
   };
 }
 

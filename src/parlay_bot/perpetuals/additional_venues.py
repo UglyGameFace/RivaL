@@ -14,7 +14,12 @@ from typing import Any
 
 import httpx
 
-from parlay_bot.perpetuals.hyperliquid import MarketBatch, MarketCandle, MarketDataError
+from parlay_bot.perpetuals.hyperliquid import (
+    MarketBatch,
+    MarketCandle,
+    MarketContext,
+    MarketDataError,
+)
 
 _SYMBOL = re.compile(r"^[A-Z][A-Z0-9]{1,14}$")
 _RESOLUTIONS = {5: ("5", "5m"), 15: ("15", "15m"),
@@ -30,6 +35,19 @@ def _number(value: Any, *, positive: bool = False) -> float:
         raise MarketDataError("invalid derivatives numeric field") from exc
     if not math.isfinite(number) or number < 0 or positive and number == 0:
         raise MarketDataError("negative, non-finite or zero price/volume")
+    return number
+
+
+def _signed_number(value: Any) -> float:
+    """A funding rate: finite, but legitimately negative on any venue."""
+    if isinstance(value, bool) or not isinstance(value, (int, str, float)):
+        raise MarketDataError("invalid derivatives funding rate")
+    try:
+        number = float(value)
+    except (ValueError, OverflowError) as exc:
+        raise MarketDataError("invalid derivatives funding rate") from exc
+    if not math.isfinite(number):
+        raise MarketDataError("invalid derivatives funding rate")
     return number
 
 
@@ -102,6 +120,7 @@ class DeribitMarketClient(_PublicHttp):
         cutoff = int(started.timestamp() * 1000) // period * period
         earliest = cutoff - bars * period
         candles: list[MarketCandle] = []
+        contexts: list[MarketContext] = []
         for asset in assets:
             contract = f"{asset}_USDC-PERPETUAL"
             metadata = await self._get(
@@ -123,6 +142,29 @@ class DeribitMarketClient(_PublicHttp):
                 or instrument.get("state", "open") != "open"
             ):
                 raise MarketDataError("Deribit active linear USDC perp unavailable")
+            ticker_data = await self._get(
+                "https://www.deribit.com/api/v2/public/ticker",
+                {"instrument_name": contract},
+            )
+            ticker = (
+                ticker_data.get("result") if isinstance(ticker_data, dict) else None
+            )
+            if (
+                not isinstance(ticker, dict)
+                or ticker.get("instrument_name") != contract
+            ):
+                raise MarketDataError("Deribit ticker context unavailable")
+            contexts.append(MarketContext(
+                venue="deribit", contract=contract, quote="USDC",
+                observed_at=started,
+                mark_price=_number(ticker.get("mark_price"), positive=True),
+                oracle_price=_number(ticker.get("index_price"), positive=True),
+                # funding_8h is the 8h funding rate; current_funding is the
+                # instantaneous interest component (0.0 on live probes).
+                funding_rate=_signed_number(ticker.get("funding_8h")),
+                # Deribit reports open_interest in base-coin units.
+                open_interest_base=_number(ticker.get("open_interest")),
+            ))
             data = await self._get(
                 "https://www.deribit.com/api/v2/public/get_tradingview_chart_data",
                 {"instrument_name": contract, "start_timestamp": earliest,
@@ -159,9 +201,11 @@ class DeribitMarketClient(_PublicHttp):
             if not added:
                 raise MarketDataError(f"no completed Deribit candles for {contract}")
         observed = datetime.now(UTC)
-        return MarketBatch((), tuple(
-            replace(x, observed_at=observed) for x in candles
-        ), interval_minutes, observed)
+        return MarketBatch(
+            tuple(replace(x, observed_at=observed) for x in contexts),
+            tuple(replace(x, observed_at=observed) for x in candles),
+            interval_minutes, observed,
+        )
 
 
 class BinanceFuturesMarketClient(_PublicHttp):

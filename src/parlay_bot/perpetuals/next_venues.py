@@ -13,7 +13,12 @@ from typing import Any
 
 import httpx
 
-from parlay_bot.perpetuals.hyperliquid import MarketBatch, MarketCandle, MarketDataError
+from parlay_bot.perpetuals.hyperliquid import (
+    MarketBatch,
+    MarketCandle,
+    MarketContext,
+    MarketDataError,
+)
 
 _ASSET = re.compile(r"^[A-Z][A-Z0-9]{1,14}$")
 _INTERVALS = {5: ("5m", "5min"), 15: ("15m", "15min"),
@@ -29,6 +34,19 @@ def _number(value: Any, *, positive: bool = False) -> float:
         raise MarketDataError("invalid numeric field") from exc
     if not math.isfinite(number) or number < 0 or (positive and number == 0):
         raise MarketDataError("non-finite or negative value")
+    return number
+
+
+def _signed_number(value: Any) -> float:
+    """A funding rate: finite, but legitimately negative on any venue."""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        raise MarketDataError("invalid funding rate")
+    try:
+        number = float(value)
+    except (ValueError, OverflowError) as exc:
+        raise MarketDataError("invalid funding rate") from exc
+    if not math.isfinite(number):
+        raise MarketDataError("invalid funding rate")
     return number
 
 
@@ -192,6 +210,7 @@ class KucoinMarketClient(_HttpFeed):
         cutoff = int(started.timestamp() * 1000) // period * period
         earliest = cutoff - bars * period
         candles: list[MarketCandle] = []
+        contexts: list[MarketContext] = []
         for asset in assets:
             base = "XBT" if asset == "BTC" else asset
             contract = f"{base}USDTM"
@@ -209,6 +228,20 @@ class KucoinMarketClient(_HttpFeed):
                 or meta.get("isInverse") is not False):
                 raise MarketDataError("KuCoin active linear perpetual unavailable")
             base_per_contract = _number(meta.get("multiplier"), positive=True)
+            # The contract record already carries the live context: mark and
+            # index prices, the funding fee rate, and open interest counted
+            # in contracts — the same multiplier converts it to base units
+            # as converts candle volume below. No extra request is made.
+            contexts.append(MarketContext(
+                venue="kucoin", contract=contract, quote="USDT",
+                observed_at=started,
+                mark_price=_number(meta.get("markPrice"), positive=True),
+                oracle_price=_number(meta.get("indexPrice"), positive=True),
+                funding_rate=_signed_number(meta.get("fundingFeeRate")),
+                open_interest_base=(
+                    _number(meta.get("openInterest")) * base_per_contract
+                ),
+            ))
             data = await self._get(
                 "https://api.kucoin.com/api/ua/v2/market/kline",
                 {"tradeType": "FUTURES", "symbol": contract, "klineType": "TRADE",
@@ -246,6 +279,8 @@ class KucoinMarketClient(_HttpFeed):
             if not added:
                 raise MarketDataError(f"KuCoin has no completed candles: {contract}")
         observed = datetime.now(UTC)
-        return MarketBatch((), tuple(
-            replace(c, observed_at=observed) for c in candles
-        ), interval_minutes, observed)
+        return MarketBatch(
+            tuple(replace(x, observed_at=observed) for x in contexts),
+            tuple(replace(c, observed_at=observed) for c in candles),
+            interval_minutes, observed,
+        )

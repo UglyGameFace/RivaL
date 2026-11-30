@@ -26,6 +26,16 @@ Hard rules (spec §2.10.1, verified, not negotiable):
   the existing ``ArchivedBook`` (a delta stream with no anchor snapshot
   is unusable, not assumable). OKX/Tardis trades produce exact tape
   buckets (buy/sell volume and trade counts per 5 m bucket).
+- Binance ``bookDepth`` daily archives (warehouse estate, 2023-2026):
+  aggregated cumulative depth/notional within percentage bands of a
+  reference price -- no top of book, no trades, no 0 band. The
+  converter averages each band over a bucket's snapshots and derives
+  only the band quantities the archive actually carries (20/100/500 bps
+  depth imbalances and book-shape ratios, in ``extra`` with per-feature
+  labels). The 10-band era (before 2026-01-15) has no +/-0.2 bands, so
+  every 20 bps feature is ``unavailable`` there, never approximated
+  from wider bands. Spread, tape, mid and 10/25 bps live depth means
+  are ``unavailable`` in every era.
 - OKX L2_400 day size: a single day was advertised at 478.63 MB. The
   converter refuses any OKX L2 day above the caller-stated byte budget
   unless the caller passes explicit per-batch approval
@@ -50,8 +60,11 @@ this module does not contain one.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import math
+import re
+import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -179,6 +192,237 @@ def convert_gate_slice(raw: bytes, manifest: dict) -> list[dict]:
             "l2_top5_imbalance": float(features["l2_top5_imbalance"]),
             "l2_snapshot_count": int(features["l2_snapshot_count"]),
         }
+        rows.append(row)
+    return rows
+
+
+# ---------- Binance bookDepth (aggregated band archive) ----------
+
+# Band sets by era (measured on the warehouse estate, 2026-11-30 probe):
+# 10 bands before 2026-01-15, 12 bands (adding +/-0.2) from 2026-01-15.
+_BINANCE_BD_BANDS_10 = (-5.0, -4.0, -3.0, -2.0, -1.0, 1.0, 2.0, 3.0, 4.0, 5.0)
+_BINANCE_BD_BANDS_12 = (-5.0, -4.0, -3.0, -2.0, -1.0, -0.2,
+                        0.2, 1.0, 2.0, 3.0, 4.0, 5.0)
+_BINANCE_BD_NAME = re.compile(
+    r"^(BTC|ETH|SOL|XRP)USDT-bookDepth-(\d{4}-\d{2}-\d{2})\.csv$")
+# Depth features derived from the bands, carried in ``extra`` (the live
+# bucket shape has no columns for them, exactly as Gate's top-5 imbalance
+# rides in ``extra``). Labels: the 20 bps family and the reference price
+# are approximations (the live recorder's narrow band is 25 bps and its
+# mid is a real top-of-book mid; the archive has neither); the wide-band
+# quantities are exact computations of archive quantities ("archive"
+# label, a new-field label, never the live "exact").
+BINANCE_BD_FEATURES = (
+    "bin_bd_imb_20bps",
+    "bin_bd_imb_20bps_notional",
+    "bin_bd_imb_100bps",
+    "bin_bd_imb_500bps",
+    "bin_bd_inner_share",
+    "bin_bd_band_slope_bid",
+    "bin_bd_band_slope_ask",
+    "bin_bd_total5_log_notional",
+    "bin_bd_ref_price",
+)
+_BINANCE_BD_LABELS = {
+    "bin_bd_imb_20bps": "approximation",
+    "bin_bd_imb_20bps_notional": "approximation",
+    "bin_bd_imb_100bps": "archive",
+    "bin_bd_imb_500bps": "archive",
+    "bin_bd_inner_share": "approximation",
+    "bin_bd_band_slope_bid": "approximation",
+    "bin_bd_band_slope_ask": "approximation",
+    "bin_bd_total5_log_notional": "archive",
+    "bin_bd_ref_price": "approximation",
+}
+
+
+def _bd_imbalance(bid: float, ask: float) -> float | None:
+    total = bid + ask
+    if total <= 0:
+        return None
+    return (bid - ask) / total
+
+
+def convert_binance_bookdepth(raw: bytes, *, asset: str,
+                              source_sha256: str) -> list[dict]:
+    """Binance ``bookDepth`` daily zip -> live-bucket-shaped sidecar rows.
+
+    ``raw`` is the daily zip bytes (exactly one inner CSV named
+    ``{ASSET}USDT-bookDepth-{YYYY-MM-DD}.csv``); ``source_sha256`` is
+    the zip's SHA-256, verified by the caller against the publisher
+    checksum before conversion. Timestamps are naive and read as UTC
+    (Binance Vision convention; the file states no timezone). Rows are
+    bucketed by floor(timestamp, 5 m); each band's depth/notional is
+    averaged over the bucket's snapshots. A snapshot missing a band, a
+    duplicated band, a band set that changes mid-file, a timestamp
+    outside the file's date, or a non-monotone timestamp order fails
+    the conversion -- partial days are never silently converted.
+
+    Field mapping: ``book_samples`` EXACT (snapshots in the bucket);
+    ``recorded_at`` EXACT (the retrospective cutoff, bucket + 5 m);
+    ``last_event_at`` APPROXIMATION (the bucket's last snapshot time).
+    Spread, mid, tape, liquidations and the live 10/25 bps depth means
+    are UNAVAILABLE (the archive carries none of them). The derived
+    band features ride in ``extra`` with per-feature labels in
+    ``feature_labels``; in the 10-band era every feature that needs the
+    +/-0.2 bands is None and labelled ``unavailable``.
+    """
+    if asset not in ("BTC", "ETH", "SOL", "XRP"):
+        raise HistoryImportError(f"unexpected Binance bookDepth asset: {asset!r}")
+    contract = f"{asset}USDT"
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(raw))
+    except zipfile.BadZipFile as exc:
+        raise HistoryImportError("Binance bookDepth source is not a zip") from exc
+    names = [n for n in archive.namelist() if not n.endswith("/")]
+    if len(names) != 1:
+        raise HistoryImportError("Binance bookDepth zip must hold exactly one CSV")
+    match = _BINANCE_BD_NAME.match(names[0].rsplit("/", 1)[-1])
+    if match is None or match.group(1) != asset:
+        raise HistoryImportError("Binance bookDepth inner CSV identity mismatch")
+    file_date = match.group(2)
+    with archive.open(names[0]) as handle:
+        text = io.TextIOWrapper(handle, encoding="utf-8", newline="")
+        header = text.readline().rstrip("\r\n")
+        if header != "timestamp,percentage,depth,notional":
+            raise HistoryImportError("Binance bookDepth header mismatch")
+        # bucket -> [snapshots, {band: [depth_sum, notional_sum]}, last_ts]
+        buckets: dict[str, list] = {}
+        era: tuple[float, ...] | None = None
+        current_ts: str | None = None
+        current_bands: set[float] = set()
+        previous_ts: str | None = None
+
+        def close_snapshot() -> None:
+            nonlocal era
+            if current_ts is None:
+                return
+            bands = _BINANCE_BD_BANDS_12 if -0.2 in current_bands else (
+                _BINANCE_BD_BANDS_10 if current_bands else None)
+            if bands is None or set(bands) != current_bands:
+                raise HistoryImportError(
+                    "Binance bookDepth snapshot has an incomplete band set")
+            if era is None:
+                era = bands
+            elif era != bands:
+                raise HistoryImportError(
+                    "Binance bookDepth band set changes inside one file")
+
+        for line in text:
+            parts = line.rstrip("\r\n").split(",")
+            if len(parts) != 4:
+                raise HistoryImportError("Binance bookDepth row is not 4 fields")
+            ts, pct_text, depth_text, notional_text = parts
+            if len(ts) != 19 or ts[:10] != file_date:
+                raise HistoryImportError(
+                    "Binance bookDepth timestamp outside the file date")
+            if previous_ts is not None and ts < previous_ts:
+                raise HistoryImportError("Binance bookDepth timestamps regress")
+            if ts != current_ts:
+                close_snapshot()
+                current_ts = ts
+                current_bands = set()
+                previous_ts = ts
+            band = round(float(pct_text), 2)
+            if band in current_bands:
+                raise HistoryImportError(
+                    "Binance bookDepth duplicated band in one snapshot")
+            if band not in _BINANCE_BD_BANDS_12:
+                raise HistoryImportError(
+                    f"Binance bookDepth unknown band: {pct_text!r}")
+            depth = float(depth_text)
+            notional = float(notional_text)
+            if not (math.isfinite(depth) and math.isfinite(notional)
+                    and depth >= 0 and notional >= 0):
+                raise HistoryImportError("Binance bookDepth negative/non-finite value")
+            current_bands.add(band)
+            minute = int(ts[14:16])
+            bucket_key = f"{ts[:14]}{minute - minute % 5:02d}"
+            slot = buckets.get(bucket_key)
+            if slot is None:
+                slot = buckets[bucket_key] = [0, {}, ts]
+            if band not in slot[1]:
+                # First sighting of this band in this bucket is also the
+                # first snapshot counted below; keep sums per band.
+                slot[1][band] = [0.0, 0.0]
+            sums = slot[1][band]
+            sums[0] += depth
+            sums[1] += notional
+            slot[2] = ts
+            if band == _BINANCE_BD_BANDS_12[0]:
+                # Bands arrive in file order starting at -5 for every
+                # snapshot; count snapshots on their first band only.
+                slot[0] += 1
+        close_snapshot()
+    if not buckets:
+        raise HistoryImportError("Binance bookDepth file has no snapshots")
+    rows = []
+    for bucket_key in sorted(buckets):
+        count, sums, last_ts = buckets[bucket_key]
+        if count <= 0:
+            raise HistoryImportError("Binance bookDepth bucket without snapshots")
+        mean = {band: (vals[0] / count, vals[1] / count)
+                for band, vals in sums.items()}
+        bucket = datetime.strptime(bucket_key, "%Y-%m-%d %H:%M").replace(
+            tzinfo=UTC)
+        has_inner = -0.2 in mean and 0.2 in mean
+
+        def qty(band: float) -> float:
+            return mean[band][0]
+
+        def quote(band: float) -> float:
+            return mean[band][1]
+
+        features: dict[str, float | None] = {
+            "bin_bd_imb_100bps": _bd_imbalance(qty(-1.0), qty(1.0)),
+            "bin_bd_imb_500bps": _bd_imbalance(qty(-5.0), qty(5.0)),
+            "bin_bd_total5_log_notional": (
+                math.log(quote(-5.0) + quote(5.0))
+                if quote(-5.0) + quote(5.0) > 0 else None),
+            "bin_bd_imb_20bps": None,
+            "bin_bd_imb_20bps_notional": None,
+            "bin_bd_inner_share": None,
+            "bin_bd_band_slope_bid": None,
+            "bin_bd_band_slope_ask": None,
+            "bin_bd_ref_price": None,
+        }
+        if has_inner:
+            features["bin_bd_imb_20bps"] = _bd_imbalance(
+                qty(-0.2), qty(0.2))
+            features["bin_bd_imb_20bps_notional"] = _bd_imbalance(
+                quote(-0.2), quote(0.2))
+            total5 = qty(-5.0) + qty(5.0)
+            features["bin_bd_inner_share"] = (
+                (qty(-0.2) + qty(0.2)) / total5 if total5 > 0 else None)
+            for side, key in ((-1, "bin_bd_band_slope_bid"),
+                              (1, "bin_bd_band_slope_ask")):
+                inner = qty(side * 0.2)
+                mid = qty(side * 1.0)
+                outer = qty(side * 5.0)
+                features[key] = (
+                    (mid - inner) / (outer - inner)
+                    if outer - inner > 0 else None)
+            ref = [quote(b) / qty(b) for b in (-0.2, 0.2) if qty(b) > 0]
+            features["bin_bd_ref_price"] = (
+                sum(ref) / len(ref) if ref else None)
+        labels = {
+            name: (_BINANCE_BD_LABELS[name] if features[name] is not None
+                   else "unavailable")
+            for name in BINANCE_BD_FEATURES
+        }
+        row = _base_row(
+            venue="binance", asset=asset, contract=contract,
+            source_family="binance/bookdepth",
+            source_sha256=source_sha256, bucket_start=bucket,
+            available_after=bucket + timedelta(minutes=5),
+        )
+        _set(row, "book_samples", int(count), "exact")
+        _set(row, "recorded_at",
+             (bucket + timedelta(minutes=5)).isoformat(), "exact")
+        _set(row, "last_event_at",
+             f"{last_ts[:10]}T{last_ts[11:]}+00:00", "approximation")
+        row["extra"] = {name: features[name] for name in BINANCE_BD_FEATURES}
+        row["feature_labels"] = labels
         rows.append(row)
     return rows
 
@@ -575,6 +819,17 @@ def main(argv: list[str] | None = None) -> int:
         description="Liquidity backfill converter (Track A, spec §2.10.1).")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    binance = sub.add_parser(
+        "binance-bookdepth", help="Convert a Binance bookDepth daily zip.")
+    binance.add_argument("--raw", required=True, help="Daily bookDepth .zip.")
+    binance.add_argument("--asset", required=True,
+                         choices=("BTC", "ETH", "SOL", "XRP"))
+    binance.add_argument("--source-sha256", required=True,
+                         help="SHA-256 of the zip (caller verifies the "
+                              "publisher checksum before converting).")
+    binance.add_argument("--out-dir", required=True)
+    binance.add_argument("--name", required=True)
+
     gate = sub.add_parser("gate-slice", help="Convert a Gate orderbooks_slice hour.")
     gate.add_argument("--raw", required=True, help="Gate .gz hour file.")
     gate.add_argument("--manifest", required=True, help="Matching .manifest.json.")
@@ -623,7 +878,20 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     try:
-        if args.command == "gate-slice":
+        if args.command == "binance-bookdepth":
+            raw = Path(args.raw).read_bytes()
+            if _digest(raw) != args.source_sha256:
+                raise HistoryImportError(
+                    "Binance bookDepth zip SHA-256 does not match the stated source")
+            rows = convert_binance_bookdepth(
+                raw, asset=args.asset, source_sha256=args.source_sha256)
+            _, receipt = write_converted_sidecar(
+                rows, source_family="binance/bookdepth",
+                source_sha256=args.source_sha256,
+                out_dir=Path(args.out_dir), name=args.name)
+            print(json.dumps({"converted_buckets": len(rows),
+                              "receipt": str(receipt)}, indent=2))
+        elif args.command == "gate-slice":
             raw_path = Path(args.raw)
             manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
             rows = convert_gate_slice(raw_path.read_bytes(), manifest)

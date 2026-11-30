@@ -367,11 +367,11 @@ def convert_binance_bookdepth(raw: bytes, *, asset: str,
             tzinfo=UTC)
         has_inner = -0.2 in mean and 0.2 in mean
 
-        def qty(band: float) -> float:
-            return mean[band][0]
+        def qty(band: float, _mean=mean) -> float:
+            return _mean[band][0]
 
-        def quote(band: float) -> float:
-            return mean[band][1]
+        def quote(band: float, _mean=mean) -> float:
+            return _mean[band][1]
 
         features: dict[str, float | None] = {
             "bin_bd_imb_100bps": _bd_imbalance(qty(-1.0), qty(1.0)),

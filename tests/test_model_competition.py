@@ -11,7 +11,9 @@ from parlay_bot.perpetuals.forward_audit import MODEL, ForwardAccuracyMonitor
 from parlay_bot.perpetuals.market_store import PerpetualMarketStore
 from parlay_bot.perpetuals.model_competition import (
     FAMILIES,
+    RETIRED_SHADOW_FAMILIES,
     ShadowModelCompetition,
+    shadow_family_retired,
     shadow_predictions,
 )
 
@@ -403,6 +405,107 @@ def test_pruned_cell_leaves_the_incumbent_row_untouched(learning_store):
         ).fetchone()["n"]
     assert incumbents == 1
     assert _shadow_count(hot) == 0
+
+
+def _issue_design_probe(comp, conn, *, family, via, horizon=5):
+    """One design call through the real issuance path, by family name."""
+    now = datetime(2026, 11, 29, 12, tzinfo=UTC)
+    opened = now - timedelta(minutes=5)
+    item = {"family": family, "probability": 0.55,
+            "training_rows": 10, "model_sha256": "b" * 64}
+    entry = {"pooled": (item,)} if via == "pooled" else {"challengers": (item,)}
+    return comp.issue(
+        conn, samples=[], features=(0.25,) * 10, now=now,
+        venue="hyperliquid", contract="BTC", quote="USDC", asset="BTC",
+        horizon=horizon, reference_opened_at=opened,
+        target_opened_at=opened + timedelta(minutes=horizon),
+        issued_at=now - timedelta(seconds=20),
+        incumbent_up=0.6, baseline_up=0.45,
+        prepared={"predictions": {}, "training_count": 0,
+                  "fingerprint": "0" * 64},
+        **entry,
+    )
+
+
+def _shadow_families(hot):
+    with hot.connect() as conn:
+        return [row["family"] for row in conn.execute(
+            "SELECT family FROM rival_model_shadow_forecasts ORDER BY family")]
+
+
+@pytest.mark.parametrize("family", sorted(RETIRED_SHADOW_FAMILIES))
+@pytest.mark.parametrize("via", ["pooled", "challengers"])
+def test_retired_pooled_designs_issue_no_shadow_forecasts(
+        learning_store, family, via):
+    """Owner-ordered retirement (2026-11-29): the four pooled designs
+    failed the promotion gate on merit with their floors met, so they
+    issue nothing through either entry point of the issuance path."""
+    hot = learning_store
+    ForwardAccuracyMonitor(PerpetualMarketStore(hot)).initialize()
+    comp = ShadowModelCompetition(hot)
+    comp.initialize()
+    horizon = int(family.split("_")[1].rstrip("m"))
+    with hot.connect() as conn:
+        assert _issue_design_probe(comp, conn, family=family, via=via,
+                                   horizon=horizon) == 0
+    assert _shadow_count(hot) == 0
+
+
+def test_retirement_is_design_exact(learning_store):
+    """Only the four named designs stop: another pooled design and a
+    lab design riding the same issuance call still issue their rows."""
+    hot = learning_store
+    ForwardAccuracyMonitor(PerpetualMarketStore(hot)).initialize()
+    comp = ShadowModelCompetition(hot)
+    comp.initialize()
+    now = datetime(2026, 11, 29, 12, tzinfo=UTC)
+    opened = now - timedelta(minutes=5)
+    items = (
+        {"family": "pooled_5m_1273de73aa15", "probability": 0.55,
+         "training_rows": 10, "model_sha256": "b" * 64},
+        {"family": "pooled_5m_000000000000", "probability": 0.55,
+         "training_rows": 10, "model_sha256": "c" * 64},
+        {"family": "lab_design_probe", "probability": 0.55,
+         "training_rows": 10, "model_sha256": "d" * 64},
+    )
+    with hot.connect() as conn:
+        saved = comp.issue(
+            conn, samples=[], features=(0.25,) * 10, now=now,
+            venue="hyperliquid", contract="BTC", quote="USDC", asset="BTC",
+            horizon=5, reference_opened_at=opened,
+            target_opened_at=opened + timedelta(minutes=5),
+            issued_at=now - timedelta(seconds=20),
+            incumbent_up=0.6, baseline_up=0.45, pooled=items,
+            prepared={"predictions": {}, "training_count": 0,
+                      "fingerprint": "0" * 64})
+    assert saved == 2
+    assert _shadow_families(hot) == [
+        "lab_design_probe", "pooled_5m_000000000000"]
+
+
+def test_retired_set_names_exactly_the_four_pooled_designs():
+    assert RETIRED_SHADOW_FAMILIES == frozenset((
+        "pooled_5m_1273de73aa15", "pooled_15m_1a10acfb6945",
+        "pooled_15m_6adbebe5f234", "pooled_60m_af45f2997b70"))
+    assert shadow_family_retired("pooled_5m_1273de73aa15")
+    assert shadow_family_retired("pooled_60m_af45f2997b70")
+    assert not shadow_family_retired("pooled_5m_000000000000")
+    assert not shadow_family_retired("lab_design_probe")
+    assert not shadow_family_retired("gaussian_nb_v1")
+
+
+def test_rows_issued_before_retirement_still_settle(learning_store):
+    """Retirement stops issuance only: rows a retired design already
+    issued keep grading against their settled incumbent outcome."""
+    hot = learning_store
+    ForwardAccuracyMonitor(PerpetualMarketStore(hot)).initialize()
+    comp = ShadowModelCompetition(hot)
+    comp.initialize()
+    now = datetime(2026, 11, 29, 20, tzinfo=UTC)
+    _seed_settled(hot, start=now - timedelta(hours=3), count=3,
+                  families=("pooled_5m_1273de73aa15",), outcome=1)
+    assert comp.settle(now=now) == 3
+    assert _unsettled(hot) == 0
 
 
 def test_a_row_issued_seconds_after_its_incumbent_is_still_graded(learning_store):

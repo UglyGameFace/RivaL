@@ -50,6 +50,27 @@ def shadow_issuance_pruned(venue, asset, horizon) -> bool:
     """True when challenger/shadow issuance is stopped for this cell."""
     horizons = PRUNED_SHADOW_CELLS.get((str(venue).lower(), str(asset).upper()))
     return horizons is not None and int(horizon) in horizons
+
+
+# Owner-ordered retirement (2026-11-29): the four pooled multi-year
+# designs were judged by the unchanged promotion gate and failed on
+# merit with their floors met (quote coverage ~39% against the 80%
+# requirement, after-cost performance negative, the paired superiority
+# screens unpassed), so they issue no new shadow rows. This is a
+# retirement, not a pause: the designs are named exactly, existing
+# rows keep settling and grading, and the retention exemption for
+# their stored rows is a separate decision that stays untouched.
+RETIRED_SHADOW_FAMILIES = frozenset((
+    "pooled_5m_1273de73aa15",
+    "pooled_15m_1a10acfb6945",
+    "pooled_15m_6adbebe5f234",
+    "pooled_60m_af45f2997b70",
+))
+
+
+def shadow_family_retired(family) -> bool:
+    """True when this challenger family is retired and issues no rows."""
+    return str(family) in RETIRED_SHADOW_FAMILIES
 SETTLE_BATCH = 240
 # Rows per set-based UPDATE: 6 key columns each, 600 + 8 parameters (SQLite allows 999).
 SETTLE_UPDATE_CHUNK = 100
@@ -395,6 +416,11 @@ class ShadowModelCompetition:
         for item in (*pooled, *challengers):
             try:
                 name, probability_up = str(item["family"]), float(item["probability"])
+                # Retired designs (RETIRED_SHADOW_FAMILIES) never issue:
+                # every pooled/challenger row enters through this loop,
+                # so skipping here covers all issuance paths.
+                if shadow_family_retired(name):
+                    continue
                 if (not name.startswith(
                         ("pooled_", "flow_", "calib_", "archive_", "liq_", "gbm_", "regime_",
                          "cross_", "lab_", "volcal_", "xmarket_"))

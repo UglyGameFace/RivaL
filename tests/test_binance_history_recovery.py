@@ -139,7 +139,7 @@ async def test_binance_history_recovers_monthly_restart_safe(tmp_path) -> None:
 
 @pytest.mark.asyncio
 async def test_binance_daily_tail_waits_for_unpublished_file(tmp_path) -> None:
-    worker, market, store, raw = make_worker(
+    worker, _market, store, raw = make_worker(
         tmp_path, "tail.sqlite", handler(absent={"2026-11-30", "2026-11"}),
     )
     try:
@@ -166,7 +166,7 @@ async def test_binance_daily_tail_waits_for_unpublished_file(tmp_path) -> None:
 
 @pytest.mark.asyncio
 async def test_binance_checksum_mismatch_fails_closed(tmp_path) -> None:
-    worker, market, store, raw = make_worker(
+    worker, _market, store, raw = make_worker(
         tmp_path, "checksum.sqlite", handler(bad_checksum=True),
     )
     try:
@@ -182,7 +182,7 @@ async def test_binance_checksum_mismatch_fails_closed(tmp_path) -> None:
 
 @pytest.mark.asyncio
 async def test_binance_invalid_row_fails_closed(tmp_path) -> None:
-    worker, market, store, raw = make_worker(
+    worker, _market, store, raw = make_worker(
         tmp_path, "invalid.sqlite", handler(corrupt_row=10),
     )
     try:

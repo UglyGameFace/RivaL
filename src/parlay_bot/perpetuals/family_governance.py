@@ -79,6 +79,25 @@ RESEARCH_ONLY_VENUES = frozenset({"dydx"})
 
 def research_only_venue(venue: str) -> bool:
     return str(venue or "").lower() in RESEARCH_ONLY_VENUES
+# Valid-records tolerance (owner-approved 2026-11-29, policy audit
+# decision 3): the leg used to require invalid == 0, so a single
+# malformed row vetoed thousands of scored targets (the pooled designs
+# failed the leg in 29/32 slots on exactly 1 invalid row among 5,280
+# targets). The leg is now a rate: invalid rows may be at most 0.1% of
+# the examined evidence (scored targets + invalid rows). Invalid rows
+# are still excluded from scoring exactly as before -- only the veto
+# calibration changes. This is the one integrity-leg change the owner
+# approved; the rate does not move without another owner decision.
+MAX_INVALID_RATE = .001
+
+
+def valid_records_ok(invalid: int, scored_targets: int) -> bool:
+    """Policy audit decision 3: the valid-records leg passes when the
+    invalid share of examined evidence is at most MAX_INVALID_RATE."""
+    examined = scored_targets + invalid
+    if examined <= 0:
+        return invalid == 0
+    return invalid / examined <= MAX_INVALID_RATE
 # Rows per fetchmany chunk when streaming one family's evaluation input.
 # Scoring consumes rows incrementally, so the family's whole window (up to
 # MAX_FORECASTS_PER_FAMILY+1 dict rows, ~20 MB) never materializes at once;
@@ -422,6 +441,10 @@ class FamilyPromotion:
                         and stress["net_lower"] is not None and stress["net_lower"]>0
                     ),
                 }
+            scored_targets=len(scored_pairs)
+            invalid_rate=(invalid/(scored_targets+invalid)
+                          if scored_targets+invalid else 0.)
+            records_ok=valid_records_ok(invalid, scored_targets)
             qualified=bool(
                 input_complete and proof is not None and proof.status=="qualified_shadow"
                 and base_proof is not None and base_proof.status=="qualified_shadow"
@@ -430,7 +453,7 @@ class FamilyPromotion:
                 and proof.days>=MIN_DAYS and proof.targets>=MIN_WINDOWS
                 and eligible>=MIN_WINDOWS and covered>=MIN_WINDOWS
                 and trades>=MIN_TRADES and coverage>=MIN_COVERAGE
-                and invalid==0
+                and records_ok
                 and all(s["qualified"] for s in cost_proofs.values())
             )
             # Model Lab designs also clear a stricter bar for the number of
@@ -458,7 +481,7 @@ class FamilyPromotion:
                     "calibration": calibration["status"] == "research_screen_passed",
                     "quotes": eligible >= MIN_WINDOWS and covered >= MIN_WINDOWS
                               and trades >= MIN_TRADES and coverage >= MIN_COVERAGE,
-                    "valid records": invalid == 0,
+                    "valid records": records_ok,
                     "after-cost proof": all(s["qualified"] for s in cost_proofs.values()),
                     "search correction": search is None or bool(search["passed"]),
                 },
@@ -482,7 +505,8 @@ class FamilyPromotion:
                                    else "standard"),
                 "missing_quote_windows":max(0,eligible-covered),
                 "duplicate_target_rows":duplicate_target_rows,
-                "invalid_rows":invalid,"cost_proof":cost_proofs,
+                "invalid_rows":invalid,"invalid_rate":invalid_rate,
+                "cost_proof":cost_proofs,
                 "real_fills_verified":False,
                 "qualification":"prospective_shadow_paper_only",
             }

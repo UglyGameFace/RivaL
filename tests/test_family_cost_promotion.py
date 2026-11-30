@@ -3,7 +3,13 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-from parlay_bot.perpetuals.family_governance import FamilyPromotion
+import pytest
+
+from parlay_bot.perpetuals.family_governance import (
+    MAX_INVALID_RATE,
+    FamilyPromotion,
+    valid_records_ok,
+)
 from parlay_bot.perpetuals.family_quotes import FamilyQuoteShadow
 from parlay_bot.perpetuals.forward_audit import ForwardAccuracyMonitor
 from parlay_bot.perpetuals.live_quotes import PerpReferenceBook
@@ -312,3 +318,130 @@ def test_research_only_venue_can_never_promote_or_serve(learning_store):
     assert owner.selected(
         now=now, asset="BTC", venue="dydx", contract="BTC",
         quote="USDC", horizon=5) is None
+
+
+
+def test_valid_records_rate_boundaries():
+    """Policy audit decision 3 (owner-approved 2026-11-29): the
+    valid-records leg is a rate -- the invalid share of examined
+    evidence (scored targets + invalid rows) must be at most 0.1%."""
+    assert MAX_INVALID_RATE == pytest.approx(0.001)
+    assert valid_records_ok(0, 0)
+    assert valid_records_ok(0, 5280)
+    # The audit's measured case: 1 invalid row among 5,280 targets.
+    assert valid_records_ok(1, 5279)
+    # Boundary: exactly 0.1% passes (the bar is <=).
+    assert valid_records_ok(1, 999)
+    # Just over the bar fails.
+    assert not valid_records_ok(1, 998)
+    # At small scale a single bad row still vetoes.
+    assert not valid_records_ok(1, 167)
+    # Nothing scored and rows invalid: the leg cannot pass.
+    assert not valid_records_ok(5, 0)
+
+
+def _corrupt_one_forecast(store):
+    """Make exactly one seeded forecast invalid at the scoring stage:
+    its recorded Brier no longer matches its forecast and outcome, so
+    the evaluator counts it invalid and excludes it from scoring."""
+    with store.connect() as conn:
+        conn.execute(
+            """UPDATE rival_model_shadow_forecasts SET model_brier=0.5
+               WHERE rowid=(SELECT MIN(rowid)
+                            FROM rival_model_shadow_forecasts)""",
+        )
+
+
+def test_single_invalid_row_still_vetoes_at_small_scale(learning_store):
+    """Decision 3 changes the calibration, not the protection: at 168
+    examined targets one invalid row is ~0.6% of the evidence -- over
+    the 0.1% bar -- so the leg still fails and nothing promotes."""
+    now=datetime(2026,12,20,16,tzinfo=UTC)
+    family=_seed(learning_store,now)
+    _corrupt_one_forecast(learning_store)
+    owner=FamilyPromotion(learning_store)
+    result=owner.evaluate(
+        now=now,asset="BTC",venue="hyperliquid",contract="BTC",
+        quote="USDC",horizon=5)
+    evidence=result["families"][family]
+    assert evidence["invalid_rows"]==1
+    # The corrupt row is excluded from scoring, exactly as before.
+    assert evidence["targets"]==167
+    assert evidence["invalid_rate"]==pytest.approx(1/168)
+    assert evidence["gate_status"]["valid records"] is False
+    assert evidence["qualified"] is False
+    assert result["status"]=="held"
+    assert owner.selected(
+        now=now,asset="BTC",venue="hyperliquid",contract="BTC",
+        quote="USDC",horizon=5) is None
+
+
+def _seed_dense(store, now, *, per_day=50, horizon=5):
+    """The _seed shape at promotion scale: 21 days x per_day
+    fully-quoted targets for the first family (1,050 at per_day=50)."""
+    market = PerpetualMarketStore(store)
+    ForwardAccuracyMonitor(market).initialize()
+    FamilyQuoteShadow(store).initialize()
+    family = FAMILIES[0]
+    with store.connect() as conn:
+        for d in range(21):
+            for i in range(per_day):
+                target = now-timedelta(days=23-d)+timedelta(minutes=horizon*i)
+                issued = target-timedelta(seconds=40)
+                reference = target-timedelta(minutes=5)
+                settled = target+timedelta(minutes=6)
+                score = (.95-1.)**2
+                conn.execute(
+                    """INSERT INTO rival_model_shadow_forecasts (
+                      venue,contract,quote,asset,horizon_minutes,family,
+                      reference_opened_at,issued_at,target_opened_at,
+                      probability_up,incumbent_up,baseline_up,
+                      training_count,training_sha256,settled_at,outcome_up,
+                      model_brier,incumbent_brier,baseline_brier)
+                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    ("hyperliquid","BTC","USDC","BTC",horizon,family,
+                     reference.isoformat(),issued.isoformat(),target.isoformat(),
+                     .95,.5,.5,300,"a"*64,settled.isoformat(),1,
+                     score,.25,.25),
+                )
+                entry=issued+timedelta(seconds=10)
+                exit_at=target+timedelta(minutes=5,seconds=20)
+                conn.execute(
+                    """INSERT INTO rival_family_quote_shadow (
+                      venue,contract,quote,asset,horizon_minutes,family,
+                      reference_opened_at,issued_at,target_close_at,
+                      training_sha256,challenger_up,incumbent_up,
+                      challenger_side,incumbent_side,entry_at,
+                      entry_bid,entry_ask,quantity,state,
+                      exit_at,exit_bid,exit_ask,
+                      challenger_gross_bps,incumbent_gross_bps)
+                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    ("hyperliquid","BTC","USDC","BTC",horizon,family,
+                     reference.isoformat(),issued.isoformat(),
+                     (target+timedelta(minutes=5)).isoformat(),
+                     "a"*64,.95,.5,"LONG","CASH",entry.isoformat(),
+                     100.,100.1,.25,"EXIT_QUOTED",
+                     exit_at.isoformat(),104.,104.1,350.0,0.),
+                )
+    return family
+
+
+def test_single_invalid_row_tolerated_at_promotion_scale(learning_store):
+    """The audit's case at scale: 1 invalid row among 1,050 examined
+    targets is ~0.095% -- under the 0.1% bar -- so the valid-records
+    leg passes and the family still promotes on its other legs."""
+    now=datetime(2026,12,20,16,tzinfo=UTC)
+    family=_seed_dense(learning_store,now)
+    _corrupt_one_forecast(learning_store)
+    owner=FamilyPromotion(learning_store)
+    result=owner.evaluate(
+        now=now,asset="BTC",venue="hyperliquid",contract="BTC",
+        quote="USDC",horizon=5)
+    evidence=result["families"][family]
+    assert evidence["invalid_rows"]==1
+    assert evidence["targets"]==1049
+    assert evidence["invalid_rate"]==pytest.approx(1/1050)
+    assert evidence["gate_status"]["valid records"] is True
+    assert evidence["qualified"] is True
+    assert result["status"]=="promoted_paper"
+    assert result["selected_family"]==family

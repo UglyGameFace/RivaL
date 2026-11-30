@@ -17,6 +17,7 @@ from parlay_bot.perpetuals.family_governance import (
     MIN_DAYS,
     MIN_TRADES,
     MIN_WINDOWS,
+    valid_records_ok,
 )
 
 
@@ -71,7 +72,10 @@ def _candidate_summary(name: str, row: dict, *, selected: bool) -> dict:
             and coverage >= MIN_COVERAGE and trades >= MIN_TRADES
         ),
         "after_cost_paper": severe_ok and conservative_ok,
-        "valid_records": invalid == 0,
+        # Mirror the gate's leg exactly (policy audit decision 3): a
+        # rate over scored targets, never a stricter zero-tolerance
+        # re-check that would contradict the authoritative verdict.
+        "valid_records": valid_records_ok(invalid, targets),
     }
     qualified = selected and row["qualified"] and all(checks.values())
     return {

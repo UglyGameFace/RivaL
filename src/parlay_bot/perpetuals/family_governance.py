@@ -311,11 +311,25 @@ class FamilyPromotion:
             quote_pairs={label:[] for label,_ in source_costs}
             covered=eligible=trades=0
             invalid=0
+            # Reconciliation counters (tracking audit 2026-11-30, §3.1):
+            # eligible_quotes is a count of distinct settled forecast
+            # TARGETS streamed from rival_model_shadow_forecasts (left
+            # joined to rival_family_quote_shadow), never a count of
+            # quote-table rows -- a target whose recorder never opened
+            # a quote row is still an eligible window and a coverage
+            # failure. eligible_by_state breaks the denominator down by
+            # the joined quote row's state (NO_QUOTE_ROW when the join
+            # found none) so every recorded denominator can be audited
+            # from the evidence itself: sum(eligible_by_state.values())
+            # == eligible_quotes, by construction.
+            streamed_rows=0
+            eligible_by_state: dict[str, int] = {}
             for row in forecasts:
                 input_rows += 1
                 if input_rows > MAX_FORECASTS_PER_FAMILY:
                     input_complete = False
                     break
+                streamed_rows += 1
                 # A single target outcome is one independent observation,
                 # regardless of how many overlapping reference candles issued
                 # forecasts for it. Select the EARLIEST issued row before
@@ -381,6 +395,10 @@ class FamilyPromotion:
                 if recorder_start is not None and issued<recorder_start:
                     continue
                 eligible+=1
+                _state_key=(str(row["state"]) if row["state"] is not None
+                            else "NO_QUOTE_ROW")
+                eligible_by_state[_state_key]=(
+                    eligible_by_state.get(_state_key,0)+1)
                 if row["state"]!="EXIT_QUOTED":
                     continue
                 try:
@@ -504,6 +522,22 @@ class FamilyPromotion:
                 "promotion_scope":("research_only" if research_only
                                    else "standard"),
                 "missing_quote_windows":max(0,eligible-covered),
+                # Per-evaluation reconciliation (audit §8.2): the
+                # streamed population behind the quote denominator,
+                # broken down by source table and joined quote state.
+                # eligible_quotes == sum(eligible_by_quote_state.values())
+                # and closed_quotes == eligible_by_quote_state's
+                # EXIT_QUOTED share that also passed quote validation.
+                "quote_reconciliation":{
+                    "forecast_source_table":"rival_model_shadow_forecasts",
+                    "quote_source_table":"rival_family_quote_shadow",
+                    "streamed_rows":streamed_rows,
+                    "eligible_by_quote_state":dict(
+                        sorted(eligible_by_state.items())),
+                    "eligible_quotes":eligible,
+                    "closed_quotes":covered,
+                    "missing_quote_windows":max(0,eligible-covered),
+                },
                 "duplicate_target_rows":duplicate_target_rows,
                 "invalid_rows":invalid,"invalid_rate":invalid_rate,
                 "cost_proof":cost_proofs,

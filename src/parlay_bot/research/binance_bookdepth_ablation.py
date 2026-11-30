@@ -11,12 +11,23 @@ buys offline training eligibility only. The report always carries
 ``live_model_import_allowed: False`` and
 ``after_cost_edge_verified: False``.
 
-One deliberate deviation from the precedent's shape: where the
-precedent raises on insufficient coverage/counts, this module returns a
-report with ``measurable: False`` and the floor that failed, so a
-not-measurable outcome is recorded as a measured result instead of an
-exception. Integrity failures (wrong venue, gaps, < 6 months, sidecar
-verification) still raise, exactly as in the precedent.
+Two deliberate deviations from the precedent's shape:
+
+1. Where the precedent raises on insufficient coverage/counts, this
+   module returns a report with ``measurable: False`` and the floor
+   that failed, so a not-measurable outcome is recorded as a measured
+   result instead of an exception. Integrity failures (wrong venue,
+   gaps, < 6 months, sidecar verification) still raise, exactly as in
+   the precedent.
+2. The precedent's fitter is plain SGD with no feature scaling, and
+   its auxiliary features were bounded ratios. This set includes a
+   log-level feature (total +/-5% notional, ~20) whose raw scale lets
+   the fitter blow up for scale reasons alone (measured: augmented
+   log loss 2.10 vs incumbent 0.69 before this fix). The depth
+   features are therefore z-scored with TRAIN-split mean/std before
+   fitting -- statistics from the train split only, so no leakage --
+   which keeps the comparison about information, not feature scale.
+   The incumbent fit is untouched and identical to the precedent.
 
 Feature sets (CONSUMPTION-SPEC section 2, labels in the converter):
 - ``bd_all``: every band feature. The 20 bps members only exist from
@@ -157,6 +168,24 @@ def evaluate_ablation(manifests: list[Path], receipts: list[Path], *,
             or len(splits["test"]) < 100):
         report["not_measurable_reason"] = "purged paired holdout counts below floors"
         return report
+    # Z-score the depth features on train-split statistics only (see
+    # module docstring, deviation 2); the incumbent never sees them.
+    width = len(FEATURE_SETS[feature_set])
+    train_extra = [row[3] for row in splits["train"]]
+    means = [sum(column) / len(column) for column in zip(*train_extra)]
+    stds = []
+    for j in range(width):
+        variance = sum((row[j] - means[j]) ** 2 for row in train_extra)
+        stds.append(max((variance / len(train_extra)) ** 0.5, 1e-9))
+
+    def standardized(rows):
+        return [(issue, due, live, tuple(
+            (value - means[j]) / stds[j] for j, value in enumerate(extra)),
+            outcome) for issue, due, live, extra, outcome in rows]
+
+    splits = {name: standardized(rows) for name, rows in splits.items()}
+    report["aux_standardization"] = (
+        "z-score with train-split mean/std (deviation 2, see docstring)")
     incumbent, base = _fit(splits["train"], with_aux=False)
     augmented, aug_base = _fit(splits["train"], with_aux=True)
     scores = {}

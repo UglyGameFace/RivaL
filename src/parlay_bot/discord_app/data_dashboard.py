@@ -30,7 +30,36 @@ VENUE_NAMES = {
     "binance": "Binance Futures",
     "lighter": "Lighter Perpetuals",
     "phemex": "Phemex Futures",
+    "bybit": "Bybit",
 }
+
+
+def venue_name(venue: object) -> str:
+    """The ONE display name for an exchange key, everywhere it appears.
+
+    Menu untangle Phase 4: canonical names come from VENUE_NAMES; an
+    unknown key falls back to its title-cased form, never the raw key
+    (the menu previously grew three separate venue-label builders).
+    """
+    key = str(venue or "")
+    return VENUE_NAMES.get(key, key.replace("_", " ").title() or key)
+
+
+def horizon_label(horizon: object, style: str = "prose") -> str:
+    """The ONE horizon formatter (Phase 4).
+
+    prose: "5 minutes" / "1 hour" · adjective: "5-minute" / "1-hour" ·
+    compact: "5m" / "60m" (monospace tables and tight labels).
+    """
+    try:
+        minutes = int(horizon)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return str(horizon)
+    if style == "compact":
+        return f"{minutes}m"
+    if style == "adjective":
+        return "1-hour" if minutes == 60 else f"{minutes}-minute"
+    return "1 hour" if minutes == 60 else f"{minutes} minutes"
 MARKET_SYMBOLS = {
     "hyperliquid": ("{asset}", "USDC"),
     "dydx": ("{asset}-USD", "USD"),
@@ -184,7 +213,7 @@ def exchange_embed(
                   interval_seconds=interval_seconds)
         for asset in assets
     )
-    embed = _header(f"RivaL  |  {VENUE_NAMES.get(venue, venue.title())}")
+    embed = _header(f"RivaL  |  {venue_name(venue)}")
     embed.description = (
         f"**{successes}/{len(assets)} markets actively collecting**\n"
         "Exchange-specific status, as recorded in PostgreSQL."
@@ -269,7 +298,7 @@ def coverage_embed(
         if row and row.get("status") not in (None, "ok"):
             problems.add(str(row["status"]))
         healthy = [
-            VENUE_NAMES.get(venue, venue)
+            venue_name(venue)
             for venue in venues if venue != selected_venue and
             (venue, asset) in good
         ]
@@ -279,7 +308,7 @@ def coverage_embed(
         alternates.append(f"**{asset}** · {names}")
 
     embed.add_field(
-        name=f"Selected: {VENUE_NAMES.get(selected_venue, selected_venue)}",
+        name=f"Selected: {venue_name(selected_venue)}",
         value="\n".join(status_lines) or "No configured markets",
         inline=False,
     )
@@ -354,7 +383,7 @@ def market_embed(
         else:
             detail = "No stored candle yet"
         embed.add_field(
-            name=f"{VENUE_NAMES.get(venue, venue.title())}  •  "
+            name=f"{venue_name(venue)}  •  "
                  f"{contract}",
             value=f"{_health(row, now=clock, interval_seconds=interval_seconds)}\n{detail}",
             inline=False,
@@ -410,7 +439,7 @@ class _ChooseItem(discord.ui.Select["MarketDataDashboard"]):
     def __init__(self, kind: str, values: tuple[str, ...], selected: str) -> None:
         options = [
             discord.SelectOption(
-                label=VENUE_NAMES.get(value, value),
+                label=venue_name(value),
                 value=value,
                 default=value == selected,
             )

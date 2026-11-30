@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 import discord
 
 from parlay_bot.discord_app.answer_cards import RESEARCH_FOOTER
+from parlay_bot.discord_app.data_dashboard import horizon_label
 from parlay_bot.perpetuals.markets import ASSET_NAMES
 
 SECTIONS = {
@@ -127,9 +128,9 @@ def xmarket_summary(record, *, horizon):
                 "shadow_stale": "no recent issuance", "shadowing": "shadowing"}[status]
         if scope["issued_24h"]:
             text += f" · {scope['issued_24h']:,} issued / {scope['settled_24h']:,} graded"
-        lines.append(f"**{h}m** — {text}")
+        lines.append(f"**{horizon_label(h, 'compact')}** — {text}")
     if horizon not in available and available:
-        lines.append("Qualified imports are on **" + "/".join(f"{h}m" for h in available)
+        lines.append("Qualified imports are on **" + "/".join(horizon_label(h, 'compact') for h in available)
                      + "**; this selected timeframe has no usable fit.")
     lines.append("Last 24h. Test-model forecasts change the main model only after promotion checks pass.")
     return "\n".join(lines)
@@ -180,7 +181,7 @@ def build(coin, horizon, reports, *, section, now, venues=()):
     section = section if section in SECTIONS else "overview"
     label = ASSET_NAMES.get(coin, coin)
     headline, main = exchange_summary(reports, horizon)
-    embed = discord.Embed(title=f"📊 {label} · {horizon}-min · {SECTIONS[section]}",
+    embed = discord.Embed(title=f"📊 {label} · {horizon_label(horizon, 'adjective')} · {SECTIONS[section]}",
                           color=discord.Color.blurple())
     stale = reports.get("_stale") or {}
 
@@ -213,13 +214,13 @@ def build(coin, horizon, reports, *, section, now, venues=()):
                          "here — the stopped record is listed on the Models view.")
         else:
             text = "Test model comparisons unavailable. Open Models to check again."
-        field(f"Test models · {horizon}m", text, "trials")
+        field(f"Test models · {horizon_label(horizon, 'compact')}", text, "trials")
         field("Activity", activity_summary(reports, now))
     elif section == "models":
         trials = _trials_sections(reports)
         takeaway = workbench_takeaway(reports.get("workbench")) \
             if "workbench" in reports else ""
-        embed.description = f"**{coin} · {horizon}m comparisons**\n" \
+        embed.description = f"**{coin} · {horizon_label(horizon, 'compact')} comparisons**\n" \
             + ((takeaway + "\n") if takeaway else "") + trials["leader"]
         # Menu untangle Phase 3: the Models home opens with the main
         # model's own scoreboard header — right%, error vs the base-rate
@@ -249,7 +250,7 @@ def build(coin, horizon, reports, *, section, now, venues=()):
         if trials["table"]:
             field(trials["name"], trials["table"] + trials["missing"], "trials")
             if trials.get("proving"):
-                field("🔬 Proving — not qualified", trials["proving"], "trials")
+                field("🔬 PROVING — not qualified", trials["proving"], "trials")
         field("Comparison scope", trials["how_to_read"] or "No scored trial comparisons yet.", "trials")
         # The stopped trial record's home is here now (it lived only in
         # Full evidence): rows whose issuance is off or that were cut,

@@ -20,6 +20,7 @@ from parlay_bot.discord_app.answer_cards import (
     proof_card,
     readiness_card,
 )
+from parlay_bot.discord_app.data_dashboard import horizon_label, venue_name
 from parlay_bot.discord_app.home import fit_embed_field_value, rate_or_too_few
 from parlay_bot.discord_app.opportunities import crypto_desk_embed
 from parlay_bot.discord_app.patient_render import patient, still_loading
@@ -114,8 +115,8 @@ ACCURACY_DETAIL_LABELS = {
     "engine": "Is the engine running?",
     "readiness": "Can RivaL predict yet?",
     "venue": "Which exchange is blocked?",
-    "five": "5-minute predictions",
-    "fifteen": "15-minute predictions",
+    "five": f"{horizon_label(5, 'adjective')} predictions",
+    "fifteen": f"{horizon_label(15, 'adjective')} predictions",
     "calibration": "Are probabilities reliable?",
     "ledger": "Recent predictions",
     "progress": "Is any model proven better?",
@@ -446,7 +447,7 @@ def _compact_embed(full: discord.Embed, *, screen: str, section: str,
 
 def _plain_training_line(proof: dict, horizon: int) -> str:
     """One plain line per timeframe; training activity is not a prediction win."""
-    label = f"**{horizon}-min:**"
+    label = f"**{horizon_label(horizon, 'adjective')}:**"
     if not proof["forecasts"]:
         return f"{label} No recorded predictions to check yet (last 7 days)."
     if not proof["latest_lineage_verified"]:
@@ -573,7 +574,7 @@ class _VenueSelect(discord.ui.Select["ResearchDashboard"]):
             custom_id="rival:research:venue", row=4,
             options=[
                 discord.SelectOption(
-                    label=venue.replace("_", " ").title(),
+                    label=venue_name(venue),
                     value=venue, default=venue == selected,
                 )
                 for venue in venues[:25]
@@ -624,7 +625,7 @@ class _TrackStartSelect(discord.ui.Select["ResearchDashboard"]):
                 )
                 dashboard.message = (
                     f"Tracking RivaL's next {result['target']} Polymarket "
-                    f"{dashboard.asset} {horizon}m calls."
+                    f"{dashboard.asset} {horizon_label(horizon, 'compact')} calls."
                     if result["status"] == "started" else
                     "A Polymarket tracking session for this coin and timeframe is "
                     "still running. It will not be reset."
@@ -650,7 +651,7 @@ class _TrackStartSelect(discord.ui.Select["ResearchDashboard"]):
                 )
                 dashboard.message = (
                     f"Tracking next {result['target']} predictions "
-                    f"({horizon}m) from {dashboard.selected_venue}."
+                    f"({horizon_label(horizon, 'compact')}) from {venue_name(dashboard.selected_venue)}."
                     if result["status"] == "started" else
                     "A previous tracking session is still active for this "
                     "exchange and timeframe. It will not be reset."
@@ -1897,7 +1898,7 @@ class ResearchDashboard(discord.ui.View):
             embed.set_footer(
                 text=("Next calls only · Polymarket · paper results, no real trades"
                       if polymarket else
-                      f"Next predictions only · {self.selected_venue} · No real P&L")
+                      f"Next predictions only · {venue_name(self.selected_venue)} · No real P&L")
             )
             if single:
                 return embed
@@ -2542,7 +2543,7 @@ class ResearchDashboard(discord.ui.View):
                                 )
                                 if record is None:
                                     readiness_raw = (
-                                        f"**{self.selected_venue}** is not "
+                                        f"**{venue_name(self.selected_venue)}** is not "
                                         "configured for this market; no "
                                         "readiness record exists for it.\n"
                                         f"Across all exchanges (not this "
@@ -2554,7 +2555,7 @@ class ResearchDashboard(discord.ui.View):
                                     )
                                 else:
                                     readiness_raw = (
-                                        f"**{self.selected_venue}** · "
+                                        f"**{venue_name(self.selected_venue)}** · "
                                         f"{str(record['status']).replace('_', ' ')}\n"
                                         f"Its live streak: "
                                         f"**{record['recent_live_streak']}** "

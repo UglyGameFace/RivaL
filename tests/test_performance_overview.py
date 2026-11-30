@@ -107,7 +107,7 @@ async def test_page_sections_carry_verdict_scoreboard_trials_and_health(tmp_path
         # Overview: verdict first.
         embeds = await home.render_embeds()
         assert len(embeds) == 1
-        assert embeds[0].title == "📊 Bitcoin · 5-min · Overview"
+        assert embeds[0].title == "📊 Bitcoin · 5-minute · Overview"
         assert embeds[0].description.startswith(
             "**No edge yet: Polymarket's odds are still more accurate.**")
         assert len(embeds[0]) <= 6000

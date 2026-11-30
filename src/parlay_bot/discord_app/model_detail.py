@@ -32,6 +32,7 @@ from datetime import UTC, datetime, timedelta
 
 import discord
 
+from parlay_bot.discord_app.data_dashboard import horizon_label, venue_name
 from parlay_bot.discord_app.trial_board import (
     FRESH,
     LEVEL_WITHIN,
@@ -452,7 +453,7 @@ def _standing(report: dict) -> str:
     scope = h.get("scope") or {}
     scope_line = (f" · best scope {scope['venue']} · {report['asset']} · {scope['quote']}"
                   if scope else "")
-    return (f"{verdict}\n{horizon}-min: day {h['days']}/{MIN_DAYS} · "
+    return (f"{verdict}\n{horizon_label(horizon, 'adjective')}: day {h['days']}/{MIN_DAYS} · "
             f"{h['results']:,}/{MIN_RESULTS} results (best single exchange) · {where}"
             f"{scope_line}")
 
@@ -488,8 +489,9 @@ def _exchanges(report: dict) -> tuple[str, str]:
                else "early" if e["results"] < TOO_FEW or e["gain"] is None
                else "ahead" if e["gain"] > LEVEL_WITHIN
                else "behind" if e["gain"] < -LEVEL_WITHIN else "level")
-        lines.append(f"{e['venue'][:12]:<12} {e['results']:>5,} {_pts(e['gain']):>5} {now}")
-    return f"🏦 By exchange ({horizon}-min)", "```\n" + "\n".join(lines) + "\n```"
+        lines.append(f"{venue_name(e['venue'])[:12]:<12} {e['results']:>5,} {_pts(e['gain']):>5} {now}")
+    return (f"🏦 By exchange ({horizon_label(horizon, 'adjective')})",
+            "```\n" + "\n".join(lines) + "\n```")
 
 
 def _confidence(report: dict) -> str:
@@ -524,12 +526,12 @@ def _conditions(report: dict) -> str | None:
     rows = [(k, h["conditions"][k]) for k in CONDITIONS if k in h["conditions"]]
     if not rows:
         return None
-    lines = [f"{'Market':<9} {'Right':>6} {'Main':>6} {'Edge':>5} {'Calls':>6}"]
+    lines = [f"{'Market':<9} {'Right':>6} {'Main':>6} {'Edge vs main':>12} {'Calls':>6}"]
     for key, c in rows:
         enough = c["n"] >= TOO_FEW
         edge = (c["main_sum"] - c["model_sum"]) / c["n"] if enough else None
         lines.append(f"{key.title():<9} {_rate(c['right'], c['n']):>6} "
-                     f"{_rate(c['main_right'], c['n']):>6} {_pts(edge):>5} {c['n']:>6,}")
+                     f"{_rate(c['main_right'], c['n']):>6} {_pts(edge):>12} {c['n']:>6,}")
     return ("```\n" + "\n".join(lines) + "\n```\n"
             "-# Edge vs main (Brier pts) = less error than the main model on the "
             "same calls. A lead in one condition is a clue, not proof.")
@@ -553,7 +555,7 @@ def why(report: dict) -> str | None:
     total = (led["main_sum"] - led["model_sum"]) / led["n"]
     direction = ("ahead of" if total > LEVEL_WITHIN else "behind" if total < -LEVEL_WITHIN
                  else "level with")
-    lines = [(f"On its {horizon}-min calls it is **{direction}** the main model "
+    lines = [(f"On its {horizon_label(horizon, 'adjective')} calls it is **{direction}** the main model "
               f"({_pts(total)} points over {led['n']:,} graded calls).")]
     parts = []
     for key in CONDITIONS:
@@ -609,8 +611,8 @@ def _graded(report: dict) -> str:
         "on the same targets, plus the qualification legs below.\n"
         "**Window:** last 30 days, deduplicated targets, judged per single "
         "market scope — never pooled across exchanges.\n"
-        f"**Best scope:** {scope.get('venue', '—')} · {report['asset']} · "
-        f"{scope.get('quote', '—')} · {horizon}-min. The legs in “Edge real?” "
+        f"**Best scope:** {venue_name(scope.get('venue')) if scope.get('venue') else '—'} · {report['asset']} · "
+        f"{scope.get('quote', '—')} · {horizon_label(horizon, 'adjective')}. The legs in “Edge real?” "
         "are this scope's own saved evaluation."
     )
 
@@ -645,8 +647,8 @@ def _gate_legs(report: dict) -> str:
     horizon, h = _lead(report)
     gate = h.get("gate") or {}
     scope = h.get("scope") or {}
-    where = (f"{scope.get('venue', '—')} · {report['asset']} · "
-             f"{scope.get('quote', '—')} · {horizon}-min")
+    where = (f"{venue_name(scope.get('venue')) if scope.get('venue') else '—'} · {report['asset']} · "
+             f"{scope.get('quote', '—')} · {horizon_label(horizon, 'adjective')}")
     # The early-stop line renders in EVERY branch: a failed stop read must
     # say "unknown" even when the gate evidence itself is unreadable, and
     # must never read as "never cut" (read-honesty rule).
@@ -751,7 +753,7 @@ def _unevaluated_text(report: dict) -> str | None:
                   "No promotion evaluation is recorded for this scope, so "
                   "no gate verdict exists for it.")
         lines.append(
-            f"**{u['venue']}** ({horizon}-min, last {report['ledger_days']} days): "
+            f"**{venue_name(u['venue'])}** ({horizon_label(horizon, 'adjective')}, last {report['ledger_days']} days): "
             f"{u['n']:,} graded calls · right {_rate(u['right'], u['n'])} · "
             f"edge vs main {_pts(u['edge'])} (Brier pts)\n{reason} "
             "**Verdict: NOT EVALUATED — that is not a fail.**")

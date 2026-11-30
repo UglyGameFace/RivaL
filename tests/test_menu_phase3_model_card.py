@@ -100,7 +100,7 @@ def test_card_answers_all_four_questions_in_order(store):
     fields = _fields(embed)
     assert "paired Brier" in fields[names[graded]]
     assert "last 30 days" in fields[names[graded]]
-    assert "okx · BTC · USDT · 5-min" in fields[names[graded]]
+    assert "OKX Swaps · BTC · USDT · 5-minute" in fields[names[graded]]
     # Learning: the 6-year model is a frozen offline artifact, and its
     # improvement is not measured — the card says both, plainly.
     assert "Frozen offline model" in fields[names[learning]]
@@ -137,7 +137,7 @@ def test_dydx_record_shows_with_a_not_evaluated_verdict(store):
     assert "NOT EVALUATED — that is not a fail" in block
     # And the gate legs stay about the evaluated scope only.
     legs = _fields(embed)["🏁 Edge real? — qualification checks (best scope)"]
-    assert "okx · BTC · USDT · 5-min" in legs
+    assert "OKX Swaps · BTC · USDT · 5-minute" in legs
 
 
 def test_no_unevaluated_block_when_every_venue_is_evaluated(store):

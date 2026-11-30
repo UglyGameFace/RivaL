@@ -61,7 +61,8 @@ async def _download_manifest(drive, *, name: str) -> dict:
     folder = drive.folders.manifests
     query = (
         f"'{drive._escape_query(folder)}' in parents and trashed = false "
-        f"and name = '{drive._escape_query(name)}'"
+        f"and name = '{drive._escape_query(name)}' "
+        "and appProperties has { key='rival_kind' and value='manifest' }"
     )
     response = await drive._client.get(
         f"{drive.DRIVE_URL}/files", params={

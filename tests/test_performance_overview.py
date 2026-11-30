@@ -92,8 +92,11 @@ HEALTH = "⚙️ Running and learning"
 
 
 @pytest.mark.asyncio
-async def test_page_is_verdict_first_then_scoreboard_trials_and_health(tmp_path, monkeypatch):
-    bot, home = _make_home(tmp_path, section="details")
+async def test_page_sections_carry_verdict_scoreboard_trials_and_health(tmp_path, monkeypatch):
+    # Phase 3: Full evidence (the old three-embed page these tests
+    # were written against) is cut. The same facts now render on
+    # their section homes; this test walks the sections in turn.
+    bot, home = _make_home(tmp_path, section="overview")
 
     def heavy_training(*_):
         raise AssertionError("full Drive/model summary must not run on Performance")
@@ -101,53 +104,57 @@ async def test_page_is_verdict_first_then_scoreboard_trials_and_health(tmp_path,
     home.training_status = heavy_training
     _patch_live_reads(monkeypatch)
     try:
+        # Overview: verdict first.
         embeds = await home.render_embeds()
-        assert len(embeds) == 3
-        assert embeds[0].title == "📊 Bitcoin · 5-min · Bot performance"
-        assert embeds[1].title == "🧪 Test models — Bitcoin · 5-min"
-        assert embeds[2].title == "⚙️ Running and learning"   # no contest in this fixture
-        fields = _all_fields(embeds)
-        # The replay workbench standings ride the test-models embed
-        # (workbench phase 2), between confidence and health; this
-        # fixture's store has no recorded results, so the field states
-        # that plainly instead of showing standings.
-        assert list(fields) == [SCORE, "🎚️ Can you trust its confidence?",
-                                "🔁 Replay workbench", HEALTH]
-        assert "No graded candidates yet" in fields["🔁 Replay workbench"]
-        # Nothing on trial and no lab yet: no empty "best model" section.
-        # The verdict is the first line; honesty disclosures stay.
+        assert len(embeds) == 1
+        assert embeds[0].title == "📊 Bitcoin · 5-min · Overview"
         assert embeds[0].description.startswith(
             "**No edge yet: Polymarket's odds are still more accurate.**")
-        assert "predictions saved before the result was known" in embeds[0].description
-        assert "Does it make money? Not proven yet" in embeds[0].description
-        score = fields[SCORE]
-        # One fact per line, label first: the verdict and the numbers are
-        # separate lines now, not four facts in one bullet.
+        assert len(embeds[0]) <= 6000
+
+        # Contests: the market-relative scoreboard lines.
+        home.performance_section = "contests"
+        fields = _all_fields(await home.render_embeds())
+        score = fields["Against the market's own odds"]
         assert "🎯 **vs Polymarket odds — behind**" in score
         assert "Error 0.239 vs 0.222 · 300 contracts" in score
         assert "402 past contracts studied (history, not live predictions)" in score
-        # 7 decided is under 20: the rate is withheld, the counts stay.
-        assert "too few to judge — 7 graded" in score and "(3 of 7)" in score
-        # The fixture's 7 decided vs 6 scored is caught, never shown as fine.
-        assert "These numbers don't add up" in score
-        assert "vs a base-rate forecast: behind (0.310 vs 0.240)" in score
-        assert "7 of 8 predictions checked" in score and "main model only" in score
-        health = fields[HEALTH]
+
+        # Accuracy: the exchange scoreboard segment — rates withheld
+        # under 20 graded, the counts kept, contradictions flagged.
+        home.performance_section = "accuracy"
+        fields = _all_fields(await home.render_embeds())
+        measured = fields["Measured performance"]
+        assert "too few to judge — 7 graded" in measured and "(3 of 7)" in measured
+        assert "These numbers don't add up" in measured
+        assert "vs a base-rate forecast: behind (0.310 vs 0.240)" in measured
+        assert "7 of 8 predictions checked" in measured and "main model only" in measured
+
+        # Models: the workbench states its empty fixture plainly, and
+        # the trials leader/how-to-read lines render.
+        home.performance_section = "models"
+        embeds = await home.render_embeds()
+        fields = _all_fields(embeds)
+        assert "No graded candidates yet" in fields["Replay workbench"]
+        assert "No active scored model comparisons here." in embeds[0].description
+        assert ("All markets: 0 active trial comparisons · 0 qualified · "
+                "0 early-stop records" in fields["Comparison scope"])
+        assert max(map(len, fields.values())) < 1024
+
+        # Health.
+        home.performance_section = "health"
+        fields = _all_fields(await home.render_embeds())
+        health = fields["Running and baseline checks"]
         assert "✅ grading/review just now" in health and "✅ predictions just now" in health
         assert "✅ 1/1 exchanges live" in health
         assert "**Baseline skill:** too early to judge" in health
-        assert "No active scored model comparisons here." in embeds[1].description
-        assert "All markets: 0 active trial comparisons · 0 qualified · 0 early-stop records" in embeds[1].description
-        assert max(map(len, fields.values())) < 1024
-        assert all(len(e) <= 6000 for e in embeds)
-        assert sum(len(e) for e in embeds) <= 5900
     finally:
         await _close(bot, home)
 
 
 @pytest.mark.asyncio
 async def test_slow_or_broken_reads_say_so_and_hide_nothing_else(tmp_path, monkeypatch):
-    bot, home = _make_home(tmp_path, section="details")
+    bot, home = _make_home(tmp_path, section="accuracy")
     now = datetime.now(UTC)
     _patch_live_reads(monkeypatch)
     monkeypatch.setattr(home_module, "_performance_benefit", lambda *_:
@@ -164,28 +171,34 @@ async def test_slow_or_broken_reads_say_so_and_hide_nothing_else(tmp_path, monke
 
     home.market.feed_health = bad_feeds
     try:
-        embeds = await home.render_embeds()
-        fields = _all_fields(embeds)
-        assert "vs a base-rate forecast: behind" in fields[SCORE]
-        assert "**vs Polymarket odds — behind**" in fields[SCORE]
-        health = fields[HEALTH]
+        fields = _all_fields(await home.render_embeds())
+        assert "vs a base-rate forecast: behind" in fields["Measured performance"]
+        home.performance_section = "contests"
+        fields = _all_fields(await home.render_embeds())
+        assert "**vs Polymarket odds — behind**" in fields["Against the market's own odds"]
+        home.performance_section = "health"
+        fields = _all_fields(await home.render_embeds())
+        health = fields["Running and baseline checks"]
         assert "**Baseline skill:** couldn't check right now" in health
         assert "grading/review: couldn't check" in health
         assert "feeds: couldn't check" in health
         assert "✅ predictions just now" in health
-        assert "Couldn't load the trial table right now" in embeds[1].description
+        home.performance_section = "models"
+        embeds = await home.render_embeds()
+        assert "Couldn't load the trial table right now" in embeds[0].description
     finally:
         await _close(bot, home)
 
 
 @pytest.mark.asyncio
 async def test_a_timed_out_improvement_check_says_it_is_still_calculating(tmp_path, monkeypatch):
-    bot, home = _make_home(tmp_path, section="details")
+    bot, home = _make_home(tmp_path, section="health")
     _patch_live_reads(monkeypatch)
     monkeypatch.setattr(home_module, "_performance_benefit", lambda *_:
                         (_ for _ in ()).throw(TimeoutError("independent score unavailable")))
     try:
-        assert "still calculating" in _all_fields(await home.render_embeds())[HEALTH]
+        assert "still calculating" in _all_fields(
+            await home.render_embeds())["Running and baseline checks"]
     finally:
         await _close(bot, home)
 

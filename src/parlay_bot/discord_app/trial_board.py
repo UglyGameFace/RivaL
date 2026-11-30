@@ -417,7 +417,7 @@ def read(store, *, asset: str, horizon: int, now: datetime | None = None,
     # The leaderboard lists live contenders only: a family whose issuance
     # switch is off can never accrue new evidence, so it leaves the active
     # table and is counted in stopped_here. Its rows stay in all_rows —
-    # the Full evidence record keeps everything.
+    # the stopped trial record on the Models view keeps everything.
     rows = [r for r in active if not issuance_off(r.family)]
     stopped_here = len(active) - len(rows)
     total = passed = live_total = live_passed = 0

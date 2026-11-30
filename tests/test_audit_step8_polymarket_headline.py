@@ -1,16 +1,19 @@
 """Audit Step 8 (2026-11-10): the Polymarket result is the Performance headline.
 
-The verdict against Polymarket's own odds is the first line of the page
-(the embed description), at most 12 words, and the comparison it rests on
-(error scores and the number of contracts) is the line right under the
-scoreboard's label line. The after-fees evidence stays on the scoreboard
-below it.
+The verdict against Polymarket's own odds is the first line of the
+Overview section (the embed description), at most 12 words, and the
+comparison it rests on (error scores and the number of contracts)
+leads the Contests section's scoreboard field. The after-fees evidence
+stays on that scoreboard. (Phase 3: the sections replaced the old
+Full-evidence page these tests were written against.)
 """
 from __future__ import annotations
 
 import pytest
 
-from tests.test_performance_overview import SCORE, _close, _fields, _make_home
+from tests.test_performance_overview import _close, _fields, _make_home
+
+SCORE = "Against the market's own odds"
 
 
 def _headline(panel) -> str:
@@ -20,11 +23,12 @@ def _headline(panel) -> str:
 @pytest.mark.asyncio
 async def test_headline_verdict_first_when_trailing_polymarket(tmp_path):
     """Default fixture: RivaL 0.239 vs Polymarket 0.222."""
-    bot, home = _make_home(tmp_path, section="details")
+    bot, home = _make_home(tmp_path, section="overview")
     try:
         panel = await home.render()
         assert _headline(panel) == "**No edge yet: Polymarket's odds are still more accurate.**"
-        lines = _fields(panel)[SCORE].split("\n")
+        home.performance_section = "contests"
+        lines = _fields(await home.render())[SCORE].split("\n")
         assert lines[0] == "🎯 **vs Polymarket odds — behind**"
         assert lines[1] == "Error 0.239 vs 0.222 · 300 contracts"
     finally:
@@ -33,7 +37,7 @@ async def test_headline_verdict_first_when_trailing_polymarket(tmp_path):
 
 @pytest.mark.asyncio
 async def test_headline_verdict_first_when_beating_polymarket(tmp_path):
-    bot, home = _make_home(tmp_path, section="details")
+    bot, home = _make_home(tmp_path, section="overview")
     home.polymarket_status = lambda *_: {
         "settled_forward_contracts": 300, "learned_contracts": 402,
         "score_window_days": 7, "forward_brier": .2100, "market_baseline_brier": .2222,
@@ -41,7 +45,8 @@ async def test_headline_verdict_first_when_beating_polymarket(tmp_path):
     try:
         panel = await home.render()
         assert _headline(panel) == "**Ahead of Polymarket's odds so far, but not proven yet.**"
-        score = _fields(panel)[SCORE]
+        home.performance_section = "contests"
+        score = _fields(await home.render())[SCORE]
         assert "🎯 **vs Polymarket odds — ahead**" in score
         assert "Error 0.210 vs 0.222" in score
     finally:
@@ -50,7 +55,7 @@ async def test_headline_verdict_first_when_beating_polymarket(tmp_path):
 
 @pytest.mark.asyncio
 async def test_headline_verdict_first_when_too_early(tmp_path):
-    bot, home = _make_home(tmp_path, section="details")
+    bot, home = _make_home(tmp_path, section="overview")
     home.polymarket_status = lambda *_: {
         "observed_contracts": 99, "learned_contracts": 99,
         "settled_forward_contracts": 0, "forward_brier": None, "market_baseline_brier": None,
@@ -58,14 +63,15 @@ async def test_headline_verdict_first_when_too_early(tmp_path):
     try:
         panel = await home.render()
         assert _headline(panel) == "**Too early to compare with Polymarket's odds.**"
-        assert "0 contracts so far, too few" in _fields(panel)[SCORE]
+        home.performance_section = "contests"
+        assert "0 contracts so far, too few" in _fields(await home.render())[SCORE]
     finally:
         await _close(bot, home)
 
 
 @pytest.mark.asyncio
 async def test_a_failed_polymarket_read_is_never_a_verdict(tmp_path):
-    bot, home = _make_home(tmp_path, section="details")
+    bot, home = _make_home(tmp_path, section="overview")
 
     def broken(*_):
         raise RuntimeError("down")
@@ -80,7 +86,7 @@ async def test_a_failed_polymarket_read_is_never_a_verdict(tmp_path):
 
 @pytest.mark.asyncio
 async def test_after_fees_line_stays_on_the_scoreboard(tmp_path):
-    bot, home = _make_home(tmp_path, section="details")
+    bot, home = _make_home(tmp_path, section="overview")
     home.polymarket_status = lambda *_: {
         "settled_forward_contracts": 300, "learned_contracts": 402,
         "score_window_days": 7, "forward_brier": .2387, "market_baseline_brier": .2222,
@@ -89,10 +95,11 @@ async def test_after_fees_line_stays_on_the_scoreboard(tmp_path):
                    "real_return_per_dollar_after_fees": -0.125},
     }
     try:
+        home.performance_section = "contests"
         score = _fields(await home.render())[SCORE]
         assert "🗄️ **6-year model vs odds — behind**" in score
         assert "0.252 vs 0.229 · 815 contracts" in score
-        assert "Its bets won 3/10, -12.5¢ per $1 after fees" in score
+        assert "Practice bets won 3/10, -12.5¢ per $1 after fees" in score
     finally:
         await _close(bot, home)
 
@@ -108,7 +115,7 @@ async def test_headlines_are_twelve_words_or_fewer(tmp_path):
          "market_baseline_brier": None},
     ]
     for status in variants:
-        bot, home = _make_home(tmp_path, section="details")
+        bot, home = _make_home(tmp_path, section="overview")
         home.polymarket_status = lambda *_, _s=status: _s
         try:
             headline = _headline(await home.render())

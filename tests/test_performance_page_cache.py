@@ -199,7 +199,7 @@ def test_warmers_tolerate_a_failing_key(monkeypatch):
 async def test_render_reuses_cached_exchange_and_polymarket(tmp_path, monkeypatch):
     from tests.test_performance_overview import _close, _fields, _make_home, _score
 
-    bot, home = _make_home(tmp_path, section="details")
+    bot, home = _make_home(tmp_path, section="overview")
     try:
         exchange_calls = []
         poly_calls = []
@@ -218,9 +218,13 @@ async def test_render_reuses_cached_exchange_and_polymarket(tmp_path, monkeypatc
         home.polymarket_status = counting_poly
         first = _fields(await home.render())
         second = _fields(await home.render())
-        score = "🎯 Scoreboard (last 7 days)"
+        # Phase 3: the scoreboard's pieces render as the Overview's
+        # Exchange/Polymarket fields; both must come from the cache on
+        # the second render (each reader called exactly once).
+        score = "Polymarket · last 7 days"
         assert "couldn't load" not in first[score].lower()
         assert first[score] == second[score]
+        assert first["Exchange model · last 7 days"] == second["Exchange model · last 7 days"]
         assert len(exchange_calls) == 1
         assert len(poly_calls) == 1
     finally:

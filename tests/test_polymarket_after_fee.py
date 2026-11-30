@@ -12,7 +12,6 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from parlay_bot.discord_app import home as home_module
 from parlay_bot.discord_app.performance_panels import after_fee_line, build
 from parlay_bot.perpetuals.model_checkpoints import canonical
 from parlay_bot.perpetuals.polymarket_learning import (
@@ -179,8 +178,7 @@ def _overview_field(polymarket_changes):
     reports = {**_reports(), "xmarket": _xmarket(),
                "polymarket": {**_reports()["polymarket"], **polymarket_changes}}
     embeds = build("BTC", 5, reports, section="overview", now=NOW,
-                   venues=("hyperliquid",),
-                   details_renderer=home_module.performance_embeds)
+                   venues=("hyperliquid",))
     return next(f.value for f in embeds[0].fields
                 if f.name == "Polymarket · last 7 days")
 

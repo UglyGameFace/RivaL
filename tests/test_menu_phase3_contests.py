@@ -27,7 +27,7 @@ from tests.test_performance_three_embeds import NOW, _reports, _row
 def _build(section, **changes):
     reports = {**_reports(), **changes}
     return build("BTC", 5, reports, section=section, now=NOW,
-                 venues=("hyperliquid",), details_renderer=lambda *a, **k: [])
+                 venues=("hyperliquid",))
 
 
 def _fields(embeds):

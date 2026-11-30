@@ -39,11 +39,9 @@ def _fixture():
 def _surfaces():
     reports = _fixture()
     out = {}
-    for section in ("overview", "models", "polymarket", "accuracy", "health",
-                    "details"):
+    for section in ("overview", "models", "polymarket", "accuracy", "health"):
         embeds = build("BTC", 5, reports, section=section, now=NOW,
-                       venues=("hyperliquid",),
-                       details_renderer=home_module.performance_embeds)
+                       venues=("hyperliquid",))
         out[section] = "\n".join(str(e.to_dict()) for e in embeds)
     return out
 
@@ -80,13 +78,12 @@ def test_contest_table_renders_on_polymarket_only():
             assert "Pooled 5ee9" not in text, section
 
 
-def test_stopped_record_renders_in_full_evidence_only():
-    # Phase 3 moves the stopped record's home to the Models view (its
-    # Full-evidence home is cut in the follow-up PR); until that cut
-    # lands, both render it — and no other surface does.
+def test_stopped_record_renders_on_models_only():
+    # Phase 3: the stopped record's one home is the Models view —
+    # Full evidence (its Phase 1 home) is cut.
     surfaces = _surfaces()
     for section, text in surfaces.items():
-        if section in ("details", "models"):
+        if section == "models":
             assert "🧪 Stopped trial record" in text
             assert "Stopped one" in text
         else:
@@ -99,13 +96,13 @@ def test_takeaway_renders_once_on_the_models_board():
     # once, at the top of the Models board. (The Polymarket view has
     # its own, different contest takeaway — a different fact.)
     assert surfaces["models"].count("No model has qualified yet") == 1
-    for section in ("overview", "polymarket", "accuracy", "health", "details"):
+    for section in ("overview", "polymarket", "accuracy", "health"):
         assert "No model has qualified yet" not in surfaces[section], section
     # Neither workbench rendering carries it any more.
     assert "Takeaway" not in home_module.workbench_text(_WORKBENCH)
     assert "Takeaway" not in home_module.workbench_text(_WORKBENCH, full=True)
-    # The full workbench detail itself still lives in Full evidence.
-    assert "Cand One" in surfaces["details"]
+    # The full workbench detail itself lives on the Models view.
+    assert "Cand One" in surfaces["models"]
 
 
 def test_learning_explainer_is_not_a_test_models_landing_field():

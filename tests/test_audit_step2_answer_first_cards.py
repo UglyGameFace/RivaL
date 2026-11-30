@@ -454,12 +454,20 @@ async def test_performance_page_uses_the_one_name_set(tmp_path, monkeypatch):
     try:
         embeds = await home.render_embeds()
         fields = _all_fields(embeds)
-        # Phase 1: the live trial table's one home is the Models view;
-        # the name set must hold across both surfaces.
+        # Phase 3: Full evidence is cut; a stale "details" section
+        # lands on Models. The name set must hold across the surfaces
+        # that carry these facts — Models (trial table) and Accuracy
+        # (the exchange scoreboard segment).
         home.performance_section = "models"
         model_embeds = await home.render_embeds()
         fields.update(_all_fields(model_embeds))
-        embeds = [*embeds, *model_embeds]
+        home.performance_section = "accuracy"
+        accuracy_embeds = await home.render_embeds()
+        fields.update(_all_fields(accuracy_embeds))
+        home.performance_section = "health"
+        health_embeds = await home.render_embeds()
+        fields.update(_all_fields(health_embeds))
+        embeds = [*embeds, *model_embeds, *accuracy_embeds, *health_embeds]
     finally:
         await _close(bot, home)
     page = "\n".join([*(e.description or "" for e in embeds), *fields.values()])
@@ -471,8 +479,8 @@ async def test_performance_page_uses_the_one_name_set(tmp_path, monkeypatch):
     for new in ("base-rate forecast", "error", "main model", "trend-only", "trend learn",
                 "6-year", "exchanges live", "graded"):
         assert new in lowered, new
-    assert embeds[2].footer.text == RESEARCH_FOOTER + " · Per-model detail: Detailed Research"
-    assert "Research only. No real trades." in embeds[2].footer.text
+    assert embeds[0].footer.text == RESEARCH_FOOTER + " · Snapshot — Refresh checks again"
+    assert "Research only. No real trades." in embeds[0].footer.text
 
 
 # --- Phase 0 truth-in-labeling (2026-11-29) -----------------------------------

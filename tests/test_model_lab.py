@@ -414,4 +414,4 @@ def test_bot_performance_names_the_best_model_per_timeframe_and_the_lab(monkeypa
     assert "designs testing" not in lab_line and "finish and close" not in lab_line
     assert ("Frozen record — leading so far (all coins): "
             "**Design unavailable** on 5-min (early") in lab_line
-    assert "Full record in Full evidence" in lab_line
+    assert "Full evidence" not in lab_line

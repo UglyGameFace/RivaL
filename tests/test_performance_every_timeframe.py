@@ -75,7 +75,7 @@ def test_two_readers_never_share_an_entry():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("horizon", [15, 60])
 async def test_a_trial_read_that_fails_is_shown_not_dropped(tmp_path, monkeypatch, horizon):
-    bot, home = _make_home(tmp_path, section="details")
+    bot, home = _make_home(tmp_path, section="models")
     home.horizon = horizon
 
     def slow(*_):
@@ -86,16 +86,22 @@ async def test_a_trial_read_that_fails_is_shown_not_dropped(tmp_path, monkeypatc
     try:
         embeds = await home.render_embeds()
         assert ("⚠️ Couldn't load the trial table right now. Press Refresh"
-                in embeds[1].description)
+                in embeds[0].description)
     finally:
         await _close(bot, home)
 
 
 @pytest.mark.asyncio
 async def test_nothing_is_flagged_when_every_read_worked(tmp_path, monkeypatch):
-    bot, home = _make_home(tmp_path, section="details")
+    bot, home = _make_home(tmp_path, section="models")
     home.horizon = 15
     _patch_live_reads(monkeypatch)
+    # The shared fixture's exchange record covers 5m only; this test's
+    # premise is that every read worked, so serve the 15m scope too.
+    monkeypatch.setattr(home_module, "_performance_exchange", lambda *_: {
+        "last_7d": {15: {"decided": 10, "correct": 5, "hit_rate": .5,
+                         "issued": 10, "settled": 10, "scored": 10,
+                         "brier": .25, "baseline_brier": .25, "venues": 1}}})
     try:
         embeds = await home.render_embeds()
         page = "\n".join(

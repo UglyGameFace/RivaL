@@ -65,16 +65,19 @@ def test_failed_hit_rates_are_not_zero(tmp_path):
 
 
 def test_page_says_when_a_section_is_an_older_copy():
+    # Phase 3: the section build marks stale-sourced fields OLD COPY
+    # and says so up top; an all-live build carries neither mark.
+    from parlay_bot.discord_app.performance_panels import build
+
     now = datetime.now(UTC)
-    embed = home.performance_embed(
-        "BTC", 5, {"_stale": {"exchange": timedelta(minutes=12)}}, now=now)
-    assert embed.description.startswith("**⚠️ NOT ALL LIVE")
-    assert "12 min old" in embed.description
-    assert embed.color == home.discord.Color.orange()
-    scoreboard = embed.fields[0]
+    embed = build("BTC", 5, {"_stale": {"exchange": timedelta(minutes=12)}},
+                  section="overview", now=now)[0]
+    assert "OLD COPY" in embed.description
+    scoreboard = next(f for f in embed.fields if "Exchange model" in f.name)
     assert scoreboard.name.endswith("⏳ OLD COPY")
     assert scoreboard.value.startswith("**⏳ Old copy from 12 min ago, not live.**")
-    assert not any(f.name.endswith("OLD COPY") for f in embed.fields[1:])
-    plain = home.performance_embed("BTC", 5, {}, now=now)
-    assert "NOT ALL LIVE" not in plain.description
+    assert not any(f.name.endswith("OLD COPY") for f in embed.fields
+                   if "Polymarket" in f.name)
+    plain = build("BTC", 5, {}, section="overview", now=now)[0]
+    assert "OLD COPY" not in plain.description
     assert not any("OLD COPY" in f.name for f in plain.fields)

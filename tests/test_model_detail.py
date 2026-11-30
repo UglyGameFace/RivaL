@@ -85,9 +85,16 @@ def _info(days, targets, gain, **extra):
 
 def _seed(store):
     _promotion(store, "okx", 5, {
-        "regime_v1": _info(12, 300, .004, cost_proof={
-            "severe": {"paired_gain_bps": -.5, "windows": 200},
-            "conservative": {"paired_gain_bps": 1.2, "windows": 200}}),
+        "regime_v1": _info(12, 300, .004,
+            eligible_quotes=280, closed_quotes=260, challenger_trades=120,
+            invalid_rows=0, missing_quote_windows=20, duplicate_target_rows=0,
+            quote_coverage=260 / 280, calibration_status="research_screen_passed",
+            qualified=False, input_complete=True,
+            cost_proof={
+                "severe": {"qualified": False, "paired_gain_bps": -.5, "windows": 200,
+                           "candidate_net_lower_bps": -1.0, "paired_lower_bps": -0.8},
+                "conservative": {"qualified": True, "paired_gain_bps": 1.2, "windows": 200,
+                                 "candidate_net_lower_bps": 0.5, "paired_lower_bps": 0.4}}),
         "pooled_5m_aaaaaaaaaaaa": _info(3, 40, .01),
         "pooled_5m_bbbbbbbbbbbb": _info(12, 649, -.002),
         "cross_all_v1": _info(11, 581, -.06),
@@ -175,7 +182,7 @@ def test_the_page_answers_how_it_works_how_accurate_and_whats_left(store):
     assert "🟢 **Ahead so far**, not proven." in embed.description
     assert "5-min: day 12/21 · 300/150 results (best single exchange) · ahead of the main model on 1 of 2" \
         in embed.description
-    timeframes = fields["📏 Accuracy by timeframe"].split("```")[1].strip().splitlines()
+    timeframes = fields["🏆 Winning? — accuracy by timeframe"].split("```")[1].strip().splitlines()
     assert timeframes[1].split() == ["5m", "75.0%", "50.0%", "+2.5", "300", "12/21"]
     assert timeframes[3].split()[:2] == ["60m", "—"]
     exchanges = fields["🏦 By exchange (5-min)"].split("```")[1].strip().splitlines()
@@ -186,17 +193,26 @@ def test_the_page_answers_how_it_works_how_accurate_and_whats_left(store):
         "**Underconfident:** says 58% on average, right 75%.")
     calm = fields["🌦️ Calm vs wild markets"].split("```")[1].strip().splitlines()
     assert calm[1].split()[0] == "Quiet" and calm[2].split()[:2] == ["Turbulent", "few"]
-    checklist = fields["🏁 Progress toward replacing the main model"]
-    assert "⬜ 21 days of live results (has 12)" in checklist
-    assert "✅ 150 independent results (has 300)" in checklist
-    assert "⬜ ahead after heavy trading costs (-0.5 bps per trade over 200 windows)" \
-        in checklist
-    assert "✅ never cut for losing" in checklist
-    # Phase 0 truth-in-labeling: the proxy checklist must label itself as
-    # progress, never as the qualification verdict.
-    assert "not the qualification verdict" in checklist
+    # Phase 3: the proxy checklist is gone. The "Edge real?" field shows
+    # the best scope's OWN saved gate legs (okx · BTC · USDT · 5-min):
+    # outcomes fail on days (12 < 21), cost fails on the severe proof;
+    # baselines, quotes and records pass on this scope's numbers.
+    legs = fields["🏁 Edge real? — qualification checks (best scope)"]
+    assert "⬜ Outcomes: 300/150 independent targets · day 12 (21 required)" in legs
+    assert "✅ Baselines: paired error gain +4.0 vs the main model · calibration passed" in legs
+    assert "✅ Quotes: 280/150 eligible · 260/150 with matched exits" in legs
+    assert "⬜ Cost:" in legs
+    assert "✅ Records: 0 invalid rows (needs 0)" in legs
+    assert "**NOT QUALIFIED** — first failing leg: outcomes" in legs
+    assert "best scope okx · BTC · USDT" in embed.description
+    graded = fields["🎯 Graded — how it's scored"]
+    assert "**Best scope:** okx · BTC · USDT · 5-min" in graded
+    costs = fields["💸 After costs (best scope)"]
+    assert "paired -0.5 bps per trade over 200 windows" in costs
+    assert "paired +1.2 bps per trade over 200 windows" in costs
+    assert "not qualified in this scope" in costs
     assert all(len(v) < 1024 for v in fields.values()) and len(embed) < 6000
-    assert "takes over only after passing the full per-scope" in embed.footer.text
+    assert "takes over only after the registry qualifies it in a scope" in embed.footer.text
 
 
 def test_a_cut_model_says_so_and_an_unknown_one_explains(store):
@@ -307,20 +323,59 @@ def test_the_page_explains_why_a_model_is_ahead_or_behind(store):
     assert fields["💡 Why it's ahead or behind"] == text
 
 
-def test_checklist_all_ticks_still_labels_itself_not_the_verdict():
-    """Phase 0: even with every proxy box ticked, the checklist must not
-    read as qualification — the real gate is per-scope and lives in the
-    registry, not in these cross-exchange progress indicators."""
-    from parlay_bot.discord_app.model_detail import _checklist
+def _passing_evidence(**overrides):
+    """A complete saved evaluation whose every gate leg passes."""
+    evidence = {
+        "targets": 400, "days": 25, "forward_gain": .004,
+        "eligible_quotes": 380, "closed_quotes": 360, "challenger_trades": 200,
+        "invalid_rows": 0, "missing_quote_windows": 20, "duplicate_target_rows": 0,
+        "quote_coverage": 360 / 380, "calibration_status": "research_screen_passed",
+        "qualified": True, "input_complete": True,
+        "cost_proof": {
+            "severe": {"qualified": True, "paired_gain_bps": 3.0, "windows": 300,
+                       "candidate_net_lower_bps": 1.0, "paired_lower_bps": 0.5},
+            "conservative": {"qualified": True, "paired_gain_bps": 4.0, "windows": 300,
+                             "candidate_net_lower_bps": 2.0, "paired_lower_bps": 1.0}},
+    }
+    evidence.update(overrides)
+    return evidence
 
-    report = {"horizons": {5: {
-        "days": 25, "results": 5000, "gain": 0.003,
-        "fees": {"severe": 49.3, "conservative": 9.7},
-        "fee_windows": {"severe": 6035, "conservative": 6035},
-        "cut": 0, "cut_unknown": False,
-        "exchanges": [{}] * 8, "passed": False,
-    }}}
-    text = _checklist(report)
-    assert text.count("✅") == 5  # every proxy box ticked
-    assert "not the qualification verdict" in text
-    assert "not qualified" in text
+
+def _gate_report(gate):
+    return {"asset": "BTC", "name": "6-year", "ledger_days": 14,
+            "horizons": {5: {"gate": gate, "cut": 0, "cut_unknown": False,
+                             "days": 25, "results": 400,
+                             "exchanges": [{}],
+                             "scope": {"venue": "okx", "contract": "BTC-okx",
+                                       "quote": "USDT"},
+                             "scope_fees": _passing_evidence()["cost_proof"]}}}
+
+
+def test_gate_legs_come_from_the_gate_modules_own_summary():
+    """Phase 3: the card's legs ARE scope_gate_summary's checks on the same
+    saved evidence — the view adds no computation of its own."""
+    from parlay_bot.discord_app.model_detail import _gate_legs
+    from parlay_bot.perpetuals.proof_progress import scope_gate_summary
+
+    gate = scope_gate_summary("pooled_5m_x", _passing_evidence(), selected=True)
+    assert gate["qualified_paper"] is True
+    text = _gate_legs(_gate_report(gate))
+    assert text.count("✅") >= 5  # five legs + the verdict
+    assert "**QUALIFIED (paper)**" in text
+
+    gate = scope_gate_summary("pooled_5m_x", _passing_evidence(), selected=False)
+    text = _gate_legs(_gate_report(gate))
+    assert "Every leg passes in this scope, but the registry has not selected" in text
+    assert "**QUALIFIED (paper)**" not in text
+
+
+def test_gate_legs_name_the_first_failing_leg_from_the_summary():
+    from parlay_bot.discord_app.model_detail import _gate_legs
+    from parlay_bot.perpetuals.proof_progress import scope_gate_summary
+
+    gate = scope_gate_summary(
+        "pooled_5m_x", _passing_evidence(invalid_rows=2), selected=False)
+    assert gate["checks"]["valid_records"] is False
+    text = _gate_legs(_gate_report(gate))
+    assert "⬜ Records: 2 invalid rows (needs 0)" in text
+    assert "**NOT QUALIFIED** — first failing leg: records" in text

@@ -737,6 +737,9 @@ def summarize_host(report: dict | None) -> tuple[dict, dict]:
             "mean_short_history_24h": None,
             "latest_short_history": None,
             "latest_issued_forecasts": None,
+            "latest_settled_forecasts": None,
+            "latest_settled_graded": None,
+            "latest_settled_no_trade": None,
         },
         "live_call_delivery": {
             "status": "unavailable", "active_channels": None,
@@ -867,6 +870,21 @@ def summarize_host(report: dict | None) -> tuple[dict, dict]:
                     "status": "recorded", "cycles_24h": cycles,
                     **means, **latest,
                 }
+                # The settled split rides along only when the host
+                # report carries all three counts and they reconcile
+                # (graded + no-trade == settled); anything else stays
+                # unknown instead of publishing an unproven split.
+                settled_keys = ("latest_settled_forecasts",
+                                "latest_settled_graded",
+                                "latest_settled_no_trade")
+                settled_split = {
+                    key: _nonnegative(diag.get(key)) for key in settled_keys}
+                if (all(value is not None
+                        for value in settled_split.values())
+                        and settled_split["latest_settled_graded"]
+                        + settled_split["latest_settled_no_trade"]
+                        == settled_split["latest_settled_forecasts"]):
+                    host["cycle_diagnostics"].update(settled_split)
 
     # The channel opt-in and API-accepted message receipts are observable,
     # unlike whether a Discord user actually saw the call. Never publish IDs.

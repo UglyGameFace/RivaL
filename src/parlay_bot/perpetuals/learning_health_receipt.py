@@ -679,6 +679,12 @@ def _cycle_diagnostics_progress(store, now: datetime) -> dict:
                 exists = row["name"] if row else None
             if not exists:
                 return {"status": "not_initialized", "read_only": True}
+            # The graded / no-trade settled split exists only once the
+            # host has restarted with the split columns; an older host's
+            # table lacks them and the split reads as unknown (None),
+            # never as zero (tracking audit 2026-11-30, section 3.4).
+            split_present = {"settled_graded", "settled_no_trade"} <= set(
+                store.database.column_names(conn, name))
             window = conn.execute(
                 """SELECT COUNT(*) AS cycles,
                           AVG(selected_streams) AS mean_selected_streams,
@@ -691,10 +697,13 @@ def _cycle_diagnostics_progress(store, now: datetime) -> dict:
                    WHERE checked_at>=? AND checked_at<=?""",
                 ((now-timedelta(days=1)).isoformat(), now.isoformat()),
             ).fetchone()
+            split_columns = (
+                ",settled_graded,settled_no_trade" if split_present else "")
             latest = conn.execute(
-                """SELECT checked_at,selected_streams,target_expired,
+                f"""SELECT checked_at,selected_streams,target_expired,
                           duplicate_forecasts,insufficient_training,
-                          stale_last_candle,short_history,issued_forecasts
+                          stale_last_candle,short_history,issued_forecasts,
+                          settled_forecasts{split_columns}
                    FROM perp_forward_cycle_diagnostics
                    ORDER BY checked_at DESC LIMIT 1"""
             ).fetchone()
@@ -725,6 +734,11 @@ def _cycle_diagnostics_progress(store, now: datetime) -> dict:
             "latest_stale_last_candle": int(latest["stale_last_candle"]),
             "latest_short_history": int(latest["short_history"]),
             "latest_issued_forecasts": int(latest["issued_forecasts"]),
+            "latest_settled_forecasts": int(latest["settled_forecasts"]),
+            "latest_settled_graded": (
+                int(latest["settled_graded"]) if split_present else None),
+            "latest_settled_no_trade": (
+                int(latest["settled_no_trade"]) if split_present else None),
             "read_only": True,
         }
     except Exception:  # noqa: BLE001 - optional read must not hide healthy cycles

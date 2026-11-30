@@ -384,6 +384,29 @@ def _ensure_lineage_features_column(conn, store) -> None:
         )
 
 
+def _ensure_diagnostics_settled_split_columns(conn, store) -> None:
+    """Idempotently add the graded / no-trade split to cycle diagnostics.
+
+    ``settled_forecasts`` counts settlement events, including zero-trade
+    targets that settle with no outcome (dYdX thin windows). The split
+    (tracking audit 2026-11-30, section 3.4) records how many of a
+    cycle's settlements were actually graded so the receipt's
+    "outcomes settled" can never silently include outcome-less rows.
+    Same additive pattern as the lineage features column: pre-change
+    rows keep the DEFAULT 0 split instead of a reconstructed one --
+    only cycles recorded after this change carry a measured split,
+    and graded + no_trade == settled_forecasts on those rows.
+    """
+    present = store.database.column_names(
+        conn, "perp_forward_cycle_diagnostics")
+    for column in ("settled_graded", "settled_no_trade"):
+        if column not in present:
+            conn.execute(
+                "ALTER TABLE perp_forward_cycle_diagnostics"
+                f" ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+            )
+
+
 class ForwardAccuracyMonitor:
     """Issue, settle and score immutable prospective research only."""
 
@@ -392,6 +415,9 @@ class ForwardAccuracyMonitor:
         self.market = market
         self.store = market.store
         self._read_only = read_only
+        # (graded, no_trade) split of the most recent _settle pass;
+        # _run_once copies it into the cycle diagnostics record.
+        self._last_settle_split: tuple[int, int] = (0, 0)
 
     def initialize(self) -> None:
         if self._read_only:
@@ -648,7 +674,9 @@ class ForwardAccuracyMonitor:
                     target_expired INTEGER NOT NULL,
                     duplicate_forecasts INTEGER NOT NULL,
                     issued_forecasts INTEGER NOT NULL,
-                    settled_forecasts INTEGER NOT NULL
+                    settled_forecasts INTEGER NOT NULL,
+                    settled_graded INTEGER NOT NULL DEFAULT 0,
+                    settled_no_trade INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS perp_forward_audit (
                     venue TEXT NOT NULL,
@@ -737,6 +765,7 @@ class ForwardAccuracyMonitor:
                 """
             )
             _ensure_lineage_features_column(conn, self.store)
+            _ensure_diagnostics_settled_split_columns(conn, self.store)
 
     def latest_diagnostics(self) -> dict | None:
         """Actual most recent issuance cycle, uncached and restart-safe."""
@@ -759,6 +788,7 @@ class ForwardAccuracyMonitor:
             "insufficient_causal_labels", "insufficient_training",
             "target_expired", "duplicate_forecasts",
             "issued_forecasts", "settled_forecasts",
+            "settled_graded", "settled_no_trade",
         )
         with self.store.connect() as conn:
             conn.execute(
@@ -767,8 +797,9 @@ class ForwardAccuracyMonitor:
                     short_history,stale_last_candle,invalid_data,
                     insufficient_causal_labels,insufficient_training,
                     target_expired,duplicate_forecasts,
-                    issued_forecasts,settled_forecasts)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    issued_forecasts,settled_forecasts,
+                    settled_graded,settled_no_trade)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT (slot_utc) DO UPDATE SET
                      checked_at=excluded.checked_at,
                      discovered_streams=excluded.discovered_streams,
@@ -781,7 +812,9 @@ class ForwardAccuracyMonitor:
                      target_expired=excluded.target_expired,
                      duplicate_forecasts=excluded.duplicate_forecasts,
                      issued_forecasts=excluded.issued_forecasts,
-                     settled_forecasts=excluded.settled_forecasts
+                     settled_forecasts=excluded.settled_forecasts,
+                     settled_graded=excluded.settled_graded,
+                     settled_no_trade=excluded.settled_no_trade
                    WHERE perp_forward_cycle_diagnostics.checked_at
                          <= excluded.checked_at""",
                 (slot, stamp.isoformat(), *(metrics[x] for x in columns)),
@@ -970,8 +1003,13 @@ class ForwardAccuracyMonitor:
                 "scope": "current adaptive policies; 14 days; aligned target groups",
                 "frozen_weights_improvement_proven": False}
 
-    def _settle_rows(self, now: datetime, pending) -> int:
-        updates: list[tuple[str, tuple]] = []
+    def _settle_rows(self, now: datetime, pending) -> tuple[int, int, int]:
+        """Apply settlement updates; return (resolved, graded, no_trade).
+
+        The split is counted from the updates that actually landed
+        (rowcount 1), so graded + no_trade == resolved by construction.
+        """
+        updates: list[tuple[str, tuple, bool]] = []
         for pred in pending:
             try:
                 observed = utc(datetime.fromisoformat(
@@ -1002,24 +1040,29 @@ class ForwardAccuracyMonitor:
                     updates.append((_NO_TRADE_SETTLE_SQL, (
                         now.isoformat(), value, pred["venue"], pred["contract"],
                         pred["quote"], pred["horizon_minutes"],
-                        pred["model_version"], pred["reference_opened_at"])))
+                        pred["model_version"], pred["reference_opened_at"]), True))
                     continue
                 label = int(value > previous)
                 updates.append((_GRADED_SETTLE_SQL, (
                     now.isoformat(), label, value, (p - label) ** 2,
                     (b - label) ** 2, pred["venue"], pred["contract"],
                     pred["quote"], pred["horizon_minutes"],
-                    pred["model_version"], pred["reference_opened_at"])))
+                    pred["model_version"], pred["reference_opened_at"]), False))
             except (ValueError, TypeError, ArithmeticError):
                 _LOG.warning("Prospective settlement skipped corrupt market row")
         # All grades on one connection (they each took their own, about 100
         # connections a cycle); each update is still guarded by settled_at.
-        resolved = 0
+        resolved = graded = no_trade = 0
         if updates:
             with self.store.connect() as conn:
-                for sql, params in updates:
-                    resolved += int(conn.execute(sql, params).rowcount == 1)
-        return resolved
+                for sql, params, is_no_trade in updates:
+                    landed = int(conn.execute(sql, params).rowcount == 1)
+                    resolved += landed
+                    if is_no_trade:
+                        no_trade += landed
+                    else:
+                        graded += landed
+        return resolved, graded, no_trade
 
     def _settle(self, now: datetime) -> int:
         # No-trade label withdrawal lives on the settlement path only: a
@@ -1061,7 +1104,9 @@ class ForwardAccuracyMonitor:
                     MAX_PENDING_SETTLEMENTS,
                 ),
             ).fetchall()
-        return self._settle_rows(now, pending)
+        resolved, graded, no_trade = self._settle_rows(now, pending)
+        self._last_settle_split = (graded, no_trade)
+        return resolved
 
     def reconcile_stale_settlements(
         self, now: datetime, *, limit: int = 200,
@@ -1112,7 +1157,8 @@ class ForwardAccuracyMonitor:
                     now.isoformat(), now.isoformat(), limit,
                 ),
             ).fetchall()
-        return self._settle_rows(now, pending)
+        resolved, _graded, _no_trade = self._settle_rows(now, pending)
+        return resolved
 
     def _mark(self) -> tuple[float, float, int]:
         clock = getattr(self, "_db_clock", None)
@@ -1167,7 +1213,7 @@ class ForwardAccuracyMonitor:
             "invalid_data": 0, "insufficient_causal_labels": 0,
             "insufficient_training": 0, "target_expired": 0,
             "duplicate_forecasts": 0, "issued_forecasts": 0,
-            "settled_forecasts": 0,
+            "settled_forecasts": 0, "settled_graded": 0, "settled_no_trade": 0,
             "regime_issued": 0, "regime_abstained": 0,
             "wild_issued": 0, "wild_abstained": 0,
             "regime2_issued": 0, "regime2_abstained": 0, "regime2_unavailable": 0,
@@ -1955,6 +2001,9 @@ class ForwardAccuracyMonitor:
             except Exception:  # noqa: BLE001 - background repair never blocks issuance
                 _LOG.exception("RivaL stale settlement reconciliation failed")
         metrics["settled_forecasts"] = settled
+        graded, no_trade = self._last_settle_split
+        metrics["settled_graded"] = graded
+        metrics["settled_no_trade"] = no_trade
         self._lap("settle", mark)
         clock = self._db_clock
         # Wall time per phase, then the PostgreSQL part of each (execute +

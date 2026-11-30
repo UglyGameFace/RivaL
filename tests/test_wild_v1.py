@@ -427,7 +427,7 @@ def test_promotion_qualifies_on_wild_subset(learning_store):
     """Route B on the issued subset: 168 winning targets, full quote
     coverage, after-cost proofs pass -> promoted_paper, and selected()
     serves it (continuity holds: same weights, same count)."""
-    now = datetime(2026, 10, 31, 16, tzinfo=UTC)
+    now = datetime(2026, 12, 20, 16, tzinfo=UTC)
     family = _seed_promotion(learning_store, now, family="regime_wild_v1")
     assert family == "regime_wild_v1"
     owner = FamilyPromotion(learning_store)

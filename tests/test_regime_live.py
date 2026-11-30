@@ -729,7 +729,7 @@ def test_promotion_qualifies_on_live_subset(learning_store):
     """Route B on the issued subset: 168 winning targets, full quote
     coverage, after-cost proofs pass -> promoted_paper, selected()
     serves it, and the receipt preserves the weights SHA."""
-    now = datetime(2026, 10, 31, 16, tzinfo=UTC)
+    now = datetime(2026, 12, 20, 16, tzinfo=UTC)
     # artifact_identity() reads the live checkpoint row, so the learner
     # must have fitted first; the seeded ledger rows then carry the
     # fitted weights SHA (shadow and quote rows must agree, as in prod).

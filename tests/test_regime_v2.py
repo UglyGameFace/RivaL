@@ -154,7 +154,7 @@ def _chop_frames(*, n_bars=2000):
     return out
 
 
-def _seed_regime2_promotion(store, now):
+def _seed_regime2_promotion(store, now, *, trained_through=None):
     """21 days x 8 targets of winning regime_v2 rows + matched quote
     rows, carrying the imported artifact's SHA -- the D14 pin filter
     only counts rows under the pinned fit. Same shape as the v1
@@ -165,7 +165,8 @@ def _seed_regime2_promotion(store, now):
     # Trained through the day BEFORE the evaluation: usable() requires
     # trained_through < now, so a doc trained after the evaluation
     # time would pin nothing and its rows would not count.
-    doc = _valid_regime2_doc(trained_through=now - timedelta(days=1))
+    doc = _valid_regime2_doc(
+        trained_through=trained_through or (now - timedelta(days=1)))
     assert model_set.import_document("file-1", json.dumps(doc).encode()) == 1
     sha = model_sha256(doc)
     market = PerpetualMarketStore(store)
@@ -904,8 +905,15 @@ def test_promotion_qualifies_on_regime2_subset(learning_store):
     """Route B on the issued subset: 168 winning targets, full quote
     coverage, after-cost proofs pass -> promoted_paper, and selected()
     serves it (exact pin holds: same weights SHA, same count)."""
-    now = datetime(2026, 10, 31, 16, tzinfo=UTC)
-    family = _seed_regime2_promotion(learning_store, now)
+    now = datetime(2026, 12, 20, 16, tzinfo=UTC)
+    # The seeded window sits after the venue quote recorder's start
+    # (2026-11-16) so every target is coverage-eligible, but the pinned
+    # doc's trained_through must stay before the REAL wall clock:
+    # artifact_identity() resolves the active doc at real now, and a
+    # doc trained after it is invisible there and the pin vetoes.
+    family = _seed_regime2_promotion(
+        learning_store, now,
+        trained_through=datetime(2026, 11, 29, 16, tzinfo=UTC))
     owner = FamilyPromotion(learning_store)
     kwargs = {"asset": "BTC", "venue": "hyperliquid", "contract": "BTC",
               "quote": "USDC", "horizon": 5}

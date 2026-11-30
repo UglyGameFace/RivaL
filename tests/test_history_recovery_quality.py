@@ -266,3 +266,65 @@ async def test_backfill_refuses_out_of_window_data_without_advancing(tmp_path):
     finally:
         await raw.aclose()
         store.close()
+
+
+def test_six_month_audit_covers_bybit_stream(tmp_path):
+    store = SQLiteHotStore(tmp_path / "bybit.sqlite")
+    market = PerpetualMarketStore(store)
+    quality = SixMonthQualityAudit(market)
+    begin = datetime(2026, 4, 28, 12, tzinfo=UTC)
+    try:
+        market.ingest(MarketBatch((), (
+            MarketCandle(
+                "bybit", "BTCUSDT", "USDT", 5, begin,
+                begin + timedelta(minutes=5, milliseconds=-1), AT,
+                100, 110, 95, 102, 1.5, -1,
+            ),
+            MarketCandle(
+                "bybit", "BTCUSDT", "USDT", 5, begin + timedelta(minutes=5),
+                begin + timedelta(minutes=10, milliseconds=-1), AT,
+                100, 110, 95, 102, 1.5, -1,
+            ),
+        ), 5, AT))
+        report = quality.audit_stream(venue="bybit", asset="BTC", now=AT)
+        assert report["contract"] == "BTCUSDT"
+        assert report["quote"] == "USDT"
+        assert report["valid_bars"] == 2
+        assert report["status"] == "gaps_or_anomalies"
+        latest = quality.latest(asset="BTC", venues=("bybit",))
+        assert latest[0]["venue"] == "bybit"
+        assert latest[0]["valid_bars"] == 2
+    finally:
+        store.close()
+
+
+def test_six_month_audit_accepts_every_default_collector_venue(tmp_path):
+    """The hourly audit iterates every collector provider; each one must
+    pass the audit's stream validation or the whole run dies on that
+    venue (the bybit registry drift that failed every audit run from
+    2026-11-30T18:50Z and froze the lighter/phemex audits with it)."""
+    from parlay_bot.perpetuals.collector import PerpetualMarketCollector
+
+    store = SQLiteHotStore(tmp_path / "venues.sqlite")
+    try:
+        collector = PerpetualMarketCollector(store=store)
+        quality = SixMonthQualityAudit(collector.market)
+        reports = quality.audit_asset(
+            asset="BTC", venues=tuple(collector.providers), now=AT,
+        )
+        assert {r["venue"] for r in reports} == set(collector.providers)
+        assert "bybit" in collector.providers
+    finally:
+        store.close()
+
+
+def test_six_month_audit_rejects_genuinely_invalid_stream(tmp_path):
+    store = SQLiteHotStore(tmp_path / "invalid.sqlite")
+    quality = SixMonthQualityAudit(PerpetualMarketStore(store))
+    try:
+        with pytest.raises(ValueError, match="invalid historical audit stream"):
+            quality.audit_stream(venue="notavenue", asset="BTC", now=AT)
+        with pytest.raises(ValueError, match="invalid historical audit stream"):
+            quality.audit_stream(venue="bybit", asset="DOGE", now=AT)
+    finally:
+        store.close()

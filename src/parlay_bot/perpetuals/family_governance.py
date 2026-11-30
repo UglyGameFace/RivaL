@@ -25,6 +25,37 @@ MIN_DAYS = 21
 MIN_TRADES = 50
 MIN_COVERAGE = .80
 LOOKBACK = timedelta(days=30)
+# Coverage-window alignment (owner-approved 2026-11-29, policy audit
+# decision 1): the family quote recorder produced its first EXIT_QUOTED
+# rows on 2026-11-16/17 depending on venue, so a target issued before its
+# venue's recorder start could never carry an executable quote. Such
+# targets are excluded from the coverage denominator and from the
+# after-cost proof's target set instead of being scored as coverage
+# failures. The 0.80 bar, the 90-second entry/exit graces and the $25
+# depth check are unchanged, and the paired-superiority / calibration
+# legs still score the full lookback. Values are the earliest issued_at
+# among each venue's EXIT_QUOTED-covered targets (the first issuance the
+# recorder demonstrably served), measured from the live
+# rival_family_quote_shadow / rival_model_shadow_forecasts tables on
+# 2026-11-29 and floored to the second, so no covered target is ever
+# excluded by the alignment. A venue absent from this map keeps the
+# full-lookback denominator (no alignment).
+QUOTE_RECORDER_START = {
+    "bitget": datetime(2026, 11, 16, 3, 35, 21, tzinfo=UTC),
+    "deribit": datetime(2026, 11, 16, 3, 35, 34, tzinfo=UTC),
+    "gate": datetime(2026, 11, 16, 3, 35, 29, tzinfo=UTC),
+    "hyperliquid": datetime(2026, 11, 16, 3, 35, 22, tzinfo=UTC),
+    "kucoin": datetime(2026, 11, 17, 7, 9, 47, tzinfo=UTC),
+    "lighter": datetime(2026, 11, 16, 3, 35, 26, tzinfo=UTC),
+    "okx": datetime(2026, 11, 16, 3, 35, 23, tzinfo=UTC),
+    "phemex": datetime(2026, 11, 17, 13, 40, 55, tzinfo=UTC),
+}
+
+
+def quote_recorder_start(venue):
+    """First moment a venue's targets could carry an executable quote,
+    or None when the venue has no recorded recorder start."""
+    return QUOTE_RECORDER_START.get(str(venue).lower())
 FRESH_FOR = timedelta(hours=48)
 # Bound one artifact's evaluation without silently removing later families.
 MAX_FORECASTS_PER_FAMILY = 24000
@@ -131,6 +162,7 @@ class FamilyPromotion:
 
     def evaluate(self, *, asset, venue, contract, quote, horizon, now=None):
         stamp=utc(now or datetime.now(UTC))
+        recorder_start=quote_recorder_start(venue)
         self.initialize()
         # The optional quote ledger may not have seen a venue book yet.
         # Research promotion still records a strict HELD decision.
@@ -305,6 +337,13 @@ class FamilyPromotion:
                 ins=("LONG" if values[1]>=.56 else "SHORT" if values[1]<=.44 else "CASH")
                 if cs=="CASH" and ins=="CASH":
                     continue
+                # Coverage-window alignment: a target issued before this
+                # venue's quote recorder existed could never be covered,
+                # so it leaves the quote accounting (coverage denominator
+                # and the after-cost proof) entirely. Its paired and
+                # calibration scores above are unaffected.
+                if recorder_start is not None and issued<recorder_start:
+                    continue
                 eligible+=1
                 if row["state"]!="EXIT_QUOTED":
                     continue
@@ -420,6 +459,8 @@ class FamilyPromotion:
                 "calibration_status":calibration["status"],
                 "eligible_quotes":eligible,"closed_quotes":covered,
                 "quote_coverage":coverage,"challenger_trades":trades,
+                "quote_window_start":(recorder_start.isoformat()
+                                      if recorder_start is not None else None),
                 "missing_quote_windows":max(0,eligible-covered),
                 "duplicate_target_rows":duplicate_target_rows,
                 "invalid_rows":invalid,"cost_proof":cost_proofs,

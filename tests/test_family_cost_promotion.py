@@ -62,7 +62,7 @@ def _seed(store, now, *, quote_count=168, gross=350.0, venue="hyperliquid", hori
 
 
 def test_source_exact_family_paper_promotion_demotes_and_expires(learning_store):
-    now=datetime(2026,10,31,16,tzinfo=UTC)
+    now=datetime(2026,12,20,16,tzinfo=UTC)
     family=_seed(learning_store,now)
     owner=FamilyPromotion(learning_store)
     kwargs={"asset":"BTC","venue":"hyperliquid","contract":"BTC",
@@ -99,8 +99,59 @@ def test_source_exact_family_paper_promotion_demotes_and_expires(learning_store)
     assert owner.selected(now=now,**kwargs) is None
 
 
+def test_pre_recorder_targets_leave_the_coverage_denominator(learning_store):
+    """Coverage-window alignment (policy audit decision 1): a target issued
+    before its venue's quote recorder existed could never be covered, so it
+    is excluded from the coverage denominator and the after-cost proof --
+    while the paired legs still score it."""
+    # Hyperliquid's recorder start is 2026-11-16T03:35:22Z. With
+    # now=2026-11-20 the seed's 21 days span Oct 28 - Nov 17: only the
+    # Nov 16/17 targets (2 days x 8) were issued after the start.
+    now=datetime(2026,11,20,16,tzinfo=UTC)
+    family=_seed(learning_store,now,quote_count=168)
+    owner=FamilyPromotion(learning_store)
+    result=owner.evaluate(
+        now=now,asset="BTC",venue="hyperliquid",contract="BTC",
+        quote="USDC",horizon=5,
+    )
+    evidence=result["families"][family]
+    # Paired/calibration evidence still covers the full lookback.
+    assert evidence["targets"]==168
+    assert evidence["days"]==21
+    # Quote accounting sees only the 16 post-start targets, all covered.
+    assert evidence["eligible_quotes"]==16
+    assert evidence["closed_quotes"]==16
+    assert evidence["quote_coverage"]==1.
+    assert evidence["missing_quote_windows"]==0
+    assert evidence["quote_window_start"]=="2026-11-16T03:35:22+00:00"
+    # The after-cost proof's target set is the same aligned set: its
+    # windows span only the 2 post-start days, so the leg stays unproven
+    # on days -- the 21-quote-day floor itself does not move.
+    assert evidence["cost_proof"]["severe"]["windows"]==16
+    assert evidence["cost_proof"]["severe"]["days"]==2
+    assert not evidence["cost_proof"]["severe"]["qualified"]
+    assert not evidence["qualified"]
+
+
+def test_unmapped_venue_keeps_the_full_lookback_denominator(learning_store):
+    """A venue with no recorded recorder start gets no alignment: every
+    eligible target stays in the coverage denominator."""
+    now=datetime(2026,11,20,16,tzinfo=UTC)
+    family=_seed(learning_store,now,quote_count=100,venue="dydx")
+    owner=FamilyPromotion(learning_store)
+    result=owner.evaluate(
+        now=now,asset="BTC",venue="dydx",contract="BTC",
+        quote="USDC",horizon=5,
+    )
+    evidence=result["families"][family]
+    assert evidence["eligible_quotes"]==168
+    assert evidence["closed_quotes"]==100
+    assert evidence["quote_coverage"]==100/168
+    assert evidence["quote_window_start"] is None
+
+
 def test_missing_quotes_or_partial_coverage_cannot_promote(learning_store):
-    now=datetime(2026,10,31,16,tzinfo=UTC)
+    now=datetime(2026,12,20,16,tzinfo=UTC)
     _seed(learning_store,now,quote_count=110)
     owner=FamilyPromotion(learning_store)
     result=owner.evaluate(
@@ -117,7 +168,7 @@ def test_missing_quotes_or_partial_coverage_cannot_promote(learning_store):
 
 
 def test_quote_observation_prices_incumbent_and_family_on_same_book(learning_store):
-    now=datetime(2026,10,31,16,tzinfo=UTC)
+    now=datetime(2026,12,20,16,tzinfo=UTC)
     market=PerpetualMarketStore(learning_store)
     ForwardAccuracyMonitor(market).initialize()
     observer=FamilyQuoteShadow(learning_store)
@@ -169,7 +220,7 @@ def test_quote_observation_prices_incumbent_and_family_on_same_book(learning_sto
 
 def test_overlapping_targets_cannot_manufacture_quote_coverage(learning_store):
     """Later forecasts of the same outcome are not 80 independent new fills."""
-    now = datetime(2026, 10, 31, 16, tzinfo=UTC)
+    now = datetime(2026, 12, 20, 16, tzinfo=UTC)
     family = _seed(learning_store, now, quote_count=120, horizon=15)
     with learning_store.connect() as conn:
         for index in range(80):

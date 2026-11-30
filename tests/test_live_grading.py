@@ -231,4 +231,9 @@ def test_candidates_block_names_blockers(store):
                                "evaluated": 1}
     by_id = {c["id"]: c for c in block["candidates"]}
     assert "G-D grader" in by_id["llm-mask-btc-trend"]["blocker"]
-    assert by_id["gen-book-all"]["blocker"] is None
+    # The killed candidate is decided: it leaves the active table for
+    # the stopped/archive record, grading detail intact (audit B2).
+    assert "gen-book-all" not in by_id
+    stopped = {c["id"]: c for c in block["stopped_candidates"]}
+    assert stopped["gen-book-all"]["blocker"] is None
+    assert stopped["gen-book-all"]["verdict"] == "KILL"

@@ -17,9 +17,11 @@ cross-exchange proxy). Everything comes from records RivaL already keeps:
   like.
 
 Venues where a model issues and is graded but the promotion check never
-runs (dYdX: no on-host bid/ask quote observer, so no scope there is ever
-selected for evaluation) are shown with their graded record and a plain
-NOT EVALUATED verdict — never silently absent, never dressed as a fail.
+runs are shown with their graded record and a plain NOT EVALUATED
+verdict — never silently absent, never dressed as a fail. dYdX is the
+standing case and is stronger than unevaluated: it is scoped research
+only (no executable-quote source exists there), so its verdict reads
+RESEARCH ONLY — never promotable.
 
 Nothing here can promote a model or place a trade.
 """
@@ -735,10 +737,12 @@ def _after_cost(report: dict) -> str:
 def _unevaluated_text(report: dict) -> str | None:
     """Venues that grade this model but never promotion-evaluate it.
 
-    dYdX is the standing case: it has no on-host bid/ask quote observer,
-    so no dYdX scope is ever selected for promotion evaluation and zero
-    promotion records exist for it. The record is real; the verdict is
-    NOT EVALUATED, which is not a fail and must not read as one.
+    dYdX is the standing case and is formally scoped out (owner-approved
+    2026-11-29, policy audit decision 2): no executable-quote source
+    exists for it, so no family there can ever meet the quote-coverage
+    leg and promotion is not offered — the verdict is RESEARCH ONLY,
+    never promotable. Other venues without a recorded evaluation keep
+    the plain NOT EVALUATED verdict, which is not a fail either.
     """
     horizon, h = _lead(report)
     venues = h.get("unevaluated") or []
@@ -746,17 +750,22 @@ def _unevaluated_text(report: dict) -> str | None:
         return None
     lines = []
     for u in venues:
-        reason = ("RivaL has no on-host bid/ask quote observer for dYdX, so "
-                  "the promotion check has never run there (0 promotion "
-                  "records) — its calls are graded, but no gate verdict "
-                  "exists." if u["venue"] == "dydx" else
-                  "No promotion evaluation is recorded for this scope, so "
-                  "no gate verdict exists for it.")
+        if u["venue"] == "dydx":
+            reason = ("RivaL has no executable-quote source for dYdX (no "
+                      "book adapter), so no family there can ever meet "
+                      "the quote-coverage leg; dYdX is scoped as research "
+                      "only — its calls are graded, but promotion is not "
+                      "offered there.")
+            verdict = "**Verdict: RESEARCH ONLY — never promotable.**"
+        else:
+            reason = ("No promotion evaluation is recorded for this scope, "
+                      "so no gate verdict exists for it.")
+            verdict = "**Verdict: NOT EVALUATED — that is not a fail.**"
         lines.append(
             f"**{venue_name(u['venue'])}** ({horizon_label(horizon, 'adjective')}, last {report['ledger_days']} days): "
             f"{u['n']:,} graded calls · right {_rate(u['right'], u['n'])} · "
             f"edge vs main {_pts(u['edge'])} (Brier pts)\n{reason} "
-            "**Verdict: NOT EVALUATED — that is not a fail.**")
+            f"{verdict}")
     return "\n".join(lines)
 
 

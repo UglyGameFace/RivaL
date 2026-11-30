@@ -279,3 +279,36 @@ def test_overlapping_targets_cannot_manufacture_quote_coverage(learning_store):
     assert candidate["quote_coverage"] == 120/168
     assert not candidate["cost_proof"]["severe"]["qualified"]
     assert not candidate["qualified"]
+
+
+def test_research_only_venue_can_never_promote_or_serve(learning_store):
+    """Policy audit decision 2 (owner-approved 2026-11-29): dYdX is
+    scoped research-only. Even a synthetic family that satisfies every
+    measured leg there is recorded with promotion_scope research_only,
+    is not qualified, is not selected, and selected() refuses to serve
+    it even from a directly-written promoted row."""
+    now = datetime(2026, 12, 20, 16, tzinfo=UTC)
+    family = _seed(learning_store, now, venue="dydx")
+    owner = FamilyPromotion(learning_store)
+    result = owner.evaluate(
+        now=now, asset="BTC", venue="dydx", contract="BTC",
+        quote="USDC", horizon=5)
+    assert result["status"] == "held"
+    assert result["selected_family"] is None
+    evidence = result["families"][family]
+    assert evidence["promotion_scope"] == "research_only"
+    assert evidence["qualified"] is False
+    # The legs are still measured and recorded honestly.
+    assert evidence["targets"] == 168
+    assert evidence["quote_coverage"] == 1.0
+    assert owner.selected(
+        now=now, asset="BTC", venue="dydx", contract="BTC",
+        quote="USDC", horizon=5) is None
+    # Even a directly-written promoted row cannot serve there.
+    with learning_store.connect() as conn:
+        conn.execute(
+            "UPDATE rival_family_promotion SET status='promoted_paper', "
+            "selected_family=? WHERE venue='dydx'", (family,))
+    assert owner.selected(
+        now=now, asset="BTC", venue="dydx", contract="BTC",
+        quote="USDC", horizon=5) is None

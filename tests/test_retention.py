@@ -117,6 +117,46 @@ def test_folded_shadow_rule_deletes_only_folded_settled_old_nonexempt(tmp_path):
         store.close()
 
 
+def test_score_hours_cap_deletes_only_buckets_older_than_45d(tmp_path):
+    """Rule 8 (owner-approved 2026-11-30): buckets and built marks older
+    than 45 days by hour go; younger stay. The cap runs last, so a
+    50-day folded raw row is still deleted by the folded rule in the
+    same pass (its bucket existed at the fold check) before its bucket
+    is capped away — the fold-proof ordering is the load-bearing part."""
+    store = SQLiteHotStore(tmp_path / "score-hours.sqlite")
+    try:
+        ShadowModelCompetition(store).initialize()
+        shadow_score_hours.initialize(store)
+        old50 = NOW - timedelta(days=50)
+        old46 = NOW - timedelta(days=46)
+        young44 = NOW - timedelta(days=44)
+        with store.connect() as conn:
+            _row(conn, "knn21_v1", issued=old50, ref=1)   # folded, >45d
+            _fold(conn, "knn21_v1", old50)                # bucket: capped after fold
+            _fold(conn, "knn21_v1", old46)                # bucket only: capped
+            _fold(conn, "knn21_v1", young44)              # bucket only: kept
+            for stamp in (old50, old46, young44):
+                conn.execute(
+                    "INSERT INTO rival_shadow_score_built VALUES (?,?,?)",
+                    ("okx", stamp.isoformat()[:13], stamp.isoformat()))
+        done = retention.run(store, now=NOW)
+        assert done["folded_shadow_calls"] == 1
+        assert done["older_than_45d:rival_shadow_score_hours"] == 2
+        assert done["older_than_45d:rival_shadow_score_built"] == 2
+        with store.connect() as conn:
+            kept = [r["hour"] for r in conn.execute(
+                "SELECT hour FROM rival_shadow_score_hours")]
+            kept_marks = [r["hour"] for r in conn.execute(
+                "SELECT hour FROM rival_shadow_score_built")]
+        assert kept == [young44.isoformat()[:13]]
+        assert kept_marks == [young44.isoformat()[:13]]
+        repeat = retention.run(store, now=NOW)
+        assert repeat["older_than_45d:rival_shadow_score_hours"] == 0
+        assert repeat["older_than_45d:rival_shadow_score_built"] == 0
+    finally:
+        store.close()
+
+
 def test_post_settlement_rules_hold_unresolved_rows(tmp_path):
     store = SQLiteHotStore(tmp_path / "post.sqlite")
     try:

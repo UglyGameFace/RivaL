@@ -156,6 +156,69 @@ def test_unmapped_venue_keeps_the_full_lookback_denominator(learning_store):
     assert evidence["quote_window_start"] is None
 
 
+def test_quote_reconciliation_breaks_down_the_eligible_denominator(learning_store):
+    """Tracking audit 2026-11-30 §3.1/§8.2: eligible_quotes counts
+    distinct settled forecast targets streamed from the shadow table
+    (left joined to the quote table), NOT quote-table rows -- on the
+    audited slot the recorded 1,041 was 977 EXIT_QUOTED + 26
+    MISSED_EXIT + 38 targets with no quote row at all, while the quote
+    table alone held only 1,003 rows in the recorder window. The
+    recorded evidence now carries the breakdown so the denominator
+    reproduces from the record itself."""
+    now=datetime(2026,12,20,16,tzinfo=UTC)
+    family=_seed(learning_store,now,quote_count=110)
+    # Ten of the quoted rows never got an exit observation.
+    with learning_store.connect() as conn:
+        conn.execute(
+            """UPDATE rival_family_quote_shadow SET state='MISSED_EXIT'
+               WHERE reference_opened_at IN (
+                   SELECT reference_opened_at FROM rival_family_quote_shadow
+                   ORDER BY reference_opened_at LIMIT 10)""",
+        )
+    owner=FamilyPromotion(learning_store)
+    result=owner.evaluate(
+        now=now,asset="BTC",venue="hyperliquid",contract="BTC",
+        quote="USDC",horizon=5,
+    )
+    evidence=result["families"][family]
+    assert evidence["eligible_quotes"]==168
+    assert evidence["closed_quotes"]==100
+    reconciliation=evidence["quote_reconciliation"]
+    assert reconciliation["forecast_source_table"]==(
+        "rival_model_shadow_forecasts")
+    assert reconciliation["quote_source_table"]==(
+        "rival_family_quote_shadow")
+    assert reconciliation["streamed_rows"]==168
+    assert reconciliation["eligible_by_quote_state"]=={
+        "EXIT_QUOTED":100,"MISSED_EXIT":10,"NO_QUOTE_ROW":58}
+    # The reconciliation identity: the breakdown IS the denominator.
+    assert sum(
+        reconciliation["eligible_by_quote_state"].values()
+    )==evidence["eligible_quotes"]
+    assert reconciliation["eligible_quotes"]==evidence["eligible_quotes"]
+    assert reconciliation["closed_quotes"]==evidence["closed_quotes"]
+    assert reconciliation["missing_quote_windows"]==68
+    assert evidence["missing_quote_windows"]==68
+
+
+def test_quote_reconciliation_full_coverage_has_no_missing_states(learning_store):
+    """A fully quoted family reconciles to a single EXIT_QUOTED line
+    and the gate's verdict is unchanged by the added evidence."""
+    now=datetime(2026,12,20,16,tzinfo=UTC)
+    family=_seed(learning_store,now)
+    owner=FamilyPromotion(learning_store)
+    result=owner.evaluate(
+        now=now,asset="BTC",venue="hyperliquid",contract="BTC",
+        quote="USDC",horizon=5,
+    )
+    evidence=result["families"][family]
+    assert evidence["quote_reconciliation"]["eligible_by_quote_state"]=={
+        "EXIT_QUOTED":168}
+    assert evidence["quote_reconciliation"]["streamed_rows"]==168
+    assert result["selected_family"]==family
+    assert result["status"]=="promoted_paper"
+
+
 def test_missing_quotes_or_partial_coverage_cannot_promote(learning_store):
     now=datetime(2026,12,20,16,tzinfo=UTC)
     _seed(learning_store,now,quote_count=110)

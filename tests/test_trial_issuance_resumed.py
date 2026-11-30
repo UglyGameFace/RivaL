@@ -7,8 +7,9 @@ Pins the resumed state at the shipped defaults:
     collection and the research loop's advancing stay on, as they were
     throughout;
 (ii) every issuance switch the stop turned off defaults ON again, and
-    the families retired BEFORE the stop (flow_v1-v3, liq_v1,
-    regime_v2 — each retired on its own graded record) stay OFF;
+    the families retired on their own graded records (flow_v1-v3,
+    liq_v1, regime_v2 before the stop; xmarket_v1 on 2026-11-30 under
+    the owner's waste-stop directive) stay OFF;
 (iii) a forecast cycle at the default issuance switches issues the live
     per-stream logistic AND shadow-family rows;
 (iv) settlement and grading of already-issued forecasts (incumbent and
@@ -65,7 +66,6 @@ def test_issuance_switches_default_to_issuing():
         "ISSUE_REGIME_V1_CHALLENGERS",
         "ISSUE_REGIME_WILD_V1_CHALLENGERS",
         "ISSUE_VOLCAL_V1_CHALLENGERS",
-        "ISSUE_XMARKET_V1_CHALLENGERS",
         "ISSUE_REGIME_LIVE_V1_CHALLENGERS",
         "ISSUE_REGIME_LIVE_FAST_V1_CHALLENGERS",
         "ISSUE_CROSS_V1_CHALLENGERS",
@@ -79,12 +79,15 @@ def test_issuance_switches_default_to_issuing():
 
 def test_retired_families_stay_off():
     # Retired on their own graded records before the 2026-11-19 stop;
-    # the resume does not revive them.
+    # the resume does not revive them. XMarket joined them on
+    # 2026-11-30 (owner's waste-stop directive, cleanup audit A5):
+    # fits frozen at 2026-11-13, 0 of 40 scopes qualified.
     for name in (
         "ISSUE_FLOW_CHALLENGERS",
         "ISSUE_FLOW_V3_CHALLENGERS",
         "ISSUE_LIQ_V1_CHALLENGERS",
         "ISSUE_REGIME_V2_CHALLENGERS",
+        "ISSUE_XMARKET_V1_CHALLENGERS",
     ):
         assert getattr(forward_audit, name) is False, name
 

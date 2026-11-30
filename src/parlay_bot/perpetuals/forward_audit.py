@@ -165,7 +165,14 @@ ISSUE_REGIME_V2_CHALLENGERS = False
 # RivaL-native from Obi-Stoned Kenobi's perp-engine ideas (his DM
 # permission, 2026-11-11); no weights or code copied from their engine.
 ISSUE_VOLCAL_V1_CHALLENGERS = True
-ISSUE_XMARKET_V1_CHALLENGERS = True
+# RETIRED 2026-11-30 on the owner's waste-stop directive (cleanup audit
+# A5): the imported fits are frozen on data trained through 2026-11-13
+# and 0 of 40 evaluated scopes ever qualified, so new shadow rows grade
+# a stale artifact, not a live trial. The switch is off, so no new
+# xmarket rows are issued; existing rows keep settling and grading, and
+# the fits, code and stored forecasts stay. Flip back only with a
+# retrained fit and a fresh owner decision.
+ISSUE_XMARKET_V1_CHALLENGERS = False
 # regime live-learning shadow issuance (spec
 # rival-regime-live-learning-spec-20261108, D8): each live family issues
 # its own learner's call as a shadow forecast only on trending cycles

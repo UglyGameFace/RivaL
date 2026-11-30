@@ -19,6 +19,32 @@ Recover authenticated, chronologically eligible XMarket history; maintain indepe
 ## Standing truth
 No qualified predictive improvement or promotion has been established. The current authenticated counts are in the checkpoint above. The live exchange model is the per-stream online logistic (`prospective-logistic-persistent-v3`); its probability comparator is historical UP frequency frozen at issuance. Prediction-market book screens use the exact market's issuance-time probability. Neither an exchange probability score nor a baseline-implied unit-payout diagnostic proves executable after-cost performance. Engineering completeness is not profitable performance, and neither 21 days of real time nor provider releases can be fabricated.
 
+## Standing registration aim (ratified 2026-11-29, policy audit decision 5)
+
+Where new registrations should aim, per the audit's flicker map —
+the places a real edge has repeatedly almost shown up in the graded
+record. In priority order:
+
+1. **Settlement mechanics** — edges in how contracts settle, not in
+   predicting direction (the late-window test is the working example:
+   near-determined states held 85.6% of the time on a 5–10bp lead
+   with 3 minutes left).
+2. **60-minute and longer horizons** — BTC 60m is the standing
+   flicker; 5m/15m directional space is saturated and measured dead.
+3. **Contract-type-separated designs** — Above/Dip barrier types
+   graded apart (ΔBrier −0.0196 / −0.0058 in the record), never
+   blended into a directional pool.
+4. **Extreme price bands** — the 0.90–0.97 band is the only positive
+   after-fee census in the record; calm regimes (91.5% vs 82.1%
+   baseline hit rate) are the regime split to test with it.
+
+And the negative rule: **stop registering pooled 5m/15m directional
+designs.** That family shape has been measured to death — the pooled
+gate read FAIL on every leg that matters and the designs were retired
+2026-11-29 (PR #822). A new registration that is a pooled 5m/15m
+directional design needs an owner decision recorded in its
+registration before it uses the fast-lane template at all.
+
 ## Milestones P0–P6
 - **P0 Production reliability — hardened, verdict pending.** Pool checkout fix #640. On 2026-11-20 the bot's own incident ledger proved a distinct saturation failure (pool arithmetic max_size=8, uncached full-window aggregations over multi-GB tables, hour-boundary job stacking); PRs #737–#740 bound, batch, de-stack, or stream each traced mechanism (details below). A 15-minute collection watchdog is live. Whether saturation is *gone* needs days of clean incident-ledger history — not yet claimable. Memory: #727 streaming shipped, but RIVAL-41 fired again on 2026-11-20 after it deployed, so the 7-day no-pressure bar's clock restarted (verdicts Nov 25 / ~Nov 27 below).
 - **P1 Authentic data recovery + 12 XMarket scopes — chain whole; scopes partial.** Collect→verify→join→split proven end to end by workflow run #103 (2026-11-19); the recorded metadata repair stamped 152 files, 7 already valid, 0 unfixable, and no admission rule was relaxed to get there. Step-8 inner fold accruing at 2/7 days. XMarket fits: 5 of 12 scopes (BTC 15m/60m, SOL 15m, XRP 15m/60m); 7 missing (BTC 5m, ETH 5m/15m/60m, SOL 5m/60m, XRP 5m — ETH has no fitted scope at any horizon); 0 after-cost qualified. Do not force the missing scopes; they fit when per-scope data clears the unchanged inner gate.

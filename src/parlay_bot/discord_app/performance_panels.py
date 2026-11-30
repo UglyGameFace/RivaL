@@ -54,7 +54,7 @@ def exchange_summary(reports, horizon):
     if model is None or baseline is None:
         return "Exchange baseline comparison unavailable", calls + "\nNo paired error score available."
     state = "ahead of" if model < baseline else "behind" if model > baseline else "level with"
-    return f"Main model: {state} the base-rate forecast", (
+    return f"Main model (baseline — unqualified): {state} the base-rate forecast", (
         calls + f"\nProbability error **{model:.3f}** vs **{baseline:.3f}** base-rate forecast; lower is better.")
 
 
@@ -237,7 +237,7 @@ def build(coin, horizon, reports, *, section, now, venues=()):
                 f"{int(part.get('scored', part.get('settled') or 0)):,} scored → "
                 f"{int(part.get('decided') or 0):,} decided")
         main_text += f"\n{main_after_cost_line(reports)}"
-        field("Main model · last 7 days", main_text, "exchange", "shadow")
+        field("Main model (baseline — unqualified) · last 7 days", main_text, "exchange", "shadow")
         field("XMarket activity · all timeframes", xmarket_summary(reports.get("xmarket"), horizon=horizon),
               "xmarket")
         rows = (reports.get("trials") or {}).get("rows", []) if isinstance(reports.get("trials"), dict) else []
@@ -278,7 +278,7 @@ def build(coin, horizon, reports, *, section, now, venues=()):
                   workbench_text(reports.get("workbench"), full=True),
                   "workbench")
     elif section == "accuracy":
-        embed.description = f"**{headline}.**\nMain model only · last 7 days."
+        embed.description = f"**{headline}.**\nMain model (baseline — unqualified) only · last 7 days."
         field("Measured performance",
               "\n".join(_exchange_score_lines(coin, horizon, reports)) or main,
               "exchange")
@@ -303,7 +303,7 @@ def build(coin, horizon, reports, *, section, now, venues=()):
         if kalshi.get("contracts") and k_model is not None and k_market is not None:
             state = "ahead of" if k_model < k_market else "behind" if k_model > k_market else "level with"
             field("Kalshi · last 7 days",
-                  f"Main model: {state} Kalshi's odds · error {k_model:.3f} vs "
+                  f"Main model (baseline — unqualified): {state} Kalshi's odds · error {k_model:.3f} vs "
                   f"{k_market:.3f} · {int(kalshi['contracts']):,} contracts\n"
                   "Approval is per series — per-series gate progress is under "
                   "Markets → Kalshi.", "polymarket")

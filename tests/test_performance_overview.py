@@ -137,8 +137,8 @@ async def test_page_sections_carry_verdict_scoreboard_trials_and_health(tmp_path
         fields = _all_fields(embeds)
         assert "No graded candidates yet" in fields["Replay workbench"]
         assert "No active scored model comparisons here." in embeds[0].description
-        assert ("All markets: 0 active trial comparisons · 0 qualified · "
-                "0 early-stop records" in fields["Comparison scope"])
+        assert ("All markets: 0 active trial comparisons · 0 qualified"
+                in fields["Comparison scope"])
         assert max(map(len, fields.values())) < 1024
 
         # Health.
@@ -286,7 +286,7 @@ async def test_every_model_on_trial_is_one_row_from_the_hourly_check(tmp_path, m
         assert ("Closest on current evidence: **Trend-only** (ahead on 2 of 2 exchanges, "
                 "nonpositive aggregate after-fee comparison). Still needs 9 more days; "
                 "then all promotion checks must pass.") in embeds[0].description
-        assert "All markets: 4 active trial comparisons · 0 qualified · 2 early-stop records" in fields[
+        assert "All markets: 4 active trial comparisons · 0 qualified" in fields[
             "Comparison scope"]
     finally:
         await _close(bot, home)

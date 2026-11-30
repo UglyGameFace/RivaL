@@ -469,7 +469,13 @@ def test_workbench_text_states():
     ]}
     text = workbench_text(record)
     assert "1 killed · 1 not measurable yet" in text
-    assert "2,100 graded" in text
+    # Audit B2: the killed candidate is decided, so it leaves the
+    # compact active table (its graded line goes with it) and is
+    # counted in the hidden note; the full view's Killed line is the
+    # stopped record and still names it.
+    assert "2,100 graded" not in text
+    assert "Book model · all book signals" not in text
+    assert "1 killed candidate(s) hidden from this active table" in text
     full = workbench_text(record, full=True)
     assert "Killed: Book model · all book signals." in full
     assert len(full) <= 1024

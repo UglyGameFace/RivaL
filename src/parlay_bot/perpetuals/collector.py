@@ -17,9 +17,11 @@ from parlay_bot.perpetuals.additional_venues import (
     DeribitMarketClient,
 )
 from parlay_bot.perpetuals.binance_venues import BinanceMarketClient
+from parlay_bot.perpetuals.bybit_venues import BybitMarketClient
 from parlay_bot.perpetuals.dydx import DydxMarketClient
 from parlay_bot.perpetuals.final_venues import LighterMarketClient, PhemexMarketClient
 from parlay_bot.perpetuals.fusion import utc
+from parlay_bot.perpetuals.geo_relay import GeoRelayPool
 from parlay_bot.perpetuals.hyperliquid import (
     HyperliquidMarketClient,
     MarketBatch,
@@ -121,6 +123,12 @@ class PerpetualMarketCollector:
         self.assets = assets
         self.interval_minutes = interval_minutes
         self.bars = bars
+        # Geo-blocked venues (Binance 451, Bybit 403 from this host's US
+        # egress) route through the operator's home relays when configured;
+        # GeoRelayPool.from_env() is None when unconfigured, in which case
+        # both clients keep their previous direct behaviour exactly.
+        relay = GeoRelayPool.from_env() if providers is None else None
+        self._relay = relay
         self.providers: dict[str, PublicPerpProvider] = (
             dict(providers) if providers is not None
             else {
@@ -131,14 +139,15 @@ class PerpetualMarketCollector:
                 "okx": OkxMarketClient(),
                 "kucoin": KucoinMarketClient(),
                 "deribit": DeribitMarketClient(),
-                "binance": BinanceMarketClient(),
+                "binance": BinanceMarketClient(relay=relay),
+                "bybit": BybitMarketClient(relay=relay),
                 "lighter": LighterMarketClient(),
                 "phemex": PhemexMarketClient(),
             }
         )
         if not self.providers or any(
             not key or key not in {"hyperliquid", "dydx", "bitget", "gate", "okx", "kucoin",
-                        "deribit", "binance", "lighter", "phemex"} for key in self.providers
+                        "deribit", "binance", "bybit", "lighter", "phemex"} for key in self.providers
         ):
             raise ValueError("unsupported public market provider")
         # Binance joined the default live sources when the owner reversed
@@ -279,3 +288,5 @@ class PerpetualMarketCollector:
     async def aclose(self) -> None:
         for provider in self.providers.values():
             await provider.aclose()
+        if self._relay is not None:
+            await self._relay.aclose()

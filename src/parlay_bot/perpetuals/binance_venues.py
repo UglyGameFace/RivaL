@@ -6,7 +6,10 @@ live candle store by a standing design decision, reversed by the owner on
 2026-11-30. Hosts in restricted locations receive HTTP 451 from this API;
 the collector's failure handling pauses the venue instead of retrying it
 every cycle, and the Binance Vision archive recovery keeps the stored
-history advancing meanwhile.
+history advancing meanwhile. When a geo relay is configured (see
+geo_relay.py) requests route through it and the venue collects normally;
+the venue pause is in-memory only, so a restart with a working relay
+resumes collection on the first cycle and no new pause is recorded.
 """
 from __future__ import annotations
 
@@ -19,6 +22,7 @@ from typing import Any
 
 import httpx
 
+from parlay_bot.perpetuals.geo_relay import GeoRelayPool, GeoRelayTransport
 from parlay_bot.perpetuals.hyperliquid import (
     MarketBatch,
     MarketCandle,
@@ -88,9 +92,20 @@ class BinanceMarketClient:
     # budget. Fail closed on refresh; never cache an unverified instrument.
     CONTRACT_TTL_SECONDS = 900.0
 
-    def __init__(self, client: httpx.AsyncClient | None = None) -> None:
+    def __init__(
+        self, client: httpx.AsyncClient | None = None,
+        *, relay: GeoRelayPool | None = None,
+    ) -> None:
         self._owned = client is None
-        self._client = client or httpx.AsyncClient(timeout=15, follow_redirects=False)
+        if client is not None:
+            self._client = client
+        elif relay is not None:
+            self._client = httpx.AsyncClient(
+                transport=GeoRelayTransport(relay),
+                timeout=15, follow_redirects=False, trust_env=False,
+            )
+        else:
+            self._client = httpx.AsyncClient(timeout=15, follow_redirects=False)
         self._verified_contracts: dict[str, float] = {}
 
     async def aclose(self) -> None:

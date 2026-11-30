@@ -17,17 +17,19 @@ SECTIONS = {
 # selector holds exactly the five sections above. Old keys keep resolving
 # (the Step 3 pattern — a stale menu lands on the consolidated answer,
 # never a dead section): "exchanges" was renamed Accuracy, and Full
-# evidence ("details") left the selector but stays reachable from its own
+# evidence ("details") left the selector but stayed reachable from its own
 # button on the Performance page. Menu untangle Phase 3: the Polymarket
-# section is now Contests (the market-relative screen: Polymarket + Kalshi).
-LEGACY_SECTIONS = {"exchanges": "accuracy", "details": "details",
+# section is now Contests (the market-relative screen: Polymarket + Kalshi),
+# and Full evidence was CUT — "details" now lands on Models, where its
+# facts (leaders, lab, workbench, stopped record) already live.
+LEGACY_SECTIONS = {"exchanges": "accuracy", "details": "models",
                    "polymarket": "contests"}
 
 
 def resolve_section(section):
     """The canonical section key for a current or legacy key, else None."""
     section = LEGACY_SECTIONS.get(section, section)
-    return section if section in SECTIONS or section == "details" else None
+    return section if section in SECTIONS else None
 
 
 def _number(value):
@@ -46,7 +48,7 @@ def exchange_summary(reports, horizon):
     model, baseline = _number(part.get("brier")), _number(part.get("baseline_brier"))
     if not 0 <= correct <= n or score_consistency_problems(part):
         return "Exchange counts need checking", "Counts are inconsistent; no accuracy shown."
-    calls = f"Right **{correct/n:.1%}** · {n:,} graded calls" if n >= 20 else \
+    calls = f"Right **{correct/n:.1%}** — {correct:,} of {n:,} graded calls" if n >= 20 else \
         f"{n:,} graded calls · too few to judge"
     if model is None or baseline is None:
         return "Exchange baseline comparison unavailable", calls + "\nNo paired error score available."
@@ -158,13 +160,14 @@ def activity_summary(reports, now):
     return "\n".join(lines)
 
 
-def build(coin, horizon, reports, *, section, now, venues=(), details_renderer):
-    # Reuse the authoritative detailed renderers and saved-copy annotations.
+def build(coin, horizon, reports, *, section, now, venues=()):
+    # Reuse the authoritative section renderers and saved-copy annotations.
     from parlay_bot.discord_app.home import (
         _add_field,
         _best_sections,
         _calibration_sections,
         _contest_text,
+        _exchange_score_lines,
         _health_text,
         _scoreboard_text,
         _trials_sections,
@@ -174,22 +177,6 @@ def build(coin, horizon, reports, *, section, now, venues=(), details_renderer):
     )
 
     section = LEGACY_SECTIONS.get(section, section)
-    if section == "details":
-        embeds = details_renderer(coin, horizon, reports, now=now, venues=venues)
-        record = reports.get("xmarket")
-        if isinstance(record, dict) and record.get("status") == "recorded":
-            # Menu untangle Phase 1: the XMarket block has ONE home (the
-            # Models view). Full evidence no longer repeats it; the trim
-            # loop below still guards the message size.
-            for prefix in ("🏆 Best model", "🧬 Model Lab", "🎲 Polymarket contest"):
-                if sum(len(e) for e in embeds) <= 5900:
-                    break
-                for e in embeds:
-                    for index, f in enumerate(e.fields):
-                        if f.name.startswith(prefix):
-                            e.remove_field(index)
-                            break
-        return embeds
     section = section if section in SECTIONS else "overview"
     label = ASSET_NAMES.get(coin, coin)
     headline, main = exchange_summary(reports, horizon)
@@ -223,7 +210,7 @@ def build(coin, horizon, reports, *, section, now, venues=(), details_renderer):
             hidden = int(board.get("cut_here") or 0) + int(board.get("stopped_here") or 0)
             if hidden:
                 text += (f"\n{hidden} retired or early-stopped design(s) not counted "
-                         "here — full record in Full evidence.")
+                         "here — the stopped record is listed on the Models view.")
         else:
             text = "Test model comparisons unavailable. Open Models to check again."
         field(f"Test models · {horizon}m", text, "trials")
@@ -283,11 +270,17 @@ def build(coin, horizon, reports, *, section, now, venues=(), details_renderer):
         if lab:
             field("Model Lab", lab, "best")
         if "workbench" in reports:
-            field("Replay workbench", workbench_text(reports.get("workbench")),
+            # The workbench's full per-candidate detail lives here now
+            # (Full evidence is cut): blocked candidates carry their own
+            # blocker and progress; overflow points at the Grading page.
+            field("Replay workbench",
+                  workbench_text(reports.get("workbench"), full=True),
                   "workbench")
     elif section == "accuracy":
         embed.description = f"**{headline}.**\nMain model only · last 7 days."
-        field("Measured performance", main, "exchange")
+        field("Measured performance",
+              "\n".join(_exchange_score_lines(coin, horizon, reports)) or main,
+              "exchange")
         confidence, conditions = _calibration_sections(reports)
         field("Confidence calibration", confidence, "calibration")
         if conditions:

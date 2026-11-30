@@ -769,3 +769,21 @@ async def test_unqualified_checkpoint_forecast_is_visible_and_never_pings(tmp_pa
         assert not channel.send.await_args_list
     finally:
         hot.close()
+
+
+def test_contract_call_card_has_a_fixed_field_skeleton():
+    # Menu untangle Phase 3: the card's fields exist in one fixed
+    # order whether or not the data behind them has arrived — a
+    # missing fact renders as a not-yet line, never a vanished field.
+    empty = live_polymarket_embed(None, None, asset="BTC", horizon=5)
+    assert [f.name for f in empty.fields] == [
+        "💰 Share prices now", "🎯 This contract", "🧠 RivaL's call",
+        "⚠️ Limits", "🏆 Is any model proven here?",
+        "📐 Price-formula check (locked)", "⏭️ Next contract",
+    ]
+    values = {f.name: f.value for f in empty.fields}
+    assert "not loaded yet" in values["🎯 This contract"]
+    assert "No call yet" in values["🧠 RivaL's call"]
+    assert "never trades" in values["⚠️ Limits"]
+    assert "No locked price-formula reading" in values["📐 Price-formula check (locked)"]
+    assert values["⏭️ Next contract"] == "Next contract not loaded yet."

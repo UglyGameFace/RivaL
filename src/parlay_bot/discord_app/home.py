@@ -103,7 +103,7 @@ EXPLAIN = {
     "quote": "Ask is about what you'd pay to buy; bid is about what you'd get to sell. Real orders can fill at a different price.",
     "practice": "Practice uses pretend money only. Buy if you think the price will rise, sell if you think it will fall. Pretend wins never count as real profit.",
     "results": "These are your own pretend trades. They never count toward the bot's prediction record.",
-    "performance": "One results surface, five views: Overview, Models, Polymarket, Accuracy and Health. Full evidence keeps the detailed tables.",
+    "performance": "One results surface, five views: Overview, Models, Contests, Accuracy and Health.",
     "help": "Crypto covers prediction markets and crypto exchanges. Sports covers sportsbook odds. DraftKings sports futures are sports bets, not crypto.",
     "advanced": "Detailed Research, Sports, Help, how much of each data service is being used, and exact-price alerts.",
     "feeds": "This screen moved: Bot Performance now shows whether price feeds and predictions are running.",
@@ -865,7 +865,7 @@ def _blocker_short(cand: dict) -> str | None:
         blocker = blocker.strip()
         if len(blocker) <= 72:
             return blocker
-        return "blocked — full reason in Full evidence"
+        return "blocked — full reason in the Replay workbench (Models view)"
     return None
 
 
@@ -1078,7 +1078,7 @@ def workbench_text(record: object, *, full: bool = False) -> str:
                 line += f" — {short}"
         lines.append(line)
     if len(candidates) > 6:
-        lines.append(f"+{len(candidates) - 6} more in Full evidence.")
+        lines.append(f"+{len(candidates) - 6} more — the full workbench is on the Models view.")
     return "\n".join(lines)
 
 
@@ -1132,8 +1132,7 @@ def _best_sections(reports: dict) -> tuple[str | None, str | None]:
             frozen = (f"its {testing} open designs are frozen"
                       if testing else "no designs are open")
             lab_text = (f"🧬 Model Lab: paused — issuance is off, so {frozen} and no new "
-                        f"evidence is accruing; {closed} closed so far.{lead} "
-                        f"Full record in Full evidence.\n{footnote}")
+                        f"evidence is accruing; {closed} closed so far.{lead}\n{footnote}")
         else:
             lab_text = (f"🧬 Model Lab: {testing} designs testing, {closed} closed so far, "
                         f"each loser replaced automatically.{lead}\n{footnote}")
@@ -1294,6 +1293,19 @@ def _scoreboard_text(coin: str, horizon: int, reports: dict, now: datetime, *,
 
     if polymarket_only:
         return headline, "\n".join(lines)
+    lines.extend(_exchange_score_lines(coin, horizon, reports))
+    return headline, "\n".join(lines)
+
+
+def _exchange_score_lines(coin: str, horizon: int, reports: dict) -> list[str]:
+    """The scoreboard's exchange segment: up/down calls, the counts
+    line, overdue warnings and the consistency alarm.
+
+    Split out of _scoreboard_text in Phase 3 so the Accuracy section
+    renders this segment on its own (Full evidence, which carried the
+    joined text, is cut) — the lines themselves are unchanged.
+    """
+    lines: list[str] = []
     exchange = reports.get("exchange")
     part = exchange.get("last_7d", {}).get(horizon) if isinstance(exchange, dict) else None
     if not isinstance(part, dict):
@@ -1328,7 +1340,7 @@ def _scoreboard_text(coin: str, horizon: int, reports: dict, now: datetime, *,
             lines.append("⚠️ **These numbers don't add up** (" + fit_embed_field_value(
                 "; ".join(problems), budget=300)
                          + "). Don't trust them until this is fixed.")
-    return headline, "\n".join(lines)
+    return lines
 
 
 def _trials_sections(reports: dict, *, full: bool = False) -> dict:
@@ -1343,10 +1355,9 @@ def _trials_sections(reports: dict, *, full: bool = False) -> dict:
     them exactly as the single-embed page did.
 
     The section board (full=False) lists live contenders only and counts
-    the retired/early-stopped rows it hides in one summary line; Full
-    evidence (full=True) shows every row and hides nothing — unless this
-    market has no live trial at all, when it shows the paused state
-    instead of parading a frozen record as a live board.
+    the retired/early-stopped rows it hides in one summary line; the
+    stopped record on the same view lists those rows. (full=True, the
+    retired Full-evidence mode, showed every row and hid nothing.)
     """
     from parlay_bot.discord_app import trial_board
 
@@ -1406,7 +1417,7 @@ def _trials_sections(reports: dict, *, full: bool = False) -> dict:
     # globally retired model. Distinguish live comparisons from those records.
     # The section board hides two kinds of dead rows — families cut on every
     # scope here and families whose issuance switch is off — and counts them
-    # in one summary line; Full evidence hides neither.
+    # in one summary line; the stopped record on this view lists them.
     hidden = (0 if full else int(board.get("cut_here") or 0)
               + int(board.get("stopped_here") or 0))
     all_markets = (f"-# All markets: {trials_n} active trial comparisons · "
@@ -1414,7 +1425,7 @@ def _trials_sections(reports: dict, *, full: bool = False) -> dict:
                    f"{int(board.get('stops') or 0)} early-stop records")
     if not rows:
         inactive = (f" {hidden} retired or early-stopped design(s) hidden from "
-                    "active trials — full record in Full evidence."
+                    "active trials — they're listed in the stopped record on this view."
                     if hidden else "")
         return {"name": "🧪 Test models here (0)",
                 "leader": "No active scored model comparisons here." + inactive,
@@ -1440,11 +1451,12 @@ def _trials_sections(reports: dict, *, full: bool = False) -> dict:
                    "Slow/steady/fast/rapid = learning speed, not accuracy.\n"
                    f"{all_markets}"
                    + (f"\n-# {hidden} retired or early-stopped design(s) hidden from "
-                      "this active table — full record in Full evidence."
+                      "this active table — they're listed in the stopped record "
+                      "on this view."
                       if hidden else ""))
     # The proving tier always reads the LIVE contenders (issuance on, not
-    # cut), in both section and Full modes: a frozen record is not proving,
-    # however complete the Full table below it looks.
+    # cut): a frozen record is not proving, however complete the stopped
+    # record below it looks.
     live = board.get("rows") or []
     contenders = [r for r in live if not r.passed]
     if contenders:
@@ -1660,130 +1672,6 @@ def _add_field(embed: discord.Embed, stale: dict, name: str, value: str,
         name = f"{name} · ⏳ OLD COPY"
         value = f"**⏳ Old copy from {when} ago, not live.**\n{value}"
     embed.add_field(name=name, value=fit_embed_field_value(value), inline=False)
-
-
-def performance_embeds(coin: str, horizon: int, reports: dict, *, now: datetime,
-                       venues: tuple[str, ...] = ()) -> list[discord.Embed]:
-    """Bot Performance as three embeds in one message.
-
-    1. The main model: verdict first, then the scoreboard (one fact per
-       line, label first), whether its confidence can be trusted, and where
-       it is right. 2. Test models: the stopped trial record (the live
-       table's one home is the Models view), the best model per timeframe,
-       the Model Lab and the full replay workbench. 3. Whether the bot is
-       running and learning (the contest table's one home is the
-       Polymarket view).
-
-    Built only from what the readers returned, so it is tested without
-    Discord or a database. A reader that failed shows as "couldn't load",
-    never as a zero. Only Discord-embed primitives are used (titles,
-    fields, bold, code blocks for tables).
-    """
-    headline, scoreboard = _scoreboard_text(coin, horizon, reports, now)
-    stale = reports.get("_stale") or {}
-
-    warning = ""
-    if stale:
-        when = _age_words(max(max(stale.values()), timedelta(minutes=1)))
-        warning = ("**⚠️ NOT ALL LIVE: sections marked ⏳ OLD COPY are the last good check "
-                   f"(up to {when} old). The database was busy; press Refresh in a "
-                   "minute for live numbers.**\n")
-    first = discord.Embed(
-        title=f"📊 {ASSET_NAMES.get(coin, coin)} · {horizon}-min · Bot performance",
-        description=(f"{warning}{headline}\n-# Every score uses predictions saved before the "
-                     "result was known. Does it make money? Not proven yet."),
-        color=discord.Color.orange() if stale else discord.Color.blurple(),
-    )
-    _add_field(first, stale, "🎯 Scoreboard (last 7 days)", scoreboard,
-               ("exchange", "polymarket"))
-    confidence, conditions = _calibration_sections(reports)
-    _add_field(first, stale, "🎚️ Can you trust its confidence?", confidence,
-               ("calibration",))
-    if conditions:
-        _add_field(first, stale, "📊 Where it's right", conditions, ("calibration",))
-
-    # Menu untangle Phase 1: every fact has ONE canonical home. The
-    # live trial table + proving tier live on the Models view and the
-    # contest table on the Polymarket view, so Full evidence no longer
-    # regenerates them. What stays here is what those views do NOT
-    # carry: the stopped trial record (rows whose issuance is off —
-    # the section board counts them but never lists them), the
-    # leaders/lab summaries and the full workbench detail.
-    from parlay_bot.discord_app import trial_board
-
-    trials = _trials_sections(reports, full=True)
-    asset = ASSET_NAMES.get(coin, coin)
-    board = reports.get("trials")
-    stopped_rows = []
-    if isinstance(board, dict) and not board.get("unavailable"):
-        live_families = {r.family for r in board.get("rows") or []}
-        stopped_rows = [r for r in board.get("all_rows") or []
-                        if r.family not in live_families]
-    if trials["count"]:
-        second_description = ("Live comparisons are on the Models view — "
-                              "one table, one home.")
-    elif trials["how_to_read"]:
-        # Empty or paused state (or an unavailable read): the leader
-        # line is the summary — it also lives on the Models view, and
-        # one summary line is all Full evidence repeats.
-        second_description = f"{trials['leader']}\n{trials['how_to_read']}"
-    else:
-        second_description = trials["leader"]
-    second = discord.Embed(
-        title=f"🧪 Test models — {asset} · {horizon}-min",
-        description=second_description,
-        color=(discord.Color.orange()
-               if any(s in stale for s in ("trials", "best")) else discord.Color.blurple()),
-    )
-    if stopped_rows:
-        _add_field(second, stale, "🧪 Stopped trial record",
-                   trial_board.table(stopped_rows) + trials["missing"],
-                   ("trials",))
-    leaders, lab = _best_sections(reports)
-    if leaders:
-        _add_field(second, stale, f"🏆 Best model per timeframe ({coin})", leaders,
-                   ("best",))
-    if lab:
-        _add_field(second, stale, "🧬 Model Lab", lab, ("best",))
-    if "workbench" in reports:
-        _add_field(second, stale, "🔁 Replay workbench",
-                   workbench_text(reports.get("workbench"), full=True),
-                   ("workbench",))
-
-    third = discord.Embed(
-        title="⚙️ Running and learning",
-        color=discord.Color.orange() if "benefit" in stale else discord.Color.blurple(),
-    )
-    _add_field(third, stale, "⚙️ Running and learning",
-               _health_text(coin, horizon, reports, now, venues),
-               ("benefit",))
-    third.timestamp = now
-    third.set_footer(text=f"{RESEARCH_FOOTER} · Per-model detail: Detailed Research")
-
-    embeds = [first, second, third]
-    # Discord caps a message's embeds at 6,000 characters combined: drop
-    # the optional sections, least important first, as the single-embed
-    # page did.
-    for embed, optional in ((second, "🔁 Replay workbench"),
-                            (second, f"🏆 Best model per timeframe ({coin})"),
-                            (second, "🧬 Model Lab")):
-        if sum(len(e) for e in embeds) <= 5900:
-            break
-        for index, f in enumerate(embed.fields):
-            if f.name.startswith(optional):
-                embed.remove_field(index)
-                break
-    return embeds
-
-
-def performance_embed(coin: str, horizon: int, reports: dict, *, now: datetime,
-                      venues: tuple[str, ...] = ()) -> discord.Embed:
-    """Bot Performance: verdict first, then three short sections and two tables.
-
-    Kept for callers that read the first embed only; the page itself sends
-    all three via :func:`performance_embeds`.
-    """
-    return performance_embeds(coin, horizon, reports, now=now, venues=venues)[0]
 
 
 def _cycle_coverage(market: object) -> dict | None:
@@ -2241,10 +2129,10 @@ class GuidedHome(discord.ui.View):
             if self.research_factory is not None:
                 self._add("Detailed Research", "research", 3, "🔬")
                 self._add("Track Next Predictions", "track-forward", 3, "🎯")
-            self._add("After-Cost Check", "proof", 4, "💸")
-            # Product pass PR-5: Full evidence left the view selector (the
-            # selector holds exactly five sections) but stays one tap away.
-            self._add("Full evidence", "full-evidence", 4, "📋")
+            # Menu untangle Phase 3: the After-Cost Check and Full
+            # evidence buttons are cut — the after-cost verdict is a
+            # permanent line on the Models view and every Full-evidence
+            # fact has its one home on a section now.
         elif p == "help":
             self._add("Markets", "crypto-desk", 0, "📈", True)
             self._add("Bot Performance", "performance", 0, "📊")
@@ -3065,15 +2953,14 @@ class GuidedHome(discord.ui.View):
         return reports
 
     async def render_embeds(self) -> list[discord.Embed]:
-        """One compact Performance view; full evidence remains an explicit choice."""
+        """The Performance page renders its one selected section."""
         if self.page != "performance":
             return [await self.render()]
         reports = await self._performance_reports()
         from parlay_bot.discord_app.performance_panels import build
 
         embeds = build(self.coin, self.horizon, reports, section=self.performance_section,
-                       now=datetime.now(UTC), venues=self.venues,
-                       details_renderer=performance_embeds)
+                       now=datetime.now(UTC), venues=self.venues)
         if self.note:
             embeds[0].add_field(name="What Happened",
                                 value=fit_embed_field_value(self.note, budget=1000),
@@ -3626,9 +3513,9 @@ class GuidedHome(discord.ui.View):
             }[action]
             self.navigate("live" if self.live_source is not None else "crypto-desk")
         elif action == "full-evidence":
-            # Product pass PR-5: the detailed tables behind their own
-            # Performance-page button (no longer a selector entry).
-            self.performance_section = "details"
+            # Menu untangle Phase 3: Full evidence is cut — a stale
+            # menu's button lands on Models, where its facts live now.
+            self.performance_section = "models"
             self.navigate("performance")
         elif action in ("home", "discover", "sports", "crypto", "crypto-desk", "hunt", "live", "practice",
                         "results", "performance", "help", "advanced", "feeds", "trust"):
@@ -4131,7 +4018,7 @@ class _StaleGuidedMenuBase(discord.ui.View):
             home.live_source = market
             home.navigate("crypto-desk")
         elif action == "full-evidence":
-            home.performance_section = "details"
+            home.performance_section = "models"
             home.navigate("performance")
         elif action in _STALE_SAFE_PAGES:
             home.navigate(_STALE_SAFE_PAGES[action])

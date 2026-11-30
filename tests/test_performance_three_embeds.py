@@ -1,8 +1,12 @@
-"""Bot Performance as three embeds: every number from the old card, reorganized.
+"""Bot Performance sections: every number from the old card, carried.
 
 Fixture numbers mirror the owner's Nov 11 screenshot (BTC 5-min) so the
-test proves the new layout carries the same data — they are test data, not
-production values: the page still computes everything from its readers.
+tests prove the section layout carries the same data — they are test
+data, not production values: the page still computes everything from
+its readers. (This file began as the three-embed Full-evidence suite;
+Phase 3 cut Full evidence, so the carriage guarantee now runs over the
+five section builds. The fixtures stay here because the panel suites
+import them.)
 """
 from __future__ import annotations
 
@@ -10,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from parlay_bot.discord_app import home as home_module
+from parlay_bot.discord_app.performance_panels import build as _section_build
 from parlay_bot.discord_app.trial_board import TrialRow
 from tests.test_performance_overview import (
     _all_fields,
@@ -123,151 +127,99 @@ def _reports():
     }
 
 
-def _embeds():
-    return home_module.performance_embeds("BTC", 5, _reports(), now=NOW,
-                                          venues=("hyperliquid",))
+def _sections(**changes):
+    reports = {**_reports(), **changes}
+    return {section: _section_build("BTC", 5, reports, section=section,
+                                    now=NOW, venues=("hyperliquid",))
+            for section in ("overview", "models", "contests", "accuracy", "health")}
 
 
-def test_three_embeds_carry_every_number_from_the_old_card():
-    # Menu untangle Phase 1: Full evidence no longer regenerates the
-    # trial table or the contest table — each has ONE home (Models /
-    # Polymarket views). What Full evidence still carries: the main
-    # model's numbers, the leaders/lab summaries, the stopped trial
-    # record and the health text.
-    embeds = _embeds()
-    assert len(embeds) == 3
-    assert embeds[0].title == "📊 Bitcoin · 5-min · Bot performance"
-    assert embeds[1].title == "🧪 Test models — Bitcoin · 5-min"
-    assert embeds[2].title == "⚙️ Running and learning"
-    assert "Research only" in embeds[2].footer.text
-    assert "Per-model detail: Detailed Research" in embeds[2].footer.text
-    fields = _all_fields(embeds)
+def _all_text(sections):
+    return "\n".join(str(e.to_dict()) for embeds in sections.values() for e in embeds)
 
-    # Embed 1: verdict first, then one fact per line, label first.
-    assert embeds[0].description.startswith(
-        "**No edge yet: Polymarket's odds are still more accurate.**")
-    assert "predictions saved before the result was known" in embeds[0].description
-    assert "Does it make money? Not proven yet" in embeds[0].description
-    score = fields["🎯 Scoreboard (last 7 days)"]
-    assert "🎯 **vs Polymarket odds — behind**" in score
-    assert "Error 0.233 vs 0.231 · 2,001 contracts" in score
-    assert "3,408 past contracts studied (history, not live predictions)" in score
-    assert "🗄️ **6-year model vs odds — behind**" in score
-    assert "0.250 vs 0.230 · 1,938 contracts" in score
-    assert "Its bets won 344/1023, -12.1¢ per $1 after fees" in score
-    assert "📈 **Up/down calls** — right **53.0%**" in score
-    assert "(8,820 of 16,646) · vs a coin flip: behind (0.251 vs 0.250)" in score
-    assert "16,912 of 16,921 predictions checked · 9 exchanges · main model only" in score
-    confidence = fields["🎚️ Can you trust its confidence?"]
-    assert confidence.startswith(
-        "⚠️ **Overconfident:** it says 55% on average but is right only 53%.")
+
+def test_sections_carry_every_number_from_the_old_card():
+    # Phase 3: Full evidence is cut; the carriage guarantee now runs
+    # over the five sections. Every number the old card showed must
+    # appear on exactly the surfaces the dedup suite pins down.
+    sections = _sections()
+    text = _all_text(sections)
+    # Scoreboard (Overview): market-relative verdicts and counts.
+    for needle in ("0.233 vs 0.231", "2,001 contracts",
+                   "3,408 past contracts studied", "0.250 vs 0.230",
+                   "344/1023", "53.0%", "8,820 of 16,646 graded calls"):
+        assert needle in text, needle
+    # Calibration bands + conditions (Accuracy).
     for calls in ("8,977", "5,427", "1,750", "492"):
-        assert calls in confidence
-    conditions = fields["📊 Where it's right"]
+        assert calls in text
     for row in ("Quiet", "Normal", "Turbulent", "67.0%", "+19.2", "206"):
-        assert row in conditions
-    assert "Best in **turbulent** markets" in conditions
-
-    # Embed 2: NO trial table and NO proving tier — the live table's
-    # one home is the Models view. With no stopped rows in this
-    # fixture there is no stopped record either; the description
-    # points at the table's home.
-    assert "🧪 Test models here (8)" not in fields
-    assert "How to read this table" not in fields
-    assert "🔬 Proving — not qualified" not in fields
-    assert "🧪 Stopped trial record" not in fields
-    assert embeds[1].description == ("Live comparisons are on the Models view — "
-                                     "one table, one home.")
-    best = fields["🏆 Best model per timeframe (BTC)"]
-    assert "**5m** · **Trend learn** +7.1 edge · 140 results over 3 days, not proven yet" in best
-    assert "**15m** · **6-year** +8.0 edge · 696 results over 8 days, not proven yet" in best
-    assert "**60m** · **6-year** +23.4 edge · 171 results over 8 days, not proven yet" in best
-    lab = fields["🧬 Model Lab"]
-    # Lab issuance is on at the defaults (trials resumed 2026-11-25,
-    # reversing the PR #704 stop): the field states the designs are
-    # testing and losers are replaced, not frozen.
-    assert "12 designs testing" in lab
-    assert "each loser replaced automatically" in lab
-    assert "0 closed so far" in lab
-    assert "paused — issuance is off" not in lab
-    assert "Leading so far (all coins):" in lab
-    assert "Frozen record" not in lab
-    assert "**Design unavailable** on 15-min (early, not proven)" in lab
-    assert "Lab 2e87c2" not in lab
-
-    # Embed 3: health only — the contest table's one home is the
-    # Polymarket view.
-    assert "🎲 Polymarket contest" not in fields
-    health = fields["⚙️ Running and learning"]
-    assert "✅ grading/review just now" in health and "✅ predictions just now" in health
-    assert "✅ 1/1 exchanges live" in health
-    assert "⚠️ 279/288 cycles in 24h, 458 predictions skipped (ran late)" in health
-    assert ("**Baseline skill:** has not passed the base-rate and coin-flip checks "
-            "(3,263 results over 12 days)") in health
+        assert row in text
+    # Leaders + lab (Models).
+    assert "**5m** · **Trend learn** +7.1 edge · 140 results over 3 days, not proven yet" in text
+    assert "**15m** · **6-year** +8.0 edge · 696 results over 8 days, not proven yet" in text
+    assert "**60m** · **6-year** +23.4 edge · 171 results over 8 days, not proven yet" in text
+    assert "12 designs testing" in text and "0 closed so far" in text
+    assert "Lab 2e87c2" not in text
+    # Contest table (Contests).
+    assert "Pooled 5ee9" in _all_text({"c": sections["contests"]})
+    # Health.
+    assert "279/288 cycles in 24h" in text
+    assert "3,263 results over 12 days" in text
 
 
-def test_three_embeds_fit_discord_limits_with_no_mid_word_cut():
-    embeds = _embeds()
-    for embed in embeds:
-        assert len(embed) <= 6000
-        for field in embed.fields:
-            assert len(field.value) <= 1024
-            assert "…" not in field.value   # nothing was truncated to fit
-            for line in field.value.splitlines():
-                if line.startswith(("```", "Model", "It said", "Market")):
-                    assert len(line) <= 38
-    assert sum(len(e) for e in embeds) <= 5900
-    # Tables stay one line per model on a phone.
-    for embed in embeds:
-        for field in embed.fields:
-            for block in field.value.split("```")[1::2]:
-                assert max(len(line) for line in block.splitlines()) <= 35
+def test_section_embeds_fit_discord_limits_with_no_mid_word_cut():
+    for embeds in _sections().values():
+        for embed in embeds:
+            assert len(embed) <= 6000
+            for field in embed.fields:
+                assert len(field.value) <= 1024
+                assert "…" not in field.value   # nothing was truncated to fit
+                for block in field.value.split("```")[1::2]:
+                    assert max(len(line) for line in block.splitlines()) <= 35
 
 
-def test_a_stale_trials_read_marks_only_the_trials_embed():
+def test_a_stale_trials_read_marks_only_the_trials_fields():
     reports = _reports()
-    # One stopped row (issuance off, so absent from the live board):
-    # Full evidence's stopped record is the trials-sourced field now.
     stopped = _row("Stopped one", 2, 90, -.001, calls=90, right=40,
                    family="stopped_family")
     reports["trials"] = {**reports["trials"],
                          "all_rows": [*reports["trials"]["rows"], stopped]}
     reports["_stale"] = {"trials": timedelta(minutes=30)}
-    embeds = home_module.performance_embeds("BTC", 5, reports, now=NOW,
-                                            venues=("hyperliquid",))
-    assert embeds[0].description.startswith("**⚠️ NOT ALL LIVE")
-    assert not any(f.name.endswith("⏳ OLD COPY") for f in embeds[0].fields)
-    trials_field = next(f for f in embeds[1].fields
-                        if f.name.startswith("🧪 Stopped trial record"))
-    assert trials_field.name.endswith("⏳ OLD COPY")
-    assert trials_field.value.startswith("**⏳ Old copy from 30 min ago, not live.**")
-    assert "Stopped one" in trials_field.value
-    # The live rows are NOT repeated here — their one home is Models.
-    assert "Nearest-21" not in trials_field.value
-    assert not any(f.name.endswith("OLD COPY") for f in embeds[2].fields)
+    models = _section_build("BTC", 5, reports, section="models", now=NOW,
+                            venues=("hyperliquid",))
+    stopped_field = next(f for f in models[0].fields
+                         if f.name.startswith("🧪 Stopped trial record"))
+    assert stopped_field.name.endswith("⏳ OLD COPY")
+    assert stopped_field.value.startswith("**⏳ Old copy from 30 min ago, not live.**")
+    assert "Stopped one" in stopped_field.value
+    overview = _section_build("BTC", 5, reports, section="overview", now=NOW,
+                              venues=("hyperliquid",))
+    # Only trials-sourced fields carry the mark there — the exchange
+    # scoreboard (a different reader) stays unmarked.
+    assert not any(f.name.endswith("OLD COPY") for f in overview[0].fields
+                   if "Exchange model" in f.name)
 
 
-def test_no_contest_means_the_third_embed_is_just_health():
+def test_health_section_renders_without_a_contest():
     reports = _reports()
     del reports["contest"]
-    embeds = home_module.performance_embeds("BTC", 5, reports, now=NOW,
-                                            venues=("hyperliquid",))
-    assert embeds[2].title == "⚙️ Running and learning"
-    assert "🎲 Polymarket contest" not in _all_fields(embeds)
-    assert "⚙️ Running and learning" in _all_fields(embeds)
+    health = _section_build("BTC", 5, reports, section="health", now=NOW,
+                            venues=("hyperliquid",))
+    fields = _all_fields(health)
+    assert "Running and baseline checks" in fields
+    assert "🎲 Polymarket contest" not in fields
 
 
 @pytest.mark.asyncio
-async def test_render_embeds_sends_three_embeds_for_the_performance_page(
+async def test_render_embeds_sends_one_embed_for_the_performance_page(
         tmp_path, monkeypatch):
     bot, home = _make_home(tmp_path, section="details")
     _patch_live_reads(monkeypatch)
     try:
         embeds = await home.render_embeds()
-        assert len(embeds) == 3
-        assert embeds[0].title == "📊 Bitcoin · 5-min · Bot performance"
-        assert "🎯 Scoreboard (last 7 days)" in _all_fields(embeds)
-        assert "⚙️ Running and learning" in _all_fields(embeds)
+        # A stale "details" section lands on Models (Full evidence cut).
+        assert len(embeds) == 1
+        assert embeds[0].title.endswith("Models")
     finally:
         await _close(bot, home)
 
@@ -284,7 +236,7 @@ async def test_render_embeds_still_sends_one_embed_for_other_pages(tmp_path, mon
         await _close(bot, home)
 
 
-def test_full_performance_card_uses_the_saved_lab_design_name(monkeypatch):
+def test_models_card_uses_the_saved_lab_design_name(monkeypatch):
     from parlay_bot.perpetuals import model_lab
 
     family = model_lab.family_of(model_lab.SEEDS[0], 15)
@@ -292,7 +244,8 @@ def test_full_performance_card_uses_the_saved_lab_design_name(monkeypatch):
         family: model_lab.canonical(model_lab.SEEDS[0], 15)})
     reports = _reports()
     reports["best"]["lab"]["15"]["best"]["family"] = family
-    embeds = home_module.performance_embeds("BTC", 5, reports, now=NOW, venues=("hyperliquid",))
-    lab = _all_fields(embeds)["🧬 Model Lab"]
+    embeds = _section_build("BTC", 5, reports, section="models", now=NOW,
+                            venues=("hyperliquid",))
+    lab = _all_fields(embeds)["Model Lab"]
     assert "**Price+vol+volume+RSI/MACD · steady** on 15-min" in lab
     assert "Lab " + family.rsplit("_", 1)[-1][:6] not in lab

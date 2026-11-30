@@ -254,16 +254,12 @@ def live_polymarket_embed(
                    board.quote_unavailable_reason if board else None)),
         inline=False,
     )
+    # Menu untangle Phase 3: the Contract Call card has a FIXED field
+    # skeleton in a fixed order — Share prices · This contract ·
+    # RivaL's call · Limits · proven-here · price-formula · Next
+    # contract. A missing fact renders as an explicit not-yet line,
+    # never a vanished field, so the card's shape never changes.
     if current is not None:
-        if not valid:
-            target = current.opens + timedelta(minutes=horizon * .2)
-            embed.add_field(name="⏳ When the call comes", value=(
-                f"<t:{int(target.timestamp())}:R>, if live prices are fresh then. "
-                "A missed moment shows as no call, never a guess."
-                if datetime.now(UTC) <= target + timedelta(seconds=20) else
-                "This contract got no call (live prices weren't verified in time). "
-                "The next contract gets its own try."
-            ), inline=False)
         source = (quote.resolution_source or "").lower() if quote is not None else ""
         settles = ("Chainlink's price" if "chain.link" in source
                    else "Binance's spot price (not a futures candle)" if "binance.com" in source
@@ -277,8 +273,10 @@ def live_polymarket_embed(
                    f"Price to beat: {beat}\nSettles on {settles}."),
             inline=False,
         )
-    # Product pass PR-3 (2026-11-20): the call itself is the answer, so
-    # it sits above the "Is any model proven here?" league explainer.
+    else:
+        embed.add_field(name="🎯 This contract",
+                        value="Contract not loaded yet — press Refresh.",
+                        inline=False)
     if valid:
         label = ("🧠 RivaL's call (test model, not proven)" if outranked
                  else "🧠 RivaL's call" if snapshot.kind == "model"
@@ -292,6 +290,23 @@ def live_polymarket_embed(
         embed.add_field(name="⚠️ Limits", value=snapshot.risk, inline=False)
         if ai_status:
             embed.add_field(name="AI update", value=ai_status, inline=False)
+    else:
+        if current is not None:
+            target = current.opens + timedelta(minutes=horizon * .2)
+            call_value = (
+                f"No call yet — it comes <t:{int(target.timestamp())}:R>, if live "
+                "prices are fresh then. A missed moment shows as no call, "
+                "never a guess."
+                if datetime.now(UTC) <= target + timedelta(seconds=20) else
+                "This contract got no call (live prices weren't verified in "
+                "time). The next contract gets its own try."
+            )
+        else:
+            call_value = "No call yet — the contract hasn't loaded."
+        embed.add_field(name="🧠 RivaL's call", value=call_value, inline=False)
+        embed.add_field(name="⚠️ Limits", value=(
+            "No call, so nothing to act on. RivaL never trades — every "
+            "call here is research only."), inline=False)
     embed.add_field(name="🏆 Is any model proven here?",
                     value=league_text(league, asset=asset, horizon=horizon), inline=False)
     if formula is not None and current is not None and formula.get("slug") == current.slug:
@@ -305,6 +320,10 @@ def live_polymarket_embed(
             f"{formula.get('payoff', 'An approximation')}; price to beat from "
             f"{formula.get('strike_source', 'an unverified source')}. Testing only, not proven."
         ), inline=False)
+    else:
+        embed.add_field(name="📐 Price-formula check (locked)", value=(
+            "No locked price-formula reading for this contract yet."),
+            inline=False)
     if board is not None and board.next_window is not None:
         next_window = board.next_window
         pending = (
@@ -318,6 +337,9 @@ def live_polymarket_embed(
             f"<t:{int(next_window.opens.timestamp())}:R>\n"
             + pending + " This contract's current call is never reused."
         ), inline=False)
+    else:
+        embed.add_field(name="⏭️ Next contract",
+                        value="Next contract not loaded yet.", inline=False)
     embed.set_footer(text="Research only. No real trades. · Live prices · RivaL's first call is locked")
     return embed
 

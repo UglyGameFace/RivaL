@@ -415,7 +415,8 @@ def test_switch_off_families_leave_the_board_but_stay_in_the_full_record(tmp_pat
         assert "Naive Bayes" not in section["table"]
         assert "Trend-only" not in section["table"]
         assert ("2 retired or early-stopped design(s) hidden from this "
-                "active table — full record in Full evidence."
+                "active table — they're listed in the stopped record "
+                "on this view."
                 in section["how_to_read"])
         assert "1 active trial comparisons" in section["how_to_read"]
 
@@ -460,7 +461,7 @@ def test_board_with_no_live_contenders_says_so_and_counts_the_hidden(tmp_path, m
         assert section["leader"].startswith(
             "No active scored model comparisons here.")
         assert ("2 retired or early-stopped design(s) hidden from active "
-                "trials — full record in Full evidence."
+                "trials — they're listed in the stopped record on this view."
                 in section["leader"])
 
         full = _trials_sections({"trials": board}, full=True)

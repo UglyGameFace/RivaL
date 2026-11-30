@@ -391,7 +391,10 @@ async def test_menus_reach_what_the_removed_commands_did(tmp_path):
         assert "Manual Price Target" in _labels(home)
         home.navigate("performance")
         home._buttons()
-        assert "After-Cost Check" in _labels(home)
+        # Phase 3 cut the After-Cost Check button (the verdict is a
+        # permanent Models line now); a stale menu's tap still lands
+        # on the handler's truthful note, exercised just below.
+        assert "After-Cost Check" not in _labels(home)
         await home.act(i, "proof")
         assert shadow.report.call_count == 1
         assert "NOT_PROVEN" in home.note and "NOT PROVEN" in home.note

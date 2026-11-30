@@ -189,7 +189,7 @@ async def test_dashboard_shows_polymarket_outcomes_without_market_choice(tmp_pat
     home = _home(bot)
     try:
         home.navigate("performance")
-        home.performance_section = "details"
+        home.performance_section = "overview"
         assert home.live_source is None
         home._buttons()
         assert all(x.custom_id != "rival:guided:market" for x in home.children)
@@ -201,18 +201,19 @@ async def test_dashboard_shows_polymarket_outcomes_without_market_choice(tmp_pat
             "market_baseline_brier": None,
         }
         embeds = await home.render_embeds()
-        fields = {x.name: x.value for e in embeds for x in e.fields}
-        score = fields["🎯 Scoreboard (last 7 days)"]
-        assert "99 past contracts studied" in score
-        assert "0 contracts so far, too few" in score
         assert embeds[0].description.startswith(
             "**Too early to compare with Polymarket's odds.**")
         assert "Choose a market" not in str([e.to_dict() for e in embeds])
-        # Scoreboard + confidence on embed 1, health on embed 3; the trials
-        # are a description on embed 2 now, not a field.
-        assert len(fields) == 3
+        # Phase 3: the scoreboard's one home is the Contests section.
+        home.performance_section = "contests"
+        embeds = await home.render_embeds()
+        fields = {x.name: x.value for e in embeds for x in e.fields}
+        score = fields["Against the market's own odds"]
+        assert "99 past contracts studied" in score
+        assert "0 contracts so far, too few" in score
 
         home.polymarket_status = None
+        home.performance_section = "overview"
         offline = await home.render_embeds()
         assert "Couldn't load the Polymarket scores right now" in str(
             [e.to_dict() for e in offline])
@@ -230,7 +231,7 @@ async def test_polymarket_stats_do_not_require_exchange_or_drive(tmp_path):
     home = _home(bot)
     try:
         home.navigate("performance")
-        home.performance_section = "details"
+        home.performance_section = "contests"
 
         def unrelated_training(_asset, _horizon):
             raise RuntimeError("Unrelated exchange/Drive query failed")
@@ -244,6 +245,8 @@ async def test_polymarket_stats_do_not_require_exchange_or_drive(tmp_path):
             "market_baseline_brier": .24,
         }
         view = await home.render_embeds()
+        home.performance_section = "health"
+        view = [*view, *await home.render_embeds()]
         body = str([e.to_dict() for e in view])
         assert "12 past contracts studied (history, not live predictions)" in body
         assert "🎯 **vs Polymarket odds — ahead**" in body
@@ -314,29 +317,32 @@ async def test_exchange_performance_one_page_shows_sample_and_learning(
             "forward_brier": None, "market_baseline_brier": None,
         }
         home.navigate("performance")
-        home.performance_section = "details"
+        home.performance_section = "models"
         home._buttons()
         assert "Refresh" in _labels(home)
         assert "Learning Details" not in _labels(home)
         assert "Data Health" not in _labels(home)
         assert len(home.children) <= 25
         assert max(x.row for x in home.children) <= 4
+        # Phase 3: the page's facts render per section — Models
+        # (workbench), Accuracy (exchange scoreboard segment), Contests
+        # (market scoreboard) and Health. This harness's bare market
+        # object cannot serve the workbench read, so that field shows
+        # its couldn't-load copy, not standings.
         pane = await home.render_embeds()
-        body = str([e.to_dict() for e in pane])
         fields = {x.name: x.value for e in pane for x in e.fields}
-        # Scoreboard + confidence on embed 1, health on embed 3, and the
-        # replay workbench standings on embed 2 (workbench phase 2). This
-        # harness's bare market object cannot serve the workbench read,
-        # so that field shows its couldn't-load copy, not standings.
-        assert len(fields) == 4
-        assert "Couldn't load the replay results" in fields["🔁 Replay workbench"]
+        assert "Couldn't load the replay results" in fields["Replay workbench"]
+        for section in ("overview", "accuracy", "contests", "health"):
+            home.performance_section = section
+            pane = [*pane, *await home.render_embeds()]
+        body = str([e.to_dict() for e in pane])
         assert "4,150 of 4,159 predictions checked" in body
         assert "right **49.7%**" in body and "(2,063 of 4,150)" in body
         assert "(0.251 vs 0.249)" in body
         assert "99 past contracts studied" in body
         assert "Too early to compare with Polymarket's odds" in body
         assert "✅ grading/review just now" in body
-        assert "Does it make money? Not proven yet" in body
+        assert "After-fee money result: not measured yet" in body
         assert "Baseline skill:** couldn't check right now" in body
         assert "practice usdt" not in body.lower()
     finally:

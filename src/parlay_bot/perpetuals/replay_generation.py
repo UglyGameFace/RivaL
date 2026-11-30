@@ -1373,10 +1373,10 @@ DATA_BLOCKED_TEXT = {
 }
 # Canonical SHORT blocker phrases for the board views. A board line
 # must carry a complete phrase or nothing: the full explanation above
-# appears only in the Full evidence view, and no board render may cut
-# a long blocker mid-sentence to make it fit. A candidate whose
-# recorded blocker has no registered short form falls back to
-# GENERIC_BLOCKER_SHORT -- never to a slice of the long text.
+# appears in the Replay workbench on the Models view, and no board
+# render may cut a long blocker mid-sentence to make it fit. A
+# candidate whose recorded blocker has no registered short form falls
+# back to GENERIC_BLOCKER_SHORT -- never to a slice of the long text.
 CAUSE_SHORT_TEXT = {
     "exchange_features_not_recorded": (
         "grader built 2026-11-25; grades at the next workbench run"),
@@ -1389,7 +1389,7 @@ DATA_BLOCKED_SHORT_TEXT = {
     "liq-cascade-v1": "needs a paid data source; owner's decision",
 }
 FLOOR_BLOCKER_SHORT = "accruing toward its floors"
-GENERIC_BLOCKER_SHORT = "blocked — full reason in Full evidence"
+GENERIC_BLOCKER_SHORT = "blocked — full reason in the Replay workbench (Models view)"
 _REASON_SHORT_LIMIT = 72
 
 

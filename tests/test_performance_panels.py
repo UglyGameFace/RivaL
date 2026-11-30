@@ -28,7 +28,7 @@ def _xmarket():
 def _build(section="overview", horizon=5, **changes):
     reports = {**_reports(), "xmarket": _xmarket(), **changes}
     return build("BTC", horizon, reports, section=section, now=NOW,
-                 venues=("hyperliquid",), details_renderer=home_module.performance_embeds)
+                 venues=("hyperliquid",))
 
 
 def _text(embeds):
@@ -110,7 +110,7 @@ def test_selector_holds_exactly_five_sections_and_legacy_keys_resolve():
     assert list(SECTIONS) == ["overview", "models", "contests", "accuracy", "health"]
     assert resolve_section("polymarket") == "contests"
     assert resolve_section("exchanges") == "accuracy"
-    assert resolve_section("details") == "details"
+    assert resolve_section("details") == "models"
     assert resolve_section("overview") == "overview"
     assert resolve_section("nonsense") is None
     # A stale menu's old key renders the consolidated section, not a
@@ -124,15 +124,13 @@ def test_models_show_a_new_xmarket_before_hourly_comparison_catches_up():
     assert "Forecasts are recorded" in text and "26 issued / 12 graded" in text
 
 
-def test_full_evidence_remains_available_and_keeps_discord_limits():
+def test_a_stale_details_key_lands_on_models_within_limits():
+    # Phase 3 cut Full evidence: a stale menu's "details" key renders
+    # the Models section (its facts' home), one embed, within limits.
     embeds = _build("details")
-    assert len(embeds) == 3
-    assert "Scoreboard" in _text(embeds)
-    # Phase 1 dedup: Full evidence no longer repeats the XMarket
-    # block, the trial table or the contest table.
-    text = _text(embeds)
-    assert "XMarket activity" not in text and "XMarket lifecycle" not in text
-    assert "🎲 Polymarket contest" not in text
+    assert len(embeds) == 1
+    assert embeds[0].title.endswith("Models")
+    assert _text(embeds) == _text(_build("models"))
     assert sum(map(len, embeds)) <= 5900
     assert all(len(f.value) <= 1024 for e in embeds for f in e.fields)
 
@@ -221,9 +219,10 @@ async def test_refresh_reads_new_lifecycle_and_keeps_the_selected_view(tmp_path,
 
 
 @pytest.mark.asyncio
-async def test_full_evidence_button_opens_the_detailed_tables(tmp_path, monkeypatch):
-    # PR-5: Full evidence is no longer a selector entry; its own button
-    # on the Performance page opens it (one tap from the page).
+async def test_a_stale_full_evidence_tap_lands_on_models(tmp_path, monkeypatch):
+    # Phase 3: the Full evidence button is cut from the page, but a
+    # stale menu still carrying it lands on Models (its facts' home)
+    # instead of a dead section.
     bot, home = _make_home(tmp_path)
     _patch_live_reads(monkeypatch)
     try:
@@ -231,13 +230,13 @@ async def test_full_evidence_button_opens_the_detailed_tables(tmp_path, monkeypa
         home._buttons()
         labels = [c.label for c in home.children
                   if isinstance(c, home_module.discord.ui.Button)]
-        assert "Full evidence" in labels
+        assert "Full evidence" not in labels
         home.redraw = AsyncMock()
         interaction = SimpleNamespace(response=SimpleNamespace(defer=AsyncMock()))
         await home.act(interaction, "full-evidence")
-        assert home.page == "performance" and home.performance_section == "details"
+        assert home.page == "performance" and home.performance_section == "models"
         embeds = await home.render_embeds()
-        assert len(embeds) == 3 and "Scoreboard" in _text(embeds)
+        assert len(embeds) == 1 and embeds[0].title.endswith("Models")
     finally:
         await _close(bot, home)
 

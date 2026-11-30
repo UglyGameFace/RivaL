@@ -183,7 +183,7 @@ async def test_performance_page_worst_case_fields_fit_and_tell_the_truth(
     even with every number at its widest."""
     from parlay_bot.discord_app.trial_board import TrialRow
 
-    bot, home = _make_home(tmp_path, section="details")
+    bot, home = _make_home(tmp_path, section="models")
     now = datetime.now(UTC)
     rows = [TrialRow(name=f"Model {i:02d}", days=99, results=999999, gain=-.999,
                      ahead=9, exchanges=9, stopped=0, passed=False, after_fees_bps=-99.9)
@@ -200,11 +200,11 @@ async def test_performance_page_worst_case_fields_fit_and_tell_the_truth(
     try:
         embeds = await home.render_embeds()
         fields = _all_fields(embeds)
-        # Phase 1 dedup: the live trial table's one home is the Models
-        # view; Full evidence keeps only the stopped-trial record, so
-        # the worst-case table is checked where it now lives.
-        home.performance_section = "models"
-        model_fields = _all_fields(await home.render_embeds())
+        # Phase 3: the live trial table's one home is the Models view
+        # (this render); health renders on its own section.
+        model_fields = fields
+        home.performance_section = "health"
+        fields = {**fields, **_all_fields(await home.render_embeds())}
     finally:
         await _close(bot, home)
     assert max(map(len, fields.values())) < 1024, {
@@ -213,7 +213,7 @@ async def test_performance_page_worst_case_fields_fit_and_tell_the_truth(
     assert sum(len(e) for e in embeds) <= 5900
     trials = next(v for k, v in model_fields.items() if k.startswith("🧪"))
     assert "… and 26 more" in trials        # 14 rows shown, the rest counted
-    health = fields["⚙️ Running and learning"]
+    health = fields["Running and baseline checks"]
     assert "⚠️ 288/288 cycles in 24h, 199 predictions skipped (ran late)" in health
     assert "✅ 288/288" not in health
 
@@ -222,7 +222,7 @@ async def test_performance_page_worst_case_fields_fit_and_tell_the_truth(
 async def test_24h_tick_stays_green_when_nothing_was_skipped(
         tmp_path, monkeypatch):
     """Control: a clean 288/288 with zero skipped predictions is still ✅."""
-    bot, home = _make_home(tmp_path, section="details")
+    bot, home = _make_home(tmp_path, section="health")
     _patch_live_reads(monkeypatch)
     monkeypatch.setattr(
         home_module, "_cycle_coverage",
@@ -231,25 +231,25 @@ async def test_24h_tick_stays_green_when_nothing_was_skipped(
         fields = _all_fields(await home.render_embeds())
     finally:
         await _close(bot, home)
-    assert "✅ 288/288 cycles in 24h" in fields["⚙️ Running and learning"]
-    assert "predictions skipped" not in fields["⚙️ Running and learning"]
+    assert "✅ 288/288 cycles in 24h" in fields["Running and baseline checks"]
+    assert "predictions skipped" not in fields["Running and baseline checks"]
 
 
 @pytest.mark.asyncio
 async def test_exchange_accuracy_hides_rate_below_20(tmp_path, monkeypatch):
     """_score()'s default is 3 of 7: a 42.9% headline on 7 results is
     noise, not evidence. At 15 of 30 the rate shows."""
-    bot, home = _make_home(tmp_path, section="details")
+    bot, home = _make_home(tmp_path, section="accuracy")
     _patch_live_reads(monkeypatch)
     try:
         fields = _all_fields(await home.render_embeds())
     finally:
         await _close(bot, home)
-    score = fields["🎯 Scoreboard (last 7 days)"]
+    score = fields["Measured performance"]
     assert "too few to judge — 7 graded" in score
     assert "42.9%" not in score
 
-    bot, home = _make_home(tmp_path, section="details")
+    bot, home = _make_home(tmp_path, section="accuracy")
     _patch_live_reads(monkeypatch)
     monkeypatch.setattr(home_module, "_performance_exchange", lambda *_: {
         "last_7d": {5: {"decided": 30, "correct": 15, "hit_rate": 0.5,
@@ -259,7 +259,7 @@ async def test_exchange_accuracy_hides_rate_below_20(tmp_path, monkeypatch):
         fields = _all_fields(await home.render_embeds())
     finally:
         await _close(bot, home)
-    score = fields["🎯 Scoreboard (last 7 days)"]
+    score = fields["Measured performance"]
     assert "right **50.0%**" in score and "(15 of 30)" in score
 
 

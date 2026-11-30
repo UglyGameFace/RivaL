@@ -647,10 +647,20 @@ def _gate_legs(report: dict) -> str:
     scope = h.get("scope") or {}
     where = (f"{scope.get('venue', '—')} · {report['asset']} · "
              f"{scope.get('quote', '—')} · {horizon}-min")
+    # The early-stop line renders in EVERY branch: a failed stop read must
+    # say "unknown" even when the gate evidence itself is unreadable, and
+    # must never read as "never cut" (read-honesty rule).
+    if h["cut"]:
+        cut_line = (f"🛑 Cut for losing on {h['cut']} of "
+                    f"{len(h['exchanges'])} exchanges (early stop).")
+    elif h.get("cut_unknown"):
+        cut_line = "❔ Early-stop status unknown — that record couldn't be read."
+    else:
+        cut_line = "✅ Never cut for losing."
     if not gate.get("valid"):
         return (f"⚠️ The saved evaluation for the best scope ({where}) can't "
                 f"be read as a verdict ({gate.get('reason', 'no saved evaluation')}). "
-                "No qualification claim is made from it.")
+                f"No qualification claim is made from it.\n{cut_line}")
     checks = gate["checks"]
     def tick(ok: bool) -> str:
         return "✅" if ok else "⬜"
@@ -681,11 +691,7 @@ def _gate_legs(report: dict) -> str:
     else:
         first = next(label for key, label in _LEG_LABELS if not checks[key])
         lines.append(f"⬜ **NOT QUALIFIED** — first failing leg: {first}.")
-    if h["cut"]:
-        lines.append(f"🛑 Also cut for losing on {h['cut']} of "
-                     f"{len(h['exchanges'])} exchanges (early stop).")
-    elif h.get("cut_unknown"):
-        lines.append("❔ Early-stop status unknown — that record couldn't be read.")
+    lines.append(cut_line)
     lines.append(f"-# Scope: {where} · the gate runs per single scope; "
                  "other scopes have their own legs.")
     return "\n".join(lines)

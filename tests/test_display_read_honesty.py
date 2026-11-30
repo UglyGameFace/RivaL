@@ -98,9 +98,9 @@ def test_model_page_never_claims_never_cut_when_the_stop_read_fails(store):
     horizon = report["horizons"][5]
     assert horizon["cut"] == 0
     assert horizon["cut_unknown"] is True
-    checklist = model_detail._checklist(report)
-    assert "cut status unknown" in checklist
-    assert "never cut" not in checklist
+    legs = model_detail._gate_legs(report)
+    assert "Early-stop status unknown" in legs
+    assert "Never cut" not in legs
 
 
 def test_model_page_still_claims_never_cut_when_the_stop_read_succeeds(store):
@@ -110,4 +110,4 @@ def test_model_page_still_claims_never_cut_when_the_stop_read_succeeds(store):
     horizon = report["horizons"][5]
     assert horizon["cut"] == 0
     assert horizon["cut_unknown"] is False
-    assert "never cut for losing" in model_detail._checklist(report)
+    assert "Never cut for losing" in model_detail._gate_legs(report)

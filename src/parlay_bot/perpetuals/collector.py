@@ -16,6 +16,7 @@ import httpx
 from parlay_bot.perpetuals.additional_venues import (
     DeribitMarketClient,
 )
+from parlay_bot.perpetuals.binance_venues import BinanceMarketClient
 from parlay_bot.perpetuals.dydx import DydxMarketClient
 from parlay_bot.perpetuals.final_venues import LighterMarketClient, PhemexMarketClient
 from parlay_bot.perpetuals.fusion import utc
@@ -130,6 +131,7 @@ class PerpetualMarketCollector:
                 "okx": OkxMarketClient(),
                 "kucoin": KucoinMarketClient(),
                 "deribit": DeribitMarketClient(),
+                "binance": BinanceMarketClient(),
                 "lighter": LighterMarketClient(),
                 "phemex": PhemexMarketClient(),
             }
@@ -139,8 +141,12 @@ class PerpetualMarketCollector:
                         "deribit", "binance", "lighter", "phemex"} for key in self.providers
         ):
             raise ValueError("unsupported public market provider")
-        # Region-blocked Binance Futures is not a default live source. An
-        # explicitly injected provider remains available for controlled tests.
+        # Binance joined the default live sources when the owner reversed
+        # its design exclusion on 2026-11-30. A host in a restricted
+        # location gets HTTP 451 from its API; the failure path below
+        # records that as blocked and pauses the venue for days instead of
+        # retrying it every cycle, and the Vision archive recovery keeps
+        # the stored history advancing in the meantime.
         self._pauses: dict[str, datetime] = {}
         self._lock = asyncio.Lock()
 

@@ -69,6 +69,7 @@ MARKET_SYMBOLS = {
     "kucoin": ("{asset}USDTM", "USDT"),
     "deribit": ("{asset}_USDC-PERPETUAL", "USDC"),
     "binance": ("{asset}USDT", "USDT"),
+    "bybit": ("{asset}USDT", "USDT"),
     "lighter": ("{asset}", "USD"),
     "phemex": ("{asset}USDT", "USDT"),
 }

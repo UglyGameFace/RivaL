@@ -327,7 +327,10 @@ def test_trial_board_excludes_fully_stopped_rows_from_active_counts(tmp_path, mo
 
         section = _trials_sections({"trials": board})
         assert "1 active trial comparisons" in section["how_to_read"]
-        assert "2 early-stop records" in section["how_to_read"]
+        # Headline counts cover live comparisons only (audit B6): the
+        # stop-record count no longer rides in the headline, while the
+        # hidden-designs note still points at the stopped record.
+        assert "early-stop records" not in section["how_to_read"]
         assert "1 retired or early-stopped design(s) hidden" in section["how_to_read"]
     finally:
         store.close()

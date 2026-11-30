@@ -1066,7 +1066,12 @@ def workbench_text(record: object, *, full: bool = False) -> str:
             parts.pop()
         return "\n".join(parts)
     lines = [summary]
-    for cand in candidates[:6]:
+    # The active table lists candidates still being decided. Killed
+    # candidates are decided, so they leave the table for the stopped
+    # record (the full workbench view's Killed line) and are counted
+    # here the way the trial board counts its hidden designs (B2).
+    active = [c for c in candidates if c.get("verdict") != "KILL"]
+    for cand in active[:6]:
         line = f"• {cand.get('display') or cand.get('candidate_id')} — {_state(cand)}"
         if cand.get("graded_rows"):
             line += (f" · {int(cand['graded_rows']):,} graded"
@@ -1078,8 +1083,12 @@ def workbench_text(record: object, *, full: bool = False) -> str:
             if short:
                 line += f" — {short}"
         lines.append(line)
-    if len(candidates) > 6:
-        lines.append(f"+{len(candidates) - 6} more — the full workbench is on the Models view.")
+    if len(active) > 6:
+        lines.append(f"+{len(active) - 6} more — the full workbench is on the Models view.")
+    if killed:
+        lines.append(f"-# {killed} killed candidate(s) hidden from this "
+                     "active table — they're listed in the stopped "
+                     "record on the full workbench view.")
     return "\n".join(lines)
 
 
@@ -1421,9 +1430,12 @@ def _trials_sections(reports: dict, *, full: bool = False) -> dict:
     # in one summary line; the stopped record on this view lists them.
     hidden = (0 if full else int(board.get("cut_here") or 0)
               + int(board.get("stopped_here") or 0))
+    # Headline counts cover live comparisons only (audit B6): the
+    # early-stop record count rode along in this line even though
+    # stopped designs are not active trials. The stopped record on
+    # this view still lists them; it just leaves the headline.
     all_markets = (f"-# All markets: {trials_n} active trial comparisons · "
-                   f"{passed_n} qualified · "
-                   f"{int(board.get('stops') or 0)} early-stop records")
+                   f"{passed_n} qualified")
     if not rows:
         inactive = (f" {hidden} retired or early-stopped design(s) hidden from "
                     "active trials — they're listed in the stopped record on this view."

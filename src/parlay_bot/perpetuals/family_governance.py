@@ -63,6 +63,22 @@ MAX_FORECASTS_PER_FAMILY = 24000
 # even with a fresh promoted_paper row. Default: empty. Changing this set
 # requires the owner's explicit approval of the specific change.
 BLOCKED_FAMILIES: set[str] = set()
+# Research-only venues (owner-approved 2026-11-29, policy audit
+# decision 2): dYdX has no executable-quote source -- no book adapter
+# exists for it, so its quote coverage is permanently 0.000 and no
+# family there can ever satisfy the quotes leg. Rather than let its
+# scopes accrue toward a gate they structurally cannot pass, dYdX is
+# scoped as directional research only: families there are still
+# evaluated and their evidence recorded (promotion_scope marks the
+# scope), but they can never be promoted or selected. Issuance and
+# grading are unaffected. The alternative -- building a dYdX book
+# adapter as a new collector -- was the audit's other branch and
+# remains a future owner decision.
+RESEARCH_ONLY_VENUES = frozenset({"dydx"})
+
+
+def research_only_venue(venue: str) -> bool:
+    return str(venue or "").lower() in RESEARCH_ONLY_VENUES
 # Rows per fetchmany chunk when streaming one family's evaluation input.
 # Scoring consumes rows incrementally, so the family's whole window (up to
 # MAX_FORECASTS_PER_FAMILY+1 dict rows, ~20 MB) never materializes at once;
@@ -163,6 +179,7 @@ class FamilyPromotion:
     def evaluate(self, *, asset, venue, contract, quote, horizon, now=None):
         stamp=utc(now or datetime.now(UTC))
         recorder_start=quote_recorder_start(venue)
+        research_only=research_only_venue(venue)
         self.initialize()
         # The optional quote ledger may not have seen a venue book yet.
         # Research promotion still records a strict HELD decision.
@@ -461,6 +478,8 @@ class FamilyPromotion:
                 "quote_coverage":coverage,"challenger_trades":trades,
                 "quote_window_start":(recorder_start.isoformat()
                                       if recorder_start is not None else None),
+                "promotion_scope":("research_only" if research_only
+                                   else "standard"),
                 "missing_quote_windows":max(0,eligible-covered),
                 "duplicate_target_rows":duplicate_target_rows,
                 "invalid_rows":invalid,"cost_proof":cost_proofs,
@@ -557,6 +576,12 @@ class FamilyPromotion:
         for family, pinned_sha in pinned_shas.items():
             evidence = scored.get(family)
             if evidence and (evidence.get("artifact") or {}).get("model_sha256") != pinned_sha:
+                evidence["qualified"] = False
+        if research_only:
+            # Scoped out of promotion entirely (decision 2): the legs
+            # above are still measured and recorded, but no family in a
+            # research-only venue may carry a qualified verdict.
+            for evidence in scored.values():
                 evidence["qualified"] = False
         winners=[f for f,v in scored.items() if v["qualified"]]
         winners.sort(key=lambda name:(
@@ -819,6 +844,8 @@ class FamilyPromotion:
         # Kill switch 2: a blocked family never serves, even with a fresh
         # promoted_paper row.
         if selected in BLOCKED_FAMILIES:
+            return None
+        if research_only_venue(venue):
             return None
         if selected in FAMILIES:
             return selected

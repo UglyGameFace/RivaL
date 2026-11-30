@@ -3,8 +3,8 @@
 One card per model — Graded (metric · baseline · window · scope),
 Winning?, Learning?, Edge real? — with the gate legs read from the best
 scope's own saved evaluation, and venues that are graded but never
-promotion-evaluated (dYdX) shown with their real record and a plain
-NOT EVALUATED verdict.
+promotion-evaluated shown with their real record and a plain
+NOT EVALUATED verdict — dYdX with its stronger RESEARCH ONLY verdict.
 """
 from __future__ import annotations
 
@@ -119,10 +119,11 @@ def test_card_verdict_is_the_registrys_selection(store):
     assert "**QUALIFIED (paper)**" in legs
 
 
-def test_dydx_record_shows_with_a_not_evaluated_verdict(store):
-    """dYdX grades the pooled family's calls but has no promotion scope:
-    the card must show the graded record and say NOT EVALUATED with the
-    reason — never omit the venue, never dress it as a fail."""
+def test_dydx_record_shows_with_a_research_only_verdict(store):
+    """dYdX grades the pooled family's calls but is scoped research
+    only (no executable-quote source): the card must show the graded
+    record and say RESEARCH ONLY — never promotable, with the reason —
+    never omit the venue, never dress it as a fail."""
     _promotion(store, "okx", 5, {FAMILY: _evidence()})
     for k in range(30):
         _call(store, family=FAMILY, venue="dydx", p=.6, main=.55, up=k < 18)
@@ -133,8 +134,8 @@ def test_dydx_record_shows_with_a_not_evaluated_verdict(store):
     embed = model_embed(report, asset="BTC", name="6-year")
     block = _fields(embed)["🛰️ Graded but never promotion-evaluated"]
     assert "30 graded calls" in block
-    assert "no on-host bid/ask quote observer for dYdX" in block
-    assert "NOT EVALUATED — that is not a fail" in block
+    assert "no executable-quote source for dYdX" in block
+    assert "RESEARCH ONLY — never promotable" in block
     # And the gate legs stay about the evaluated scope only.
     legs = _fields(embed)["🏁 Edge real? — qualification checks (best scope)"]
     assert "OKX Swaps · BTC · USDT · 5-minute" in legs

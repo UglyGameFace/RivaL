@@ -277,7 +277,10 @@ def _live_model_block(store, now: datetime) -> dict:
                     group["targets"].add((row["asset"], row["target_opened_at"]))
     return {
         "id": "live_model",
-        "title": "Live model (per-stream logistic) — rolling grade",
+        "title": "Live model (per-stream logistic) — baseline "
+                 "(unqualified), rolling grade",
+        "role": "baseline",
+        "qualified": False,
         "kind": "live_model",
         "baseline_kind": "smoothed_historical_up_rate",
         "last_24h": _grade(daily),
@@ -285,7 +288,11 @@ def _live_model_block(store, now: datetime) -> dict:
         "per_horizon_7d": {
             str(h): _grade(horizons[h]) for h in sorted(horizons)
         },
-        "note": ("Baseline: historical UP frequency frozen at issuance, "
+        "note": ("Role: this model is the baseline/control — the "
+                 "original issuer, never promotion-gated and "
+                 "unqualified; challengers replace it only through "
+                 "the promotion gate. Baseline: historical UP "
+                 "frequency frozen at issuance, "
                  "not a market price. Venue/horizon rows share target "
                  "clocks; counts do not prove independent outcomes. "
                  "Negative deltas are better. No after-cost edge is "
@@ -297,12 +304,21 @@ def read_live_grading(store, now: datetime | None = None) -> dict:
     """The full live-grading section; each block fails independently."""
     clock = (now or datetime.now(UTC)).astimezone(UTC)
     out: dict = {"schema": "rival-live-grading-v1",
-                 "computed_at": clock.isoformat(), "tests": []}
+                 "computed_at": clock.isoformat(), "tests": [],
+                 "completed_tests": []}
     try:
         fv = fair_value_evaluation.evaluate_fair_value(
             fair_value_evaluation.load_windows(store), now=clock)
         for venue in fair_value_evaluation.VENUES:
-            out["tests"].append(_fair_value_block(venue, fv))
+            block = _fair_value_block(venue, fv)
+            # A test whose frozen evaluator has issued its verdict is
+            # finished, not in flight: it leaves the active tests list
+            # for the completed record, verdict intact (cleanup audit
+            # B1 — fair-value reached EVALUATED/KILL on both venues).
+            if block["status"] == "EVALUATED" and block["verdict"] is not None:
+                out["completed_tests"].append(block)
+            else:
+                out["tests"].append(block)
     except Exception:  # noqa: BLE001 - one block must not sink the receipt
         out["tests"].append({"id": "fair_value", "kind": "fair_value",
                              "status": "read_unavailable"})
@@ -341,17 +357,24 @@ def read_live_grading(store, now: datetime | None = None) -> dict:
 
 
 def _candidates_block(store) -> dict:
-    """The candidate factory's recorded state: EVERY candidate with
+    """The candidate factory's recorded state: every candidate with
     its status, its specific blocker and its floor progress, from the
     workbench results table (written by workbench runs; the snapshot
     timestamp travels with it so a stale snapshot reads as stale).
     The owner (2026-11-24): the "not measurable yet" pile must be
     watchable draining, candidate by candidate -- never a bare count.
+
+    Split by decision state (cleanup audit B2): ``candidates`` is the
+    ACTIVE grading table -- candidates still being decided.
+    KILL-verdict candidates are decided, so they ride in
+    ``stopped_candidates``, the archive record, with their full
+    grading detail intact; counts still cover every candidate.
     """
     from parlay_bot.perpetuals import replay_generation
 
     record = replay_generation.read_results_for_board(store)
     candidates = []
+    stopped = []
     counts = {"total": 0, "passed": 0, "killed": 0,
               "not_measurable": 0, "data_blocked": 0, "evaluated": 0}
     snapshot_at = None
@@ -376,7 +399,7 @@ def _candidates_block(store) -> dict:
         if isinstance(evaluated, str) and (
                 snapshot_at is None or evaluated > snapshot_at):
             snapshot_at = evaluated
-        candidates.append({
+        entry = {
             "id": cand.get("candidate_id"), "display": cand.get("display"),
             "screen": cand.get("screen"), "status": cand.get("status"),
             "verdict": cand.get("verdict"),
@@ -387,9 +410,16 @@ def _candidates_block(store) -> dict:
             "grading_version": cand.get("grading_version"),
             "cluster_unit": cand.get("cluster_unit"),
             "evaluated_at": evaluated,
-        })
+        }
+        if cand.get("verdict") == "KILL":
+            stopped.append(entry)
+        else:
+            candidates.append(entry)
     return {"status": "recorded", "snapshot_at": snapshot_at,
             "counts": counts, "candidates": candidates,
+            "stopped_candidates": stopped,
             "note": ("Recorded by the last workbench run; candidates "
                      "re-grade when the workbench runs, and their "
-                     "blockers name what each one is waiting on.")}
+                     "blockers name what each one is waiting on. "
+                     "Killed candidates are in stopped_candidates, "
+                     "the archive record.")}

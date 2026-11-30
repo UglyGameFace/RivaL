@@ -217,6 +217,114 @@ def empty_reply(req: httpx.Request) -> httpx.Response:
     })
 
 
+def _seed_lost_prefix(tmp_path, *, inserted_bars, stored_stamps, cursor):
+    """A recovery row whose cursor passed stored coverage that starts late."""
+    from parlay_bot.perpetuals.history_inventory import six_complete_months_start
+
+    store = SQLiteHotStore(tmp_path / "lost-prefix.sqlite")
+    market = PerpetualMarketStore(store)
+    market.initialize()
+    worker = KucoinHistoryRecovery(market, assets=("BTC",), page_bars=12)
+    worker.initialize()
+    worker._position("BTC", NOW)
+    with store.connect() as conn:
+        for opened in stored_stamps:
+            conn.execute(
+                """INSERT INTO perp_market_candles
+                   (venue,contract,quote,interval_minutes,opened_at,closed_at,
+                    first_observed_at,open_price,high_price,low_price,
+                    close_price,volume_base,trades)
+                   VALUES ('kucoin','XBTUSDTM','USDT',5,?,?,?,?,?,?,?,?,?)""",
+                (opened.isoformat(),
+                 (opened + timedelta(minutes=5, milliseconds=-1)).isoformat(),
+                 (opened + timedelta(days=1)).isoformat(),
+                 100., 110., 95., 102., 10., 1),
+            )
+        conn.execute(
+            """UPDATE perp_history_recovery SET next_opened_at=?,
+               inserted_bars=?, status='progress', retry_after=NULL
+               WHERE venue='kucoin' AND asset='BTC'""",
+            (cursor.isoformat(), inserted_bars),
+        )
+    floor = six_complete_months_start(NOW)
+    return store, market, worker, floor
+
+
+@pytest.mark.asyncio
+async def test_kucoin_position_rewinds_cursor_over_deleted_prefix(tmp_path):
+    stored_start = datetime(2026, 6, 25, tzinfo=UTC)
+    store, _market, worker, floor = _seed_lost_prefix(
+        tmp_path, inserted_bars=50_000,
+        stored_stamps=[stored_start, stored_start + timedelta(minutes=5)],
+        cursor=datetime(2026, 10, 28, 8, tzinfo=UTC),
+    )
+    try:
+        row = worker._position("BTC", NOW)
+        assert row["next_opened_at"] == floor.isoformat()
+        assert row["status"] == "progress"
+        assert row["retry_after"] is None
+        # The ordinary forward walk now re-covers the prefix from the floor.
+        raw = httpx.AsyncClient(transport=httpx.MockTransport(public_reply))
+        walking = KucoinHistoryRecovery(
+            _market, assets=("BTC",), page_bars=12, client=raw,
+        )
+        try:
+            assert await walking.run_once(now=NOW) == 12
+        finally:
+            await raw.aclose()
+        candles = _market.recent_candles(
+            venue="kucoin", contract="XBTUSDTM", quote="USDT",
+            interval_minutes=5, count=100,
+        )
+        assert min(c["opened_at"] for c in candles) == floor.isoformat()
+    finally:
+        await worker.aclose()
+        store.close()
+
+
+def test_kucoin_position_keeps_cursor_when_coverage_starts_at_floor(tmp_path):
+    from parlay_bot.perpetuals.history_inventory import six_complete_months_start
+
+    floor = six_complete_months_start(NOW)
+    cursor = datetime(2026, 10, 28, 8, tzinfo=UTC)
+    store, _market, worker, _floor = _seed_lost_prefix(
+        tmp_path, inserted_bars=50_000,
+        stored_stamps=[floor, floor + timedelta(minutes=5)],
+        cursor=cursor,
+    )
+    try:
+        row = worker._position("BTC", NOW)
+        assert row["next_opened_at"] == cursor.isoformat()
+    finally:
+        store.close()
+
+
+def test_kucoin_position_never_rewinds_a_walk_that_inserted_nothing(tmp_path):
+    stored_start = datetime(2026, 6, 25, tzinfo=UTC)
+    cursor = datetime(2026, 10, 28, 8, tzinfo=UTC)
+    store, _market, worker, _floor = _seed_lost_prefix(
+        tmp_path, inserted_bars=0, stored_stamps=[stored_start],
+        cursor=cursor,
+    )
+    try:
+        row = worker._position("BTC", NOW)
+        assert row["next_opened_at"] == cursor.isoformat()
+    finally:
+        store.close()
+
+
+def test_kucoin_position_never_rewinds_without_any_stored_bars(tmp_path):
+    cursor = datetime(2026, 10, 28, 8, tzinfo=UTC)
+    store, _market, worker, _floor = _seed_lost_prefix(
+        tmp_path, inserted_bars=50_000, stored_stamps=[], cursor=cursor,
+    )
+    try:
+        row = worker._position("BTC", NOW)
+        assert row["next_opened_at"] == cursor.isoformat()
+    finally:
+        store.close()
+
+
 @pytest.mark.asyncio
 async def test_kucoin_empty_page_does_not_advance_cursor(tmp_path):
     from parlay_bot.perpetuals.history_inventory import six_complete_months_start

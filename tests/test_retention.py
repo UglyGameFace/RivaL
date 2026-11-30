@@ -91,7 +91,7 @@ def test_folded_shadow_rule_deletes_only_folded_settled_old_nonexempt(tmp_path):
     try:
         ShadowModelCompetition(store).initialize()
         shadow_score_hours.initialize(store)
-        old = NOW - timedelta(days=20)
+        old = NOW - timedelta(days=40)
         exempt_old = NOW - timedelta(days=50)
         with store.connect() as conn:
             _row(conn, "knn21_v1", issued=old, ref=1)                 # folded: deleted
@@ -121,6 +121,7 @@ def test_post_settlement_rules_hold_unresolved_rows(tmp_path):
     store = SQLiteHotStore(tmp_path / "post.sqlite")
     try:
         old = (NOW - timedelta(days=20)).isoformat()
+        ancient = (NOW - timedelta(days=40)).isoformat()
         recent = (NOW - timedelta(days=3)).isoformat()
         with store.connect() as conn:
             conn.execute("CREATE TABLE rival_forward_paths "
@@ -136,12 +137,19 @@ def test_post_settlement_rules_hold_unresolved_rows(tmp_path):
             for table in ("rival_family_quote_shadow", "rival_stream_shadow"):
                 conn.execute(f"CREATE TABLE {table} "
                              "(state TEXT, exit_at TEXT, issued_at TEXT)")
+                # Quote shadows keep a 35-day evidence window (the gate
+                # reads 30 days of them), so the 20-day rows below are
+                # all held and only the 40-day terminal rows go.
                 conn.execute(f"INSERT INTO {table} VALUES ('EXIT_QUOTED', ?, ?)",
-                             (old, old))                   # deleted
+                             (ancient, ancient))           # deleted: past 35d
                 conn.execute(f"INSERT INTO {table} VALUES ('MISSED_EXIT', NULL, ?)",
-                             (old,))                       # held: no exit time
+                             (ancient,))                   # deleted: terminal, past 35d
+                conn.execute(f"INSERT INTO {table} VALUES ('EXIT_QUOTED', ?, ?)",
+                             (old, old))                   # held: inside 35d
+                conn.execute(f"INSERT INTO {table} VALUES ('MISSED_EXIT', NULL, ?)",
+                             (old,))                       # held: inside 35d
                 conn.execute(f"INSERT INTO {table} VALUES ('OPEN', NULL, ?)",
-                             (old,))                       # held
+                             (ancient,))                   # held: never terminal
             conn.execute("CREATE TABLE rival_polymarket_observations "
                          "(observed_at TEXT, learned_at TEXT, expires_at TEXT)")
             conn.execute("INSERT INTO rival_polymarket_observations VALUES (?, ?, ?)",
@@ -160,8 +168,10 @@ def test_post_settlement_rules_hold_unresolved_rows(tmp_path):
                          (old, recent))                    # last_seen young: held
         done = retention.run(store, now=NOW)
         assert done["settled_older_than_14d:rival_forward_paths"] == 2
-        assert done["exited_older_than_14d:rival_family_quote_shadow"] == 1
-        assert done["exited_older_than_14d:rival_stream_shadow"] == 1
+        assert done["exited_older_than_35d:rival_family_quote_shadow"] == 1
+        assert done["exited_older_than_35d:rival_stream_shadow"] == 1
+        assert done["missed_older_than_35d:rival_family_quote_shadow"] == 1
+        assert done["missed_older_than_35d:rival_stream_shadow"] == 1
         assert done["learned_older_than_14d:rival_polymarket_observations"] == 1
         assert done["archived_older_than_14d:odds_changes"] == 1
         with store.connect() as conn:
@@ -170,7 +180,7 @@ def test_post_settlement_rules_hold_unresolved_rows(tmp_path):
             for table in ("rival_family_quote_shadow", "rival_stream_shadow"):
                 states = sorted(r["state"] for r in conn.execute(
                     f"SELECT state FROM {table}"))
-                assert states == ["MISSED_EXIT", "OPEN"]
+                assert states == ["EXIT_QUOTED", "MISSED_EXIT", "OPEN"]
     finally:
         store.close()
 
@@ -228,7 +238,7 @@ def test_candle_hot_window_deletes_only_receipted_candles_older_than_90d(
         store.close()
 
 
-def test_new_path_target_rows_obey_existing_45_day_prediction_retention(tmp_path):
+def test_new_path_target_rows_obey_their_35_day_prediction_retention(tmp_path):
     store = SQLiteHotStore(tmp_path / "path-retention.sqlite")
     try:
         with store.connect() as conn:
@@ -236,16 +246,41 @@ def test_new_path_target_rows_obey_existing_45_day_prediction_retention(tmp_path
                 "CREATE TABLE rival_forward_path_targets (issued_at TEXT NOT NULL)"
             )
             old = (NOW - timedelta(days=50)).isoformat()
+            band = (NOW - timedelta(days=40)).isoformat()
             recent = (NOW - timedelta(days=28)).isoformat()
             conn.execute("INSERT INTO rival_forward_path_targets VALUES (?)", (old,))
+            conn.execute("INSERT INTO rival_forward_path_targets VALUES (?)", (band,))
             conn.execute("INSERT INTO rival_forward_path_targets VALUES (?)", (recent,))
         report = retention.run(store, now=NOW)
-        assert report["older_than_45d:rival_forward_path_targets"] == 1
+        # Path targets keep 35 days (deepest read-back is 28 days), so
+        # both the 50-day and the 40-day rows go; the 28-day row stays.
+        assert report["older_than_35d:rival_forward_path_targets"] == 2
         with store.connect() as conn:
             values = conn.execute(
                 "SELECT issued_at FROM rival_forward_path_targets"
             ).fetchall()
         assert [row["issued_at"] for row in values] == [recent]
+    finally:
+        store.close()
+
+
+def test_advance_records_obey_their_45_day_retention(tmp_path):
+    store = SQLiteHotStore(tmp_path / "advance-retention.sqlite")
+    try:
+        with store.connect() as conn:
+            conn.execute(
+                "CREATE TABLE rival_advance_forecasts (issued_at TEXT NOT NULL)")
+            conn.execute(
+                "CREATE TABLE rival_advance_readiness (checked_at TEXT NOT NULL)")
+            old = (NOW - timedelta(days=50)).isoformat()
+            recent = (NOW - timedelta(days=10)).isoformat()
+            conn.execute("INSERT INTO rival_advance_forecasts VALUES (?)", (old,))
+            conn.execute("INSERT INTO rival_advance_forecasts VALUES (?)", (recent,))
+            conn.execute("INSERT INTO rival_advance_readiness VALUES (?)", (old,))
+            conn.execute("INSERT INTO rival_advance_readiness VALUES (?)", (recent,))
+        report = retention.run(store, now=NOW)
+        assert report["older_than_45d:rival_advance_forecasts"] == 1
+        assert report["older_than_45d:rival_advance_readiness"] == 1
     finally:
         store.close()
 
@@ -271,7 +306,7 @@ def test_one_part_failure_does_not_starve_later_parts(tmp_path, monkeypatch):
     try:
         ShadowModelCompetition(store).initialize()
         shadow_score_hours.initialize(store)
-        old = NOW - timedelta(days=20)
+        old = NOW - timedelta(days=40)
         with store.connect() as conn:
             _row(conn, "knn21_v1", issued=old, ref=1)   # folded: would delete
             _fold(conn, "knn21_v1", old)
@@ -306,7 +341,7 @@ def test_first_part_failure_does_not_starve_the_folded_part(tmp_path, monkeypatc
     try:
         ShadowModelCompetition(store).initialize()
         shadow_score_hours.initialize(store)
-        old = NOW - timedelta(days=20)
+        old = NOW - timedelta(days=40)
         with store.connect() as conn:
             _row(conn, "knn21_v1", issued=old, ref=1)   # folded: deleted
             _fold(conn, "knn21_v1", old)

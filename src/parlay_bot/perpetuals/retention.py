@@ -12,27 +12,42 @@ connection, so no long lock and no long-held pooled connection):
    ``UNGRADABLE_AFTER`` (14 days) old and still ungraded: their main-model
    result never arrived (a target with no trades is withdrawn), so they
    never will be. This is also the dYdX void-row mechanism.
-3. **Shadow forecasts, folded (DB diet Step 2).** A settled call is deleted
-   once it is folded into ``rival_shadow_score_hours`` — the per-row check
-   is inside the delete predicate itself — and its issue time is more than
-   ``FOLDED_AFTER`` (14 days) old: settled, folded, plus a 7-day grace.
-   A settled row with no matching score-hours bucket is NEVER deleted by
-   this rule, however old: unfolded graded evidence exists nowhere else.
+3. **Shadow forecasts, folded (DB diet Step 2; window corrected
+   2026-11-30).** A settled call is deleted once it is folded into
+   ``rival_shadow_score_hours`` — the per-row check is inside the delete
+   predicate itself — and its issue time is more than ``FOLDED_AFTER``
+   (35 days) old. The window must cover the promotion gate's 30-day
+   lookback plus margin: the gate counts distinct days from the raw
+   settled rows still present, and at the diet's 14 days the measured
+   ceiling was 15 distinct days against the gate's 21-day floor, which
+   no family could ever reach. A settled row with no matching
+   score-hours bucket is NEVER deleted by this rule, however old:
+   unfolded graded evidence exists nowhere else.
 4. **Active-gate exemption.** The pooled designs in ``GATE_EXEMPT_FAMILIES``
    are exempt from the folded rule and keep the plain ``KEEP_DAYS`` (45
    days) age rule until the exemption is lifted after the Dec 1 pooled
    gate read.
 5. **Age rule, daily.** The remaining per-prediction record tables keep
-   ``KEEP_DAYS`` (45 days: the longest read-back is the 30-day promotion
-   check, plus margin). perp_forward_audit is the live model's own proof
-   record and is not tightened.
-6. **14-day post-settlement rules (DB diet Step 2)** for the tables that
-   had no rule before: forward paths once settled, family/stream quote
-   shadows once EXIT_QUOTED with an exit time (MISSED_EXIT rows have no
-   exit time to anchor to and are held), Polymarket observations once
-   learned and expired, and odds changes once archived — each at 14 days
-   by issued/observed/first-seen time, exactly as replayed in the Step 0/1
-   report.
+   per-table windows in ``AGED_TABLES`` sized to their deepest reader
+   plus margin: 45 days for the audit proof record, lineage and regimes
+   (regime evaluations join 35 days back), 35 days for forward path
+   targets (deepest read-back 28 days), and 45 days for the advance
+   forecast/readiness records (added 2026-11-30; previously unbounded).
+6. **Post-settlement rules (DB diet Step 2; quote windows corrected
+   2026-11-30).** Forward paths once settled, Polymarket observations
+   once learned and expired, and odds changes once archived — each at
+   14 days by issued/observed/first-seen time, exactly as replayed in
+   the Step 0/1 report. The family/stream quote shadows instead keep
+   ``QUOTE_EVIDENCE_DAYS`` (35 days): the gate's after-cost leg joins
+   EXIT_QUOTED rows over its 30-day lookback (at 14 days the measured
+   ceiling was 10 distinct quote days against the 21-day floor), and
+   the stream report reads 30-day windows. MISSED_EXIT rows have no
+   exit time, but the state is terminal — the observers only ever move
+   OPEN rows to MISSED_EXIT and only ever select OPEN rows for an exit,
+   so a missed row can never gain an exit quote, and its presence is
+   gate-neutral (a target counts as covered only through an EXIT_QUOTED
+   row) — so missed rows are deleted on the same 35-day issued_at
+   anchor instead of being held forever.
 7. **Candle hot window (DB diet Step 3).** A perp candle older than
    ``CANDLE_HOT_DAYS`` (90 days) by opened_at is deleted only when a
    verified Drive archive receipt exists on exactly the candle's key
@@ -53,8 +68,18 @@ _LOG = logging.getLogger(__name__)
 
 KEEP_DAYS = 45
 UNGRADABLE_AFTER = timedelta(days=14)
-FOLDED_AFTER = timedelta(days=14)
+# 35 days: the promotion gate's 30-day lookback plus margin. The gate
+# counts distinct days from raw rows still present, so this window is
+# the longest a family's evidence can ever reach — it must exceed the
+# gate's 21-day floor with room to spare (at 14 days the measured
+# ceiling was 15 days and the floor was unreachable).
+FOLDED_AFTER = timedelta(days=35)
 POST_SETTLEMENT_DAYS = 14
+# Quote-shadow evidence window, same reasoning as FOLDED_AFTER: the
+# gate's after-cost leg joins EXIT_QUOTED rows over 30 days, and the
+# stream report reads 30-day windows (at 14 days the measured ceiling
+# was 10 distinct quote days against the 21-day floor).
+QUOTE_EVIDENCE_DAYS = 35
 CANDLE_HOT_DAYS = 90
 BATCH = 5000
 MAX_BATCHES = 400        # per table per run: at most 2M rows, then the next run
@@ -66,22 +91,25 @@ RETIRED_FAMILIES = (
 RETIRED_SUFFIX = "_venue"
 
 # Designs inside the active pooled gate/promotion window: exempt from the
-# folded 14-day shadow rule, kept on the 45-day age rule instead. Lift this
+# folded shadow rule, kept on the 45-day age rule instead. Lift this
 # exemption ONLY after the Dec 1 pooled gate read — not before.
 GATE_EXEMPT_FAMILIES = (
     "pooled_5m_1273de73aa15", "pooled_15m_1a10acfb6945",
     "pooled_15m_6adbebe5f234", "pooled_60m_af45f2997b70",
 )
 
-# Per-prediction record tables on the plain 45-day age rule. The shadow
-# forecast table is NOT here: it is governed by the folded rule plus the
-# gate exemption above, so the generic rule can never bypass the fold
-# check or delete an exempt row early.
+# Per-prediction record tables on per-table age rules (table, anchor
+# column, days), each window sized to the table's deepest reader plus
+# margin. The shadow forecast table is NOT here: it is governed by the
+# folded rule plus the gate exemption above, so the generic rule can
+# never bypass the fold check or delete an exempt row early.
 AGED_TABLES = (
-    ("perp_forward_audit", "issued_at"),
-    ("rival_forward_model_lineage", "issued_at"),
-    ("perp_forward_regimes", "issued_at"),
-    ("rival_forward_path_targets", "issued_at"),
+    ("perp_forward_audit", "issued_at", 45),
+    ("rival_forward_model_lineage", "issued_at", 45),
+    ("perp_forward_regimes", "issued_at", 45),
+    ("rival_forward_path_targets", "issued_at", 35),
+    ("rival_advance_forecasts", "issued_at", 45),
+    ("rival_advance_readiness", "checked_at", 45),
 )
 
 # A shadow row is folded when a score-hours bucket exists on exactly the
@@ -198,11 +226,11 @@ def run(store, now: datetime | None = None) -> dict[str, int]:
     if _exists(store, "rival_liq1_features"):
         _part(done, failures, "retired_liq_inputs",
               store, "rival_liq1_features", "1=1", ())
-    cutoff = (stamp - timedelta(days=KEEP_DAYS)).isoformat()
-    for table, column in AGED_TABLES:
+    for table, column, days in AGED_TABLES:
         if _exists(store, table):
-            _part(done, failures, f"older_than_{KEEP_DAYS}d:{table}",
-                  store, table, f"{column}<?", (cutoff,))
+            _part(done, failures, f"older_than_{days}d:{table}",
+                  store, table, f"{column}<?",
+                  ((stamp - timedelta(days=days)).isoformat(),))
     post = (stamp - timedelta(days=POST_SETTLEMENT_DAYS)).isoformat()
     if _exists(store, "rival_forward_paths"):
         _part(done, failures,
@@ -210,14 +238,23 @@ def run(store, now: datetime | None = None) -> dict[str, int]:
               store, "rival_forward_paths",
               "(state='settled' OR settled_at IS NOT NULL) AND issued_at<?",
               (post,))
+    quote_cutoff = (stamp - timedelta(days=QUOTE_EVIDENCE_DAYS)).isoformat()
     for table in ("rival_family_quote_shadow", "rival_stream_shadow"):
         if _exists(store, table):
-            # MISSED_EXIT rows have exit_at NULL: held, never matched here.
             _part(done, failures,
-                  f"exited_older_than_{POST_SETTLEMENT_DAYS}d:{table}",
+                  f"exited_older_than_{QUOTE_EVIDENCE_DAYS}d:{table}",
                   store, table,
                   "state='EXIT_QUOTED' AND exit_at IS NOT NULL AND issued_at<?",
-                  (post,))
+                  (quote_cutoff,))
+            # MISSED_EXIT is terminal (observers select only OPEN rows
+            # for exits, and only OPEN rows ever become MISSED_EXIT), so
+            # the issued_at anchor is safe: a missed row can never gain
+            # an exit quote after the fact.
+            _part(done, failures,
+                  f"missed_older_than_{QUOTE_EVIDENCE_DAYS}d:{table}",
+                  store, table,
+                  "state='MISSED_EXIT' AND issued_at<?",
+                  (quote_cutoff,))
     if _exists(store, "rival_polymarket_observations"):
         _part(done, failures,
               f"learned_older_than_{POST_SETTLEMENT_DAYS}d:"

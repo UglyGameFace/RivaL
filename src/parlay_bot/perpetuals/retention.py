@@ -48,13 +48,23 @@ connection, so no long lock and no long-held pooled connection):
    gate-neutral (a target counts as covered only through an EXIT_QUOTED
    row) — so missed rows are deleted on the same 35-day issued_at
    anchor instead of being held forever.
-7. **Candle hot window (DB diet Step 3).** A perp candle older than
-   ``CANDLE_HOT_DAYS`` (90 days) by opened_at is deleted only when a
-   verified Drive archive receipt exists on exactly the candle's key
-   (venue, contract, quote, interval_minutes, opened_at) — the per-row
-   check is inside the delete predicate itself. Failure-atomic: no
-   receipt, no delete; a candle inside the hot window is never deleted
-   by this rule, receipted or not.
+7. **Candle hot window (DB diet Step 3; evidence-window bound added
+   2026-11-30).** A perp candle older than ``CANDLE_HOT_DAYS`` (90 days)
+   by opened_at is deleted only when a verified Drive archive receipt
+   exists on exactly the candle's key (venue, contract, quote,
+   interval_minutes, opened_at) — the per-row check is inside the delete
+   predicate itself. Failure-atomic: no receipt, no delete; a candle
+   inside the hot window is never deleted by this rule, receipted or
+   not. A candle inside the six-complete-months evidence window (opened
+   on or after ``six_complete_months_start``) is likewise never deleted:
+   the history auditor certifies exactly that window, and the measured
+   2026-11-30 inventory showed the unbounded rule deleting the archived
+   head of every venue's window (receipts Apr 1–Jun 24, stored bars only
+   from Jun 25) while the recovery cursors had already walked past it,
+   leaving a permanent head gap no walk could durably refill — a
+   re-inserted candle matches its old receipt and was re-deleted.
+   Candles fall out of the evidence window monthly and become deletable
+   then (they are far past the hot window by construction).
 
 Nothing else is touched: promotion records, early stops and the Model Lab
 tables stay.
@@ -63,6 +73,8 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime, timedelta
+
+from parlay_bot.perpetuals.history_inventory import six_complete_months_start
 
 _LOG = logging.getLogger(__name__)
 
@@ -272,12 +284,15 @@ def run(store, now: datetime | None = None) -> dict[str, int]:
             _exists(store, "perp_candle_archive_receipts"):
         # DB diet Step 3: failure-atomic — the receipt check is inside
         # the predicate, so an unreceipted candle can never match, and
-        # the age check keeps every candle inside the hot window.
+        # the age check keeps every candle inside the hot window. The
+        # evidence-floor check keeps every candle the six-month auditor
+        # can still certify (rule 7): both bounds must pass to delete.
         _part(done, failures,
               f"archived_older_than_{CANDLE_HOT_DAYS}d:perp_market_candles",
               store, "perp_market_candles",
-              f"opened_at<? AND {_ARCHIVED}",
-              ((stamp - timedelta(days=CANDLE_HOT_DAYS)).isoformat(),))
+              f"opened_at<? AND opened_at<? AND {_ARCHIVED}",
+              ((stamp - timedelta(days=CANDLE_HOT_DAYS)).isoformat(),
+               six_complete_months_start(stamp).isoformat()))
     if any(done.values()):
         _LOG.info("RivaL prediction cleanup deleted %s",
                   ", ".join(f"{k}={v}" for k, v in done.items() if v))

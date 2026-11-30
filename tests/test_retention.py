@@ -212,24 +212,31 @@ def test_candle_hot_window_deletes_only_receipted_candles_older_than_90d(
             conn.execute("CREATE TABLE perp_candle_archive_receipts (venue TEXT, "
                          "contract TEXT, quote TEXT, interval_minutes INTEGER, "
                          "opened_at TEXT, batch_id TEXT, archived_at TEXT)")
-            old = NOW - timedelta(days=100)
+            # NOW is 2026-12-30, so the six-complete-months evidence
+            # floor is 2026-06-01: only a receipted candle older than
+            # BOTH 90 days and that floor may be deleted.
+            old = NOW - timedelta(days=250)
             young = NOW - timedelta(days=30)
-            _candle(conn, opened=old)                       # receipted + old: deleted
+            in_window = NOW - timedelta(days=100)
+            _candle(conn, opened=old)                       # receipted + past floor: deleted
             _receipt(conn, opened=old)
-            _candle(conn, opened=old + timedelta(days=1))   # old, no receipt: held
+            _candle(conn, opened=old + timedelta(days=1))   # past floor, no receipt: held
             _candle(conn, opened=young)                     # receipted, young: held
             _receipt(conn, opened=young)
             _candle(conn, opened=old + timedelta(days=2))   # receipt on the wrong
             _receipt(conn, opened=old + timedelta(days=2), interval=15)  # key: held
+            _candle(conn, opened=in_window)                 # receipted + >90d but
+            _receipt(conn, opened=in_window)                # inside evidence window: held
         done = retention.run(store, now=NOW)
         assert done["archived_older_than_90d:perp_market_candles"] == 1
         with store.connect() as conn:
             kept = sorted(r["opened_at"] for r in conn.execute(
                 "SELECT opened_at FROM perp_market_candles"))
         assert kept == sorted([
-            (NOW - timedelta(days=99)).isoformat(),
+            (NOW - timedelta(days=249)).isoformat(),
             (NOW - timedelta(days=30)).isoformat(),
-            (NOW - timedelta(days=98)).isoformat(),
+            (NOW - timedelta(days=248)).isoformat(),
+            (NOW - timedelta(days=100)).isoformat(),
         ])
         # Repeat is a no-op: the held rows never become deletable.
         assert retention.run(store, now=NOW)[
@@ -316,8 +323,11 @@ def test_one_part_failure_does_not_starve_later_parts(tmp_path, monkeypatch):
             conn.execute("CREATE TABLE perp_candle_archive_receipts (venue TEXT, "
                          "contract TEXT, quote TEXT, interval_minutes INTEGER, "
                          "opened_at TEXT, batch_id TEXT, archived_at TEXT)")
-            _candle(conn, opened=NOW - timedelta(days=100))
-            _receipt(conn, opened=NOW - timedelta(days=100))
+            # Past both the 90-day hot window and the six-month
+            # evidence floor (2026-06-01 at NOW), so the candle part
+            # may delete it.
+            _candle(conn, opened=NOW - timedelta(days=250))
+            _receipt(conn, opened=NOW - timedelta(days=250))
         _fail_on(monkeypatch, "SUBSTR")
         with pytest.raises(retention.RetentionPartFailure) as caught:
             retention.run(store, now=NOW)

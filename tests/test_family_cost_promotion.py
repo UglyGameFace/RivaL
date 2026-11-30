@@ -343,12 +343,19 @@ def test_valid_records_rate_boundaries():
 def _corrupt_one_forecast(store):
     """Make exactly one seeded forecast invalid at the scoring stage:
     its recorded Brier no longer matches its forecast and outcome, so
-    the evaluator counts it invalid and excludes it from scoring."""
+    the evaluator counts it invalid and excludes it from scoring.
+    Addressed by natural key so it runs on both test dialects."""
     with store.connect() as conn:
+        row = conn.execute(
+            """SELECT venue, family, reference_opened_at
+               FROM rival_model_shadow_forecasts
+               ORDER BY target_opened_at, reference_opened_at
+               LIMIT 1""",
+        ).fetchone()
         conn.execute(
             """UPDATE rival_model_shadow_forecasts SET model_brier=0.5
-               WHERE rowid=(SELECT MIN(rowid)
-                            FROM rival_model_shadow_forecasts)""",
+               WHERE venue=? AND family=? AND reference_opened_at=?""",
+            (row["venue"], row["family"], row["reference_opened_at"]),
         )
 
 

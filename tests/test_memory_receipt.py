@@ -439,3 +439,128 @@ def test_census_start_and_log_job_census_never_raise(monkeypatch):
     assert memory_receipt.census_start() is None
     assert memory_receipt.log_job_census("archive", None) == ""
     assert memory_receipt.log_job_census("archive", (0, {}, {})) == ""
+
+
+class _FakeCensusConn:
+    """Connection double recording every execute for field assertions."""
+
+    def __init__(self, calls):
+        self._calls = calls
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, params=()):
+        self._calls.append((sql, tuple(params)))
+        import types
+
+        return types.SimpleNamespace(rowcount=1)
+
+
+class _FakeCensusStore:
+    """Store double with just the surface MemoryCensusLog touches."""
+
+    def __init__(self):
+        import types
+
+        self.database = types.SimpleNamespace(
+            auto_increment_primary_key="INTEGER PRIMARY KEY AUTOINCREMENT")
+        self.calls = []
+
+    def connect(self):
+        return _FakeCensusConn(self.calls)
+
+
+def _synthetic_pair():
+    from collections import Counter
+
+    mib = memory_receipt.MIB
+    before = (100 * mib, Counter({"dict": 1}), Counter({"dict": mib}))
+    after = (112 * mib, Counter({"dict": 9}), Counter({"dict": 3 * mib}))
+    return before, after
+
+
+def test_log_job_census_persists_the_row_with_correct_fields(monkeypatch):
+    """With a store, the census reading lands in rival_memory_census_runs
+    with the same numbers the stdout line carries -- the durable copy
+    whose absence made the 2026-11-30 classification window
+    unrecoverable."""
+    from datetime import UTC, datetime
+
+    before, after = _synthetic_pair()
+    monkeypatch.setattr(memory_receipt, "census_snapshot", lambda: after)
+    store = _FakeCensusStore()
+    line = memory_receipt.log_job_census("archive", before, store)
+    assert "rss_delta_mb=12" in line
+    inserts = [(sql, params) for sql, params in store.calls
+               if sql.lstrip().upper().startswith("INSERT")]
+    assert len(inserts) == 1
+    _, params = inserts[0]
+    job, recorded_at, rss_before, rss_after, rss_delta, top_counts, top_bytes = params
+    assert job == "archive"
+    stamp = datetime.fromisoformat(recorded_at)
+    assert stamp.tzinfo is not None
+    assert abs((datetime.now(UTC) - stamp).total_seconds()) < 60
+    assert (rss_before, rss_after, rss_delta) == (100, 112, 12)
+    assert top_counts == "dict+8"
+    assert top_bytes == "dict+2.0"
+
+
+def test_memory_census_log_round_trip_on_a_real_store(tmp_path):
+    """The stored row reads back verbatim through latest(), and a
+    second run for the same job appends rather than overwriting."""
+    from parlay_bot.discord_app.memory_census_log import MemoryCensusLog
+    from parlay_bot.storage.hot import SQLiteHotStore
+
+    store = SQLiteHotStore(tmp_path / "census.sqlite")
+    try:
+        log = MemoryCensusLog(store)
+        assert log.latest("archive") is None
+        from datetime import UTC, datetime
+
+        written = log.record_run(
+            job="archive", recorded_at=datetime.now(UTC),
+            rss_before_mb=100, rss_after_mb=112, rss_delta_mb=12,
+            top_counts="dict+8", top_bytes="dict+2.0")
+        assert written == 1
+        row = log.latest("archive")
+        assert row["job"] == "archive"
+        assert row["rss_before_mb"] == 100
+        assert row["rss_after_mb"] == 112
+        assert row["rss_delta_mb"] == 12
+        assert row["top_counts"] == "dict+8"
+        assert row["top_bytes"] == "dict+2.0"
+        log.record_run(
+            job="archive", recorded_at=datetime.now(UTC),
+            rss_before_mb=112, rss_after_mb=112, rss_delta_mb=0,
+            top_counts="", top_bytes="")
+        with store.connect() as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) AS n FROM rival_memory_census_runs"
+            ).fetchone()["n"]
+        assert count == 2
+    finally:
+        store.close()
+
+
+def test_log_job_census_survives_a_failing_store(monkeypatch, caplog):
+    """Persistence is best-effort: a store that raises on connect must
+    not break the job -- the line is still emitted and returned, with
+    a warning naming the failure."""
+    before, after = _synthetic_pair()
+    monkeypatch.setattr(memory_receipt, "census_snapshot", lambda: after)
+
+    class _DeadStore:
+        def connect(self):
+            raise RuntimeError("database is gone")
+
+    with caplog.at_level(logging.WARNING,
+                         logger="parlay_bot.discord_app.memory_receipt"):
+        line = memory_receipt.log_job_census("archive", before, _DeadStore())
+    assert line == ("memory census job=archive rss_delta_mb=12 "
+                    "top_counts=[dict+8] top_bytes=[dict+2.0]")
+    assert any("persist for job=archive failed" in r.getMessage()
+               for r in caplog.records)

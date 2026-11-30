@@ -26,7 +26,9 @@ import gc
 import logging
 import sys
 from collections import Counter
+from datetime import UTC, datetime
 
+from parlay_bot.discord_app.memory_census_log import MemoryCensusLog
 from parlay_bot.perpetuals import host_memory
 
 _LOG = logging.getLogger(__name__)
@@ -377,7 +379,7 @@ def census_delta(before, after) -> dict:
     }
 
 
-def log_job_census(job: str, before) -> str:
+def log_job_census(job: str, before, store=None) -> str:
     """Take the after snapshot for ``job`` and log its census delta line.
 
     One INFO line per run: ``memory census job=<name> rss_delta_mb=<n>
@@ -385,11 +387,20 @@ def log_job_census(job: str, before) -> str:
     caller passes the before snapshot from census_start() and its
     control flow is unchanged; a missing or unreadable bracket logs
     nothing and returns "". Returns the logged line (for tests).
+
+    When ``store`` is given, the same reading is also persisted to
+    rival_memory_census_runs (see memory_census_log), best-effort: the
+    stdout line alone left the 2026-11-28 -> 2026-11-30 classification
+    window unrecoverable, because Discloud retains seconds of it and
+    restarts erase the rest. A persistence failure logs a warning and
+    the line is still emitted and returned, exactly as before.
     """
     if before is None:
         return ""
     try:
-        delta = census_delta(before, census_snapshot())
+        after = census_snapshot()
+        recorded_at = datetime.now(UTC)
+        delta = census_delta(before, after)
     except Exception:  # noqa: BLE001 - instrumentation must not break jobs
         _LOG.warning("RivaL memory census for job=%s unavailable", job,
                      exc_info=True)
@@ -398,4 +409,23 @@ def log_job_census(job: str, before) -> str:
             f" top_counts=[{delta['top_counts'] or 'none'}]"
             f" top_bytes=[{delta['top_bytes'] or 'none'}]")
     _LOG.info("RivaL %s", line)
+    if store is not None:
+        _persist_job_census(store, job, before, after, delta, recorded_at)
     return line
+
+
+def _persist_job_census(store, job, before, after, delta, recorded_at) -> None:
+    """Best-effort durable copy of one job census reading.
+
+    Swallows every failure into a warning: the census is additive
+    instrumentation and must never break the job it brackets.
+    """
+    try:
+        MemoryCensusLog(store).record_run(
+            job=job, recorded_at=recorded_at,
+            rss_before_mb=before[0] // MIB, rss_after_mb=after[0] // MIB,
+            rss_delta_mb=delta["rss_delta_mb"],
+            top_counts=delta["top_counts"], top_bytes=delta["top_bytes"])
+    except Exception:  # noqa: BLE001 - instrumentation must not break jobs
+        _LOG.warning("RivaL memory census persist for job=%s failed", job,
+                     exc_info=True)

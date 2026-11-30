@@ -2128,7 +2128,8 @@ class RivalDiscordClient(discord.Client):
                 raise
             except Exception:  # noqa: BLE001 - backup must never affect the bot
                 _LOG.exception("RivaL records backup failed; retrying next hour")
-            await asyncio.to_thread(log_job_census, "records_backup", _census_before)
+            await asyncio.to_thread(log_job_census, "records_backup", _census_before,
+                                    self.store)
             await asyncio.sleep(3600)
 
     async def _status_loop(self) -> None:
@@ -2833,7 +2834,8 @@ class RivalDiscordClient(discord.Client):
             except Exception:  # noqa: BLE001 - the lab must never stop the bot
                 _LOG.warning("RivaL model lab review failed; retrying next round",
                              exc_info=True)
-            await asyncio.to_thread(log_job_census, "model_lab_review", _census_before)
+            await asyncio.to_thread(log_job_census, "model_lab_review", _census_before,
+                                    self.store)
             # Fixed :17/:47 phase (see _phase_sleep_seconds): the review
             # must not drift into the benefit warm or the :00/:30 cycles.
             await asyncio.sleep(_phase_sleep_seconds(
@@ -3169,7 +3171,8 @@ class RivalDiscordClient(discord.Client):
                     await asyncio.to_thread(warm_page_reads, self.perp_collector.market)
                 except Exception:  # noqa: BLE001 - optional page context
                     _LOG.exception("RivaL Performance page refresh failed")
-            await asyncio.to_thread(log_job_census, "snapshot_build", _census_before)
+            await asyncio.to_thread(log_job_census, "snapshot_build", _census_before,
+                                    self.store)
             # Fixed :07/:37 phase (see _phase_sleep_seconds): the warm
             # must not drift into the Model Lab review or :00/:30 cycles.
             await asyncio.sleep(_phase_sleep_seconds(7))
@@ -4240,7 +4243,8 @@ class RivalDiscordClient(discord.Client):
             except Exception:  # noqa: BLE001 - background archive must not kill Discord
                 _LOG.exception("RivaL cold archive cycle failed safely")
 
-            await asyncio.to_thread(log_job_census, "archive", _census_before)
+            await asyncio.to_thread(log_job_census, "archive", _census_before,
+                                    self.store)
             await asyncio.sleep(self.settings.rival_archive_run_seconds)
 
     # Every background worker, so shutdown cancels all of them, not a

@@ -51,7 +51,7 @@ def test_reject_forged_wrong_price_time_or_duplicate(rows):
 
 
 def test_chain_launch_and_future_restrictions():
-    for month in ("2021-01", "2023-10", "2099-11", "2023-13", "202311"):
+    for month in ("2021-01", "2023-10", "2027-01", "2023-13", "202311"):
         with pytest.raises(HistoryImportError):
             month_bounds(month)
 

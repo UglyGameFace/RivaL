@@ -36,6 +36,17 @@ CONFIRM_AFTER = timedelta(minutes=10)
 # this leg, revisit this exemption: a genuinely-down binance connection
 # must alert once rather than stay silent.
 BINANCE_BLOCKED_PREFIX = "feed:binance:"
+# REVISIT (owner decision 2026-12-01): XMarket shadow issuance is OFF by
+# the owner's waste-stop order (2026-11-30), so a stored gate-passing fit
+# with incumbent forecasts but no XMarket shadow rows is the intended
+# state, not a failure. The incident row is kept (the xmarket watchdog
+# receipt and the status surfaces still read it) and one counted info
+# line is logged per boot instead; the scopes' resolve/reopen flap was
+# re-firing a Sentry error on every reopen (~5 error events/hour across
+# the five scopes on 2026-12-01). REVISIT: if XMarket shadow issuance
+# resumes, remove this exemption in the same change — silence from these
+# keys would then mean issuance is genuinely broken and must alert again.
+XMARKET_NO_SHADOWS_PREFIX = "xmarket:no_shadows:"
 # A challenger counts as in use if it issued a forecast this recently.
 BACKLOG_GRACE = timedelta(minutes=10)
 REGRESSION_IN_USE_WITHIN = timedelta(minutes=30)
@@ -81,6 +92,9 @@ class RuntimeHealthMonitor:
         self._regression_cache: tuple[datetime, dict[str, str]] | None = None
         self._regression_failed_at: datetime | None = None
         self._escalated: set[str] = set()
+        # XMarket no-shadow scopes whose one-per-boot quieted info line
+        # has already been logged (see XMARKET_NO_SHADOWS_PREFIX).
+        self._xmarket_quieted: set[str] = set()
         # The same aggregate per stream and horizon, for the early-stop rule.
         self._paired_scores: tuple[dict, ...] = ()
         self._paired_in_use_since: str | None = None
@@ -734,7 +748,19 @@ class RuntimeHealthMonitor:
             if status == "RESOLVED":
                 self._escalated.discard(key)
             if status == "OPEN":
-                if key.startswith("regression:"):
+                if key.startswith(XMARKET_NO_SHADOWS_PREFIX):
+                    # Shadow issuance is off by owner order (see
+                    # XMARKET_NO_SHADOWS_PREFIX above): the incident row
+                    # keeps tracking, but a reopen must not re-fire a
+                    # Sentry error. One counted info line per boot;
+                    # further reopens this boot stay silent here.
+                    if key not in self._xmarket_quieted:
+                        self._xmarket_quieted.add(key)
+                        _LOG.info(
+                            "RivaL HEALTH ALERT %s: %s (XMarket shadow "
+                            "issuance off by owner order; quieted)",
+                            key, detail)
+                elif key.startswith("regression:"):
                     # A test model losing to the main model is the trial
                     # working as designed: promotion stays gated and the
                     # early-stop rule cuts it. Owner decision (Nov 11): no

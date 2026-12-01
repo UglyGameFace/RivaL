@@ -142,3 +142,74 @@ def test_binance_never_attempted_without_a_block_still_alerts(monitor, caplog):
     assert _errors(caplog) == [(
         "RivaL HEALTH ALERT feed:binance:BTC: never attempted "
         "(still failing after 10 min)")]
+
+
+def _no_shadows_detail(asset, horizon):
+    return (
+        f"{asset} {horizon}m has a stored gate-passing XMarket fit and "
+        f"180 recent incumbent forecasts but no XMarket shadow rows in "
+        "the same completed window; check active model pin, native "
+        "source timing and dispersion candles")
+
+
+XMARKET_NO_SHADOWS = {
+    f"xmarket:no_shadows:{asset}:{horizon}": _no_shadows_detail(asset, horizon)
+    for asset, horizon in (
+        ("BTC", 15), ("BTC", 60), ("SOL", 15), ("XRP", 15), ("XRP", 60))
+}
+
+
+def _incident(monitor, key):
+    with monitor.store.connect() as conn:
+        return conn.execute(
+            "SELECT state,occurrence_count FROM rival_runtime_health_incidents "
+            "WHERE issue_key=?", (key,)).fetchone()
+
+
+def test_xmarket_no_shadows_never_escalates_but_stays_tracked(monitor, caplog):
+    # Owner decision 2026-12-01: XMarket shadow issuance is off by the
+    # owner's waste-stop order, so no-shadows is the intended state. The
+    # incident row keeps tracking (including the resolve/reopen flap and
+    # its occurrence count); a Sentry error never fires, and the one
+    # counted info line is logged once per boot, not per reopen.
+    key = "xmarket:no_shadows:BTC:15"
+    fault = {key: XMARKET_NO_SHADOWS[key]}
+    t0 = monitor.started_at + timedelta(minutes=30)
+    with caplog.at_level(logging.INFO, logger="parlay_bot.perpetuals.runtime_health"):
+        monitor.publish(fault, now=t0)
+        monitor.publish(fault, now=t0 + timedelta(minutes=2))   # still open
+        row = _incident(monitor, key)
+        assert (row["state"], row["occurrence_count"]) == ("OPEN", 1)
+        monitor.publish({}, now=t0 + timedelta(minutes=4))      # clears
+        assert _incident(monitor, key)["state"] == "RESOLVED"
+        monitor.publish(fault, now=t0 + timedelta(minutes=6))   # reopen flap
+        row = _incident(monitor, key)
+        assert (row["state"], row["occurrence_count"]) == ("OPEN", 2)
+    assert _errors(caplog) == []
+    quieted = [m for m in _quieted(caplog) if key in m]
+    assert len(quieted) == 1
+    assert "180 recent incumbent forecasts" in quieted[0]
+
+
+def test_xmarket_no_shadows_all_scopes_quieted(monitor, caplog):
+    t0 = monitor.started_at + timedelta(minutes=30)
+    with caplog.at_level(logging.INFO, logger="parlay_bot.perpetuals.runtime_health"):
+        monitor.publish(XMARKET_NO_SHADOWS, now=t0)
+        monitor.publish(XMARKET_NO_SHADOWS, now=t0 + timedelta(minutes=2))
+    assert _errors(caplog) == []
+    assert len(_quieted(caplog)) == 5
+    for key in XMARKET_NO_SHADOWS:
+        assert _incident(monitor, key)["state"] == "OPEN"
+
+
+def test_xmarket_quieting_does_not_leak_to_other_faults(monitor, caplog):
+    # Only the no-shadows scopes are quieted: a different fault in the
+    # same publish still escalates to an error at once, exactly as before.
+    faults = {**XMARKET_NO_SHADOWS,
+              "learning_stalled": "last completed cycle 20m ago"}
+    t0 = monitor.started_at + timedelta(minutes=30)
+    with caplog.at_level(logging.INFO, logger="parlay_bot.perpetuals.runtime_health"):
+        monitor.publish(faults, now=t0)
+    assert _errors(caplog) == [
+        "RivaL HEALTH ALERT learning_stalled: last completed cycle 20m ago"]
+    assert len(_quieted(caplog)) == 5

@@ -95,6 +95,14 @@ class Settings(BaseSettings):
     # the same hourly cycle from the public (unauthenticated) API.
     rival_n1_kalshi_threshold_enabled: bool = Field(default=True)
     rival_n1_collection_seconds: int = Field(default=3600, ge=600, le=21600)
+    # Stock prediction-markets lane, slice 1 (2026-12-01): shadow
+    # collection of Kalshi/Polymarket stock-index and single-name daily
+    # markets plus Yahoo underlying levels, on the hybrid session grid.
+    # Public unauthenticated reads only -- no credentials exist for this
+    # lane. Collection only and silent: no issuance, no grading, no
+    # Discord output. Snapshots keep 35 days via retention.AGED_TABLES.
+    rival_stock_lane_enabled: bool = Field(default=True)
+    rival_stock_collection_seconds: int = Field(default=60, ge=30, le=3600)
     # Shared, read-only websocket feeds; offload only verified quote samples
     # into forward shadow research. Never persist a database row per tick.
     rival_stream_enabled: bool = Field(default=True)

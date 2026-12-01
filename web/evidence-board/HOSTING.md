@@ -42,3 +42,47 @@ Losing a ChatGPT membership does **not** delete Cloudflare Workers, a custom dom
 ## Unattended publication reliability
 
 The trusted main-branch publisher attempts a ten-minute GitHub Actions schedule, but scheduled runs are best-effort and have been observed to skip. Successful main pushes, production-release verification and the independently scheduled hourly Discloud uptime workflow provide additional publication opportunities. Every fallback uses the evidence workflow's own OIDC identity and re-reads the host, database, and Drive, without inheriting any other workflow's artifacts or access. A recent signed publication was independently confirmed after the deployed collector authorization mismatch was repaired. Remaining GitHub schedule gaps must still be displayed as stale or unavailable. The site can be owned and recovered in Cloudflare and GitHub without a ChatGPT membership.
+
+## Live stream relay (2026-12-01, LIVE-RELAY-SPEC.md)
+
+The board also carries a **live delta layer** on top of the signed
+receipts. It changes nothing about the receipt pipeline above: receipts
+remain the base layer, the audit record, and the fallback, on their
+existing 10-minute cadence.
+
+- **Path:** the bot (which nothing can reach inbound) pushes
+  HMAC-SHA256-signed delta batches outbound to the collector's
+  `POST /stream/ingest`. The collector's `BoardLiveDO` Durable Object
+  (SQLite, singleton named `board`) holds receipt-base + deltas and
+  serves them to this Worker. Stream state lives in the object's own
+  storage — the stream writes **nothing** to D1.
+- **Bindings:** the collector carries `BOARD_LIVE`
+  (durable_object_namespace → `BoardLiveDO`) and the optional secrets
+  `RIVAL_STREAM_HMAC_SECRET` / `RIVAL_STREAM_HMAC_SECRET_PREVIOUS`.
+  This board Worker carries one optional cross-script binding, also
+  named `BOARD_LIVE` (class `BoardLiveDO`, `script_name:
+  rival-evidence-collector`). The deploy contract
+  (`tools/deploy_evidence_worker.cjs`) creates and preserves all of
+  these; deploy the **collector first** (it creates the class), then
+  the board.
+- **The one operator step:** the stream stays dark until the operator
+  provisions the stream secret — the same value as a Discloud env var
+  on the bot app (`RIVAL_STREAM_HMAC_SECRET`, ≥ 32 bytes, plus
+  `RIVAL_LIVE_STREAM_ENABLED=1`) and as a Worker **Secret** on
+  `rival-evidence-collector`. Never commit it, never paste it into this
+  repository or a receipt. Without it, `/stream/ingest` answers 503
+  and the board behaves exactly as the receipt-only board.
+- **Browser surface (read-only):** `GET /live-state` (current live
+  view as JSON; the page polls it every 15 s as a fallback) and
+  `GET /live` (WebSocket upgrade proxied to `BoardLiveDO`, which
+  pushes state on every applied batch). The page renders a stream
+  strip: LIVE (with stream age), STREAM DOWN (last contact > 45 s —
+  flagged within 60 s of the bot's stream dying), RESYNCING, or
+  hidden entirely when the stream is unavailable.
+- **Failure modes:** stream down → the board freezes at receipt-base +
+  applied deltas and the strip says STREAM DOWN; bot down → the
+  receipt freshness states take over as before; Durable Object restart
+  → state rebuilds from its own storage plus the newest receipt, and
+  the next bot snapshot completes the resync. The board never renders
+  streamed numbers as live when they are not, and never blanks because
+  the stream failed.

@@ -13,7 +13,7 @@ import math
 import time
 from datetime import UTC, datetime, timedelta
 
-from parlay_bot.perpetuals import early_stop, regime_live_model
+from parlay_bot.perpetuals import early_stop, live_stream, regime_live_model
 from parlay_bot.perpetuals.archive_model import ArchiveModelSet, archive_calls
 from parlay_bot.perpetuals.calibrated_challenger import CalibratedIncumbent
 from parlay_bot.perpetuals.cross_model import CrossModel
@@ -1023,6 +1023,9 @@ class ForwardAccuracyMonitor:
         (rowcount 1), so graded + no_trade == resolved by construction.
         """
         updates: list[tuple[str, tuple, bool]] = []
+        # Parallel to updates: the live-stream grade for graded rows,
+        # None for no-trade rows (they settle without a comparable grade).
+        graded_meta: list[tuple[str, int, float] | None] = []
         for pred in pending:
             try:
                 observed = utc(datetime.fromisoformat(
@@ -1054,6 +1057,7 @@ class ForwardAccuracyMonitor:
                         now.isoformat(), value, pred["venue"], pred["contract"],
                         pred["quote"], pred["horizon_minutes"],
                         pred["model_version"], pred["reference_opened_at"]), True))
+                    graded_meta.append(None)
                     continue
                 label = int(value > previous)
                 updates.append((_GRADED_SETTLE_SQL, (
@@ -1061,6 +1065,13 @@ class ForwardAccuracyMonitor:
                     (b - label) ** 2, pred["venue"], pred["contract"],
                     pred["quote"], pred["horizon_minutes"],
                     pred["model_version"], pred["reference_opened_at"]), False))
+                # Live stream relay: remember the grade for this update
+                # so the landing loop can emit it if — and only if —
+                # the update actually lands (rowcount 1).
+                graded_meta.append((
+                    (f"{pred['venue']}|{pred['contract']}|{pred['quote']}|"
+                     f"{pred['horizon_minutes']}|{pred['reference_opened_at']}"),
+                    label, (p - label) ** 2))
             except (ValueError, TypeError, ArithmeticError):
                 _LOG.warning("Prospective settlement skipped corrupt market row")
         # All grades on one connection (they each took their own, about 100
@@ -1068,13 +1079,23 @@ class ForwardAccuracyMonitor:
         resolved = graded = no_trade = 0
         if updates:
             with self.store.connect() as conn:
-                for sql, params, is_no_trade in updates:
+                for (sql, params, is_no_trade), meta in zip(
+                        updates, graded_meta):
                     landed = int(conn.execute(sql, params).rowcount == 1)
                     resolved += landed
                     if is_no_trade:
                         no_trade += landed
                     else:
                         graded += landed
+                        if landed and meta is not None:
+                            # Emit-only (LIVE-RELAY-SPEC.md): the grade
+                            # has landed; patch the streamed call by id.
+                            live_stream.note_settled(at=now)
+                            live_stream.emit(
+                                "call_graded", call_id=meta[0],
+                                outcome_up=meta[1],
+                                brier=round(meta[2], 6),
+                                settled_at=now.isoformat())
         return resolved, graded, no_trade
 
     def _settle(self, now: datetime) -> int:
@@ -1887,6 +1908,27 @@ class ForwardAccuracyMonitor:
                         issued += int(record.rowcount == 1)
                         metrics["duplicate_forecasts"] += int(record.rowcount == 0)
                     self._lap("write", mark)
+                    if record.rowcount == 1:
+                        # Live stream relay (LIVE-RELAY-SPEC.md): the
+                        # issuance transaction has closed, so the call
+                        # is real. Emit-only hooks — a bounded deque
+                        # append on the streamer, never I/O, never a
+                        # database read; a no-op while the stream is dark.
+                        live_stream.note_issued(at=issued_at)
+                        live_stream.emit("recent_call", row={
+                            "call_id": (
+                                f"{venue}|{contract}|{quote}|{horizon}|"
+                                f"{utc(last.opened_at).isoformat()}"),
+                            "asset": asset, "venue": venue,
+                            "contract": contract, "quote": quote,
+                            "horizon": horizon,
+                            "probability_up": probability,
+                            "baseline_up": baseline,
+                            "direction": "UP" if probability >= 0.5 else "DOWN",
+                            "issued_at": issued_at.isoformat(),
+                            "target_opened_at": target_open.isoformat(),
+                            "status": "open", "model_version": MODEL,
+                        })
                     if record.rowcount == 1 and ISSUE_CROSS_V1_CHALLENGERS:
                         cross_pending.append({
                             "venue": venue, "contract": contract, "quote": quote,

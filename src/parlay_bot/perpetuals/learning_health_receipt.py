@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -1184,12 +1185,43 @@ def _xmarket_progress(store, now: datetime) -> dict:
         return {"status": "read_unavailable", "shadow_only": True}
 
 
+def _stream_live_grading(report: dict) -> None:
+    """Live stream relay (LIVE-RELAY-SPEC.md): this reader computes the
+    live-grading blocks the board renders, so it is their emit owner.
+    One-shot flush before exit; env-gated and dark by default; a stream
+    failure never touches the report this process exists to print."""
+    try:
+        from parlay_bot.perpetuals import live_stream
+
+        streamer = live_stream.build_from_env(spool=False)
+        if streamer is None:
+            return
+        live_stream.configure(streamer)
+        grading = report.get("live_grading") or {}
+        for block in list(grading.get("tests") or []) + list(
+                grading.get("completed_tests") or []):
+            if isinstance(block, dict) and block.get("id"):
+                live_stream.emit("live_grading", block=block)
+        streamer.flush_once()
+    except Exception:  # noqa: BLE001 - the printed report is the
+        # product; a stream failure is noted on stderr only, never in it
+        print("live stream emit failed", file=sys.stderr)
+    finally:
+        try:
+            from parlay_bot.perpetuals import live_stream
+
+            live_stream.configure(None)
+        except Exception:  # noqa: BLE001
+            print("live stream cleanup failed", file=sys.stderr)
+
+
 def main() -> int:
     try:
         report = read_receipt()
     except Exception as exc:  # noqa: BLE001 - never disclose DSN/SQL
         report = {"outcome": "unverified", "reason": "host_read_exception",
                   "error_class": type(exc).__name__}
+    _stream_live_grading(report)
     print(MARKER + json.dumps(report, sort_keys=True))
     return 0 if report["outcome"] == "verified" else 1
 

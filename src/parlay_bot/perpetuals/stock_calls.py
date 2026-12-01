@@ -137,6 +137,16 @@ def realized_vol_from_closes(closes: list[float]) -> float | None:
     return math.sqrt(variance)
 
 
+def prior_close_from_bars(bars: list[tuple[date, float]],
+                          day: date) -> float | None:
+    """The close of the last bar dated strictly before ``day``."""
+    prior: float | None = None
+    for bar_day, close in bars:
+        if bar_day < day and close > 0:
+            prior = close
+    return prior
+
+
 def yahoo_symbol(underlying: str) -> str:
     return YAHOO_SYMBOL.get(underlying, underlying)
 
@@ -180,6 +190,7 @@ class StockCalls:
         self._lock = threading.RLock()
         self._ready = False
         self._vol_cache: dict[tuple[str, date], float] = {}
+        self._prior_cache: dict[tuple[str, date], float] = {}
 
     def initialize(self) -> None:
         if self._ready:
@@ -253,6 +264,51 @@ class StockCalls:
         return float(dict(row)["level"]) if row is not None else None
 
     # -- external reads --------------------------------------------------------
+
+    async def fetch_prior_close(self, client: httpx.AsyncClient,
+                                symbol: str, *, day: date) -> float | None:
+        """The last daily close strictly before ``day`` (Yahoo 1d bars).
+
+        A Daily Up/Down contract asks whether today's close beats the
+        PRIOR session's close -- that prior close, not today's open, is
+        the strike the market prices against. Cached per symbol+day.
+        """
+        key = (symbol, day)
+        if key in self._prior_cache:
+            return self._prior_cache[key]
+        bars: list[tuple[date, float]] = []
+        for base in (YAHOO_BASE, YAHOO_FALLBACK_BASE):
+            try:
+                response = await client.get(
+                    f"{base}/{quote(symbol, safe='')}",
+                    params={"interval": "1d", "range": "1mo"},
+                    headers={"User-Agent": "Mozilla/5.0"})
+            except Exception as exc:  # noqa: BLE001 - try the mirror host
+                _LOG.warning("stock prior-close fetch failed symbol=%s "
+                             "error=%s", symbol, type(exc).__name__)
+                continue
+            if response.status_code != 200:
+                continue
+            payload = response.json()
+            chart = payload.get("chart") if isinstance(payload, dict) else None
+            results = chart.get("result") if isinstance(chart, dict) else None
+            if isinstance(results, list) and results:
+                indicators = results[0].get("indicators") or {}
+                quotes = indicators.get("quote") or [{}]
+                raw = quotes[0].get("close") if quotes else None
+                stamps = results[0].get("timestamp") or []
+                for stamp, close in zip(stamps, raw or [], strict=False):
+                    if isinstance(close, (int, float)) \
+                            and isinstance(stamp, (int, float)):
+                        bar_day = datetime.fromtimestamp(
+                            float(stamp), UTC).astimezone(ET).date()
+                        bars.append((bar_day, float(close)))
+            if bars:
+                break
+        prior = prior_close_from_bars(bars, day)
+        if prior is not None:
+            self._prior_cache[key] = prior
+        return prior
 
     async def fetch_realized_vol(self, client: httpx.AsyncClient,
                                  symbol: str, *, day: date) -> float | None:
@@ -378,9 +434,21 @@ class StockCalls:
                 strike = market["strike_low"]
                 reference_kind = "venue_strike"
             else:
-                strike = await asyncio.to_thread(
-                    self._underlying_level_at, symbol, now, first_of_day=day)
-                reference_kind = "session_first_stamp"
+                # A Daily Up/Down contract settles against the PRIOR
+                # session's close; use it whenever the daily bars are
+                # reachable. The session's first snapshot stamp is the
+                # documented fallback, never the preference.
+                strike = None
+                if client is not None:
+                    strike = await self.fetch_prior_close(
+                        client, symbol, day=day)
+                if strike is not None:
+                    reference_kind = "yahoo_prior_close"
+                else:
+                    strike = await asyncio.to_thread(
+                        self._underlying_level_at, symbol, now,
+                        first_of_day=day)
+                    reference_kind = "session_first_stamp"
             if strike is None:
                 skip("no_strike_or_reference")
                 continue
@@ -432,6 +500,7 @@ __all__ = [
     "current_window",
     "digital_fair_value",
     "normal_cdf",
+    "prior_close_from_bars",
     "realized_vol_from_closes",
     "window_label",
     "yahoo_symbol",

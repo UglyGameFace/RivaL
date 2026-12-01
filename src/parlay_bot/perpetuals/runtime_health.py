@@ -24,6 +24,18 @@ REGRESSION_STALE = timedelta(minutes=30)
 # Faults that often clear on the next check alert only if still open this long.
 CONFIRM_PREFIXES = ("feed:",)
 CONFIRM_AFTER = timedelta(minutes=10)
+# REVISIT (owner decision 2026-11-30): the known Binance HTTP 451 geo-block
+# on the direct live leg does not escalate to a Sentry alert. The collector
+# already records the venue "blocked" in perp_feed_health and pauses it for
+# days, so the error escalation only re-fired the same unactionable alert
+# every boot (10 error events in ~3h on 2026-11-30 across the four assets).
+# The incident row is kept (the status card and host acceptance still read
+# it) and one counted info line is logged per boot instead. A binance feed
+# failing for any OTHER reason (timeout, network, invalid data) is not
+# quieted and escalates exactly as before. Once the stable relay covers
+# this leg, revisit this exemption: a genuinely-down binance connection
+# must alert once rather than stay silent.
+BINANCE_BLOCKED_PREFIX = "feed:binance:"
 # A challenger counts as in use if it issued a forecast this recently.
 BACKLOG_GRACE = timedelta(minutes=10)
 REGRESSION_IN_USE_WITHIN = timedelta(minutes=30)
@@ -681,7 +693,17 @@ class RuntimeHealthMonitor:
         # as a warning when it opens and escalated to an error (a Sentry
         # alert) only if it is still open CONFIRM_AFTER later.
         open_since = {key: row for key, row in previous.items()}
+        # The Binance 451 block is venue-wide: the collector stops after the
+        # first blocked asset, so sibling assets report "never attempted"
+        # while the attempted one reports source=blocked. Either shape is
+        # the same known block (see BINANCE_BLOCKED_PREFIX above).
+        binance_blocked = any(
+            key.startswith(BINANCE_BLOCKED_PREFIX)
+            and detail.startswith("source=blocked")
+            for key, detail in faults.items()
+        )
         escalate = []
+        quieted = []
         for key in sorted(faults):
             if not key.startswith(CONFIRM_PREFIXES) or key in self._escalated:
                 continue
@@ -690,8 +712,17 @@ class RuntimeHealthMonitor:
             if row is not None and row["state"] == "OPEN":
                 first = _parse_stamp(row.get("first_seen_at"))
             if first is not None and stamp.astimezone(UTC) - first >= CONFIRM_AFTER:
-                escalate.append(key)
+                if binance_blocked and key.startswith(BINANCE_BLOCKED_PREFIX):
+                    quieted.append(key)
+                else:
+                    escalate.append(key)
                 self._escalated.add(key)
+        for key in quieted:
+            _LOG.info(
+                "RivaL HEALTH ALERT %s: %s (known Binance HTTP 451 geo-block "
+                "on the direct leg; quieted, still failing after %d min)",
+                key, faults[key], int(CONFIRM_AFTER.total_seconds() // 60),
+            )
         for key in escalate:
             with health_alert_scope(key):
                 _LOG.error("RivaL HEALTH ALERT %s: %s (still failing after %d min)",

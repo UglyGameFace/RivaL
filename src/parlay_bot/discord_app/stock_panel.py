@@ -171,8 +171,9 @@ def _score_module(data: dict) -> str:
     wins = sum(1 for c in calls if c.get("outcome") == "win")
     losses = sum(1 for c in calls if c.get("outcome") == "loss")
     scored = wins + losses
-    lines = [f"We made {_plural(len(calls), 'call')} today. "
-             f"{scored} have a final score so far."]
+    first = (f"We made {_plural(len(calls), 'call')} today. "
+             f"{scored} have a final score so far.")
+    lines = [first]
     if scored:
         lines.append(f"Score so far: {_plural(wins, 'win')} · "
                      f"{_plural(losses, 'loss')}")
@@ -299,9 +300,9 @@ def _trust_module(data: dict) -> str | None:
     dud = [s for s in scopes.values() if s.get("family") == "dud"]
     if not dud:
         return None
-    lines = [f"To be trusted, each site needs {MIN_SETTLED} scored "
-             f"calls over {MIN_TRADING_DAYS} market days. "
-             "We are not there yet."]
+    lines = [(f"To be trusted, each site needs {MIN_SETTLED} scored "
+              f"calls over {MIN_TRADING_DAYS} market days. "
+              "We are not there yet.")]
     for scope in sorted(dud, key=lambda s: s["venue"]):
         lines.append(
             f"{_venue(scope['venue'])}: "

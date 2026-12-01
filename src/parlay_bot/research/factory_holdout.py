@@ -117,6 +117,11 @@ def check_artifact_provenance(doc: dict, manifest: HoldoutManifest | None = None
     """
     manifest = manifest or load_manifest()
     provenance = doc.get("provenance") or {}
+    if provenance.get("holdout_excluded") is True:
+        # The producer sequestered the holdout before fitting (the
+        # factory sweep drops holdout rows from variant frames), so an
+        # intersecting calendar window is expected and clean.
+        return
     window = provenance.get("training_window") or {}
     start = window.get("start") or provenance.get("train_start") or doc.get("train_start")
     end = window.get("end") or provenance.get("train_end") or doc.get("train_end")

@@ -393,8 +393,12 @@ async def test_unexpected_training_error_saves_report_and_finishes_other_familie
         census={}, out=tmp_path, publish=False)
     assert result == 1
     reports = [json.loads(path.read_text()) for path in tmp_path.glob('*report.json')]
-    assert len(reports) == 4
-    failed = next(r for r in reports if r['family'] == 'gbm_v1')
+    ordinary = [r for r in reports if not r['family'].startswith('factory_')]
+    assert len(ordinary) == 4
+    # The factory sweep (FACTORY-SPEC step 4) fits its registry variants
+    # in the same run and saves their reports beside the ordinary ones.
+    assert any(r['family'].startswith('factory_') for r in reports)
+    failed = next(r for r in ordinary if r['family'] == 'gbm_v1')
     assert failed['training_status'] == 'error'
     assert failed['gate_failures'] == ['training_exception:ValueError']
     assert failed['trace']

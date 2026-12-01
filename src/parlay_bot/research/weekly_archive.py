@@ -204,3 +204,54 @@ async def train_weekly_archive(frames: dict, *, training: dict, census: dict,
         if drive is not None:
             await drive.aclose()
     return 1 if errors else 0
+
+
+def run_retirement_pass(out: Path, *, registry_path: Path | None = None) -> dict:
+    """Automatic retirement pass (FACTORY-SPEC step 8).
+
+    Reads this run's trial ledger plus the shadow stats file the import
+    side drops beside it (``factory-shadow-stats.json``: family ->
+    {shadow_days, settled_windows, paired_gain}), decides retirements
+    under factory.retirement_decision, and writes the record:
+    ``factory-retirements.json`` (family -> reason) plus a proposed
+    registry with the statuses flipped. The proposed registry lands by
+    PR like every registry change; a retired family stops being fit as
+    soon as the registry on main carries the status, and the bot-side
+    enrollment refuses retired families immediately.
+    """
+    import json as _json
+
+    from parlay_bot.research.factory import (
+        apply_retirement,
+        load_registry,
+        retirement_decision,
+    )
+    from parlay_bot.research.factory_trials import read_trials
+
+    registry = load_registry(registry_path)
+    trials = read_trials(out / "factory-trials.jsonl")
+    outcomes: dict[str, list[str]] = {}
+    for row in trials:
+        outcomes.setdefault(str(row["family"]), []).append(str(row["outcome"]))
+    stats_path = out / "factory-shadow-stats.json"
+    shadow = _json.loads(stats_path.read_text()) if stats_path.exists() else {}
+    decisions: dict[str, str] = {}
+    for entry in registry.entries:
+        if not entry.active:
+            continue
+        family_stats = shadow.get(entry.family, {})
+        reason = retirement_decision(
+            outcomes.get(entry.family, ()),
+            shadow_days=int(family_stats.get("shadow_days", 0)),
+            settled_windows=int(family_stats.get("settled_windows", 0)),
+            paired_gain=family_stats.get("paired_gain"))
+        if reason is not None:
+            decisions[entry.family] = reason
+    (out / "factory-retirements.json").write_text(
+        _json.dumps(decisions, indent=2, sort_keys=True) + "\n")
+    if decisions:
+        text = (registry_path or Path(__file__).with_name("factory_registry.yaml")).read_text()
+        for family, reason in decisions.items():
+            text = apply_retirement(text, family, reason)
+        (out / "factory_registry.proposed.yaml").write_text(text)
+    return decisions

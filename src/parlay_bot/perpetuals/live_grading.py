@@ -449,13 +449,7 @@ def _late_window_block(store, now: datetime,
     """
     if windows is None:
         windows = fair_value_evaluation.load_windows(store)
-    # The identical composition evaluate_late_window performs; the
-    # observations are kept so the Calls feed below is built from the
-    # evaluator's own rows rather than a second, divergent extraction.
-    observations, exclusions = late_window_evaluation.collect_observations(
-        windows)
-    report = late_window_evaluation.grade_late_window(
-        observations, now=now, exclusions=exclusions)
+    report = late_window_evaluation.evaluate_late_window(windows, now=now)
     standing = report["standing"]
     floors = report["floors"]
     mean_net = standing.get("mean_net")
@@ -515,11 +509,15 @@ def _late_window_block(store, now: datetime,
             "at its registered floors."),
     }
     # The Calls feed rides the same block (receipt base layer and the
-    # live stream both carry grading blocks whole). Fail-independent:
+    # live stream both carry grading blocks whole). Its rows are the
+    # evaluator's own observations, collected here over the windows
+    # already loaded above — no extra store reads. Fail-independent:
     # a feed extraction failure omits the list — the block, its floors
     # and its legs are the test's record and must not sink with a
     # display surface.
     try:
+        observations, _exclusions = \
+            late_window_evaluation.collect_observations(windows)
         block["recent_calls"] = _late_window_recent_calls(
             windows, observations, now)
     except Exception:  # noqa: BLE001 - display surface, never the block

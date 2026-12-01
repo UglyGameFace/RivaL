@@ -313,7 +313,7 @@ def calibration_status(store, asset: str, horizon: int) -> dict:
 # A factory artifact is an archive-training document carrying a
 # ``factory`` block ({method_id, family}) produced by the registry
 # sweep. Enrollment is generalized beyond the archive_v1 payload: the
-# artifact's FEATURE_DIGEST must match a known contract (v1 or v2) and
+# artifact's FEATURE_DIGEST must match a known contract (v1-v4) and
 # its factory family must appear, active, in the registry. Enrollment
 # starts shadow issuance into the forward ledgers; Path B's
 # FamilyPromotion then treats the family as an ordinary citizen.
@@ -323,11 +323,13 @@ import os
 from parlay_bot.research import archive_features as _features_v1
 from parlay_bot.research import archive_features_v2 as _features_v2
 from parlay_bot.research import archive_features_v3 as _features_v3
+from parlay_bot.research import archive_features_v4 as _features_v4
 
 KNOWN_CONTRACT_DIGESTS = {
     _features_v1.FEATURE_DIGEST: _features_v1,
     _features_v2.FEATURE_DIGEST: _features_v2,
     _features_v3.FEATURE_DIGEST: _features_v3,
+    _features_v4.FEATURE_DIGEST: _features_v4,
 }
 
 

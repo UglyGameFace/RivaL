@@ -1,12 +1,15 @@
-"""Factory sweep contract-v3 wiring (FACTORY migration PR 2).
+"""Factory sweep contract-v4 wiring (FACTORY migration PR 2 + M5 join).
 
-The sweep now builds contract-v3 frames once per lane and fits every
-registry variant with native v3 masks. Two proofs:
+The sweep builds contract-v4 frames once per lane and fits every
+registry variant with native v4 masks. (Contract v4 is the v3
+superset plus the book_depth group; these proofs began as the v3
+wiring proofs and moved with the sweep's contract.) Two proofs:
 
-- a capturing ``_fit`` stub pins the wiring: v3 frames (100 features),
+- a capturing ``_fit`` stub pins the wiring: v4 frames (115 features),
   the contract object, ``allow_all_groups``, per-entry native masks,
-  holdout exclusion, M5's book_depth group named unavailable (not
-  silently dropped), and v3-digest trial rows;
+  holdout exclusion, M5's book_depth group named unavailable when no
+  depth frames are supplied (not silently dropped), and v4-digest
+  trial rows;
 - an UNMOCKED run of ``_sweep_factory`` drives the real
   ``archive_training.train_run`` for every BTC-lane variant -- the
   coverage whose absence hid the masking bug: before this migration
@@ -22,7 +25,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from parlay_bot.research import archive_features_v3 as v3
+from parlay_bot.research import archive_features_v4 as v4
 from parlay_bot.research import factory_trials, weekly_archive
 from parlay_bot.research.factory import load_registry
 
@@ -42,7 +45,7 @@ def _constant_frames():
 
 
 @pytest.mark.asyncio
-async def test_sweep_wires_v3_frames_masks_and_trial_digests(tmp_path, monkeypatch):
+async def test_sweep_wires_v4_frames_masks_and_trial_digests(tmp_path, monkeypatch):
     seen = {}
 
     def fit(module, frames, training, **kwargs):
@@ -68,21 +71,21 @@ async def test_sweep_wires_v3_frames_masks_and_trial_digests(tmp_path, monkeypat
 
     registry = load_registry()
     # BTC/5m lane variants: M7, M8, M9, M5 -- each fit exactly once,
-    # under the v3 contract with its native mask.
+    # under the v4 contract with its native mask.
     assert len(seen["calls"]) == 4
     for call in seen["calls"]:
-        assert call["contract"] is v3
+        assert call["contract"] is v4
         assert call["allow_all_groups"] is True
     m7_call = next(c for c in seen["calls"]
-                   if c["groups_off"] == _entry(registry, "M7").groups_off_for(v3))
+                   if c["groups_off"] == _entry(registry, "M7").groups_off_for(v4))
     assert "label_kind" not in m7_call
     m9_calls = [c for c in seen["calls"] if c.get("label_kind") == "leg_end_timing"]
     assert len(m9_calls) == 1
-    assert m9_calls[0]["groups_off"] == _entry(registry, "M9").groups_off_for(v3)
+    assert m9_calls[0]["groups_off"] == _entry(registry, "M9").groups_off_for(v4)
 
-    # Frames are v3: 100 features, built once from holdout-excluded candles.
+    # Frames are v4: 115 features, built once from holdout-excluded candles.
     candles, features = seen["frames"]["binance|BTC"]
-    assert list(features.columns) == list(v3.FEATURES)
+    assert list(features.columns) == list(v4.FEATURES)
     assert not ((candles.index >= "2026-11-03")
                 & (candles.index <= "2026-11-30T23:59:59Z")).any()
 
@@ -93,8 +96,9 @@ async def test_sweep_wires_v3_frames_masks_and_trial_digests(tmp_path, monkeypat
     assert seen["training"]["train_end"] == latest - pd.Timedelta(days=28)
     assert seen["training"]["test_start"] == latest - pd.Timedelta(days=14)
 
-    # M5's book_depth group is named unavailable in its report, and
-    # every factory trial row is stamped with the v3 digest.
+    # M5's book_depth group is named unavailable in its report (no
+    # depth frames were supplied to this run), and every factory
+    # trial row is stamped with the v4 digest.
     m5_report = json.loads(
         (out / "factory_m5_book_depth_v1-BTC-5m-report.json").read_text())
     assert m5_report["feature_groups_unavailable"] == ["book_depth"]
@@ -104,7 +108,7 @@ async def test_sweep_wires_v3_frames_masks_and_trial_digests(tmp_path, monkeypat
     for row in factory_rows:
         if row["outcome"] == "blocked":  # daily track: no fit, no digest
             continue
-        assert row["feature_digest"] == v3.FEATURE_DIGEST
+        assert row["feature_digest"] == v4.FEATURE_DIGEST
 
 
 def _walk_frame(n=14000, seed=3):
@@ -141,7 +145,7 @@ async def test_sweep_factory_unmocked_train_run_completes_variants(tmp_path):
     out = tmp_path / "models"
     await weekly_archive._sweep_factory(
         load_registry(), common=frames, training=training, census={},
-        out=out, drive=None, asset="BTC", horizon=5, run_id="v3-proof")
+        out=out, drive=None, asset="BTC", horizon=5, run_id="v4-proof")
 
     rows = factory_trials.read_trials(out / "factory-trials.jsonl")
     by_family = {r["family"]: r for r in rows}
@@ -153,18 +157,18 @@ async def test_sweep_factory_unmocked_train_run_completes_variants(tmp_path):
                    "factory_m9_leg_timing_v1", "factory_m5_book_depth_v1"):
         assert by_family[family]["outcome"] in ("passed", "rejected"), \
             by_family[family]
-        assert by_family[family]["feature_digest"] == v3.FEATURE_DIGEST
+        assert by_family[family]["feature_digest"] == v4.FEATURE_DIGEST
     for family in ("factory_m2a_basis_daily_v1", "factory_m6_funding_extremes_v1"):
         assert by_family[family]["outcome"] == "blocked"
 
     m9_report = json.loads(
         (out / "factory_m9_leg_timing_v1-BTC-5m-report.json").read_text())
     assert m9_report["label_kind"] == "leg_end_timing"
-    assert m9_report["feature_contract"] == v3.FEATURE_CONTRACT
+    assert m9_report["feature_contract"] == v4.FEATURE_CONTRACT
     m5_report = json.loads(
         (out / "factory_m5_book_depth_v1-BTC-5m-report.json").read_text())
     assert m5_report["feature_groups_unavailable"] == ["book_depth"]
-    assert m5_report["feature_contract"] == v3.FEATURE_CONTRACT
+    assert m5_report["feature_contract"] == v4.FEATURE_CONTRACT
 
 
 @pytest.mark.asyncio
@@ -202,7 +206,7 @@ async def test_sweep_factory_fits_despite_locked_trailing_holdout(
     for family in ("factory_m7_vol_compression_v1", "factory_m9_leg_timing_v1"):
         assert by_family[family]["outcome"] in ("passed", "rejected"), \
             by_family[family]
-        assert by_family[family]["feature_digest"] == v3.FEATURE_DIGEST
+        assert by_family[family]["feature_digest"] == v4.FEATURE_DIGEST
     m7_report = json.loads(
         (out / "factory_m7_vol_compression_v1-BTC-5m-report.json").read_text())
     assert pd.Timestamp(m7_report["evaluation"]["test_from"]) < window.start

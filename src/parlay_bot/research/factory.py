@@ -50,11 +50,14 @@ KILLED_METHOD_IDS = frozenset((
 # for the contract-v3 groups (perp gap fill): swing, trend_slope,
 # vol_state, dc_state, dc_prev, dist_moments, autocorr, efficiency,
 # range_pos, range_vol, boll_ext, cci, adx, illiq, osc_ext. The
-# book_depth group (M5) is not a candle-contract group at all: it is
-# produced by research/depth_features.py from the Drive book-depth
-# estate and reaches training frames only once the trainer joins it
-# onto the candle frames by bar close; until then it likewise does
-# not narrow the v1 mask.
+# book_depth group (M5) is not a candle-derived group: it is produced
+# by research/depth_features.py from the book-depth estate and, since
+# contract v4, is a native contract group the trainer joins onto the
+# candle frames by bar close (the sweep restores the Binance
+# bookDepth estate; Bitget/Gate streams stay NaN until their sample
+# estates are restored by the training job). It still does not narrow
+# the v1 mask -- v1_groups_off serves only the legacy v1 ablation
+# path; the sweep masks natively via groups_off_for / the v4 GROUPS.
 V1_GROUP_MAP = {
     "candle": "candle",
     "multi_horizon": "multi_horizon",

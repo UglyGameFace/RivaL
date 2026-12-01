@@ -25,6 +25,7 @@ says so plainly instead of inventing numbers.
 """
 from __future__ import annotations
 
+import logging
 import math
 from datetime import UTC, datetime, timedelta
 
@@ -34,6 +35,8 @@ from parlay_bot.perpetuals import (
     late_window_evaluation,
 )
 from parlay_bot.perpetuals.forward_audit import MODEL as LIVE_MODEL
+
+_LOG = logging.getLogger(__name__)
 
 _EPS = 1e-6
 
@@ -304,6 +307,132 @@ def _live_model_block(store, now: datetime) -> dict:
     }
 
 
+RECENT_CALLS_MAX = 25
+OPEN_CALL_LOOKBACK = timedelta(hours=3)
+
+
+def _late_window_open_call(window: dict) -> dict | None:
+    """The call the frozen rule makes on a not-yet-settled window.
+
+    Display extraction only: the identical frozen primitives the
+    evaluator's own observation builder uses (fair value at the
+    checkpoint, the recorded book snapshot, the registered call rule),
+    stopping before the settlement label — an unsettled window has no
+    outcome, no net, and nothing here is graded. Any missing input
+    (strike, checkpoint book, index series, verified fee) means no
+    call row at all, exactly as the evaluator would exclude it later.
+    """
+    if window.get("strike") is None:
+        return None
+    opened = window["window_open"]
+    offset = late_window_evaluation.CHECKPOINT_OFFSET
+    at = opened + timedelta(seconds=offset)
+    fv = fair_value_evaluation.fair_value(
+        window["index_ticks"], window_open=opened,
+        strike=window["strike"], at=at)
+    if fv is None:
+        return None
+    snap = fair_value_evaluation.select_checkpoint(
+        window["snapshots"], window_open=opened, offset_seconds=offset,
+        tolerance_seconds=fair_value_evaluation.CHECKPOINT_TOLERANCE_SECONDS)
+    if snap is None:
+        return None
+    avg_bid, avg_ask = snap.get("avg_bid"), snap.get("avg_ask")
+    if avg_bid is None or avg_ask is None:
+        return None
+    avg_bid, avg_ask = float(avg_bid), float(avg_ask)
+    fee_up = fair_value_evaluation._fee("polymarket", avg_ask,
+                                        snap.get("fee_rate"))
+    fee_down = fair_value_evaluation._fee("polymarket", 1.0 - avg_bid,
+                                          snap.get("fee_rate"))
+    if fee_up is None or fee_down is None:
+        return None
+    side, _cost, _edge = fair_value_evaluation.call_decision(
+        fair=fv["fair_value"], avg_ask=avg_ask, avg_bid=avg_bid,
+        fee_up=fee_up, fee_down=fee_down,
+        buffer=fair_value_evaluation._buffer(avg_ask, avg_bid))
+    if side is None:
+        return None
+    return {
+        "call_id": window["contract_id"],
+        "asset": window["asset"],
+        "venue": "polymarket",
+        "window_open": opened.isoformat(),
+        "window_close": window["window_close"].isoformat(),
+        "call_at": at.isoformat(),
+        "direction": side,
+        "entry_price": _round(avg_ask if side == "up" else 1.0 - avg_bid),
+        "target_line": _round(window["strike"]),
+        "status": "open",
+        "outcome": None,
+        "won": None,
+        "net_per_call": None,
+    }
+
+
+def _late_window_recent_calls(windows: list[dict],
+                              observations: list[dict],
+                              now: datetime) -> list[dict]:
+    """The test's newest calls for the board's Calls feed.
+
+    Graded rows are the frozen evaluator's own observations (the same
+    rows its floors and legs are computed from), joined back to each
+    window's recorded strike — the target line the window settles
+    against. Open rows are decided-but-unsettled windows (see
+    ``_late_window_open_call``). Bounded to the newest
+    ``RECENT_CALLS_MAX``; reads only the already-loaded windows, never
+    the store.
+    """
+    by_key = {w["contract_id"]: w for w in windows
+              if w.get("venue") == "polymarket"}
+    rows: list[dict] = []
+    graded_keys: set[str] = set()
+    for obs in observations:
+        side = obs.get("call_side")
+        if side is None:
+            continue
+        window = by_key.get(obs["window_key"]) or {}
+        opened = obs["window_open"]
+        label = obs["label"]
+        rows.append({
+            "call_id": obs["window_key"],
+            "asset": obs["asset"],
+            "venue": "polymarket",
+            "window_open": opened.isoformat(),
+            "window_close": (window["window_close"].isoformat()
+                             if window.get("window_close") else None),
+            "call_at": (opened + timedelta(
+                seconds=late_window_evaluation.CHECKPOINT_OFFSET)
+            ).isoformat(),
+            "direction": side,
+            "entry_price": _round(
+                obs["_avg_ask"] if side == "up" else 1.0 - obs["_avg_bid"]),
+            "target_line": _round(window.get("strike")),
+            "status": "graded",
+            "outcome": "up" if label == 1 else "down",
+            "won": bool((side == "up") == (label == 1)),
+            "net_per_call": _round(obs.get("call_net")),
+        })
+        graded_keys.add(obs["window_key"])
+    cutoff = now - OPEN_CALL_LOOKBACK
+    offset = timedelta(seconds=late_window_evaluation.CHECKPOINT_OFFSET)
+    for window in windows:
+        if window.get("venue") != "polymarket":
+            continue
+        if window.get("settlement") is not None:
+            continue
+        if window["contract_id"] in graded_keys:
+            continue
+        opened = window["window_open"]
+        if opened < cutoff or opened + offset > now:
+            continue
+        row = _late_window_open_call(window)
+        if row is not None:
+            rows.append(row)
+    rows.sort(key=lambda r: r["window_open"], reverse=True)
+    return rows[:RECENT_CALLS_MAX]
+
+
 def _late_window_block(store, now: datetime,
                        windows: list[dict] | None = None) -> dict:
     """Interim state of the frozen late-window mechanics test.
@@ -320,7 +449,13 @@ def _late_window_block(store, now: datetime,
     """
     if windows is None:
         windows = fair_value_evaluation.load_windows(store)
-    report = late_window_evaluation.evaluate_late_window(windows, now=now)
+    # The identical composition evaluate_late_window performs; the
+    # observations are kept so the Calls feed below is built from the
+    # evaluator's own rows rather than a second, divergent extraction.
+    observations, exclusions = late_window_evaluation.collect_observations(
+        windows)
+    report = late_window_evaluation.grade_late_window(
+        observations, now=now, exclusions=exclusions)
     standing = report["standing"]
     floors = report["floors"]
     mean_net = standing.get("mean_net")
@@ -354,7 +489,7 @@ def _late_window_block(store, now: datetime,
                     "threshold stays within the registered cap"}
     preliminary = bool(standing.get("preliminary"))
     deadline = late_window_evaluation.ACCRUAL_DEADLINE
-    return {
+    block = {
         "id": "late_window",
         "title": "Late-window settlement mechanics (Polymarket 15m)",
         "kind": "late_window",
@@ -379,6 +514,17 @@ def _late_window_block(store, now: datetime,
             "The frozen late-window evaluator has issued its verdict "
             "at its registered floors."),
     }
+    # The Calls feed rides the same block (receipt base layer and the
+    # live stream both carry grading blocks whole). Fail-independent:
+    # a feed extraction failure omits the list — the block, its floors
+    # and its legs are the test's record and must not sink with a
+    # display surface.
+    try:
+        block["recent_calls"] = _late_window_recent_calls(
+            windows, observations, now)
+    except Exception:  # noqa: BLE001 - display surface, never the block
+        _LOG.exception("RivaL late-window calls feed unavailable")
+    return block
 
 
 def read_live_grading(store, now: datetime | None = None) -> dict:

@@ -198,6 +198,40 @@ async function main(){
  assert.equal(archiveGrade.candidates.candidates[0].id,'cand-live');
  assert.equal(archiveGrade.candidates.stopped_candidates.length,1);
  assert.equal(archiveGrade.candidates.stopped_candidates[0].id,'cand-dead');
+ // Calls feed rows ride the late-window test block under their own
+ // allowlist: known fields pass, unknown/invalid values null out,
+ // junk rows drop, and the list is capped at 25.
+ const callsGrade=cx.cleanLiveGrading({tests:[{id:'late_window',kind:'late_window',
+  recent_calls:[
+   {call_id:'btc-updown-15m-1796128200',asset:'BTC',venue:'polymarket',
+    window_open:'2026-12-01T12:30:00+00:00',window_close:'2026-12-01T12:45:00+00:00',
+    call_at:'2026-12-01T12:44:00+00:00',direction:'up',entry_price:0.92,
+    target_line:61154.52,status:'graded',outcome:'up',won:true,net_per_call:0.0763,
+    evil:'drop-me'},
+   {call_id:'x',direction:'sideways',entry_price:1.5,target_line:'high',
+    status:'weird',outcome:'flat',won:'yes',net_per_call:NaN},
+   'not-a-row']}]});
+ const feed=callsGrade.tests[0].recent_calls;
+ assert.equal(feed.length,2);
+ assert.equal(feed[0].target_line,61154.52);
+ assert.equal(feed[0].entry_price,0.92);
+ assert.equal(feed[0].window_open,'2026-12-01T12:30:00.000Z');
+ assert.equal(feed[0].won,true);
+ assert.equal(feed[0].net_per_call,0.0763);
+ assert.equal(feed[0].evil,undefined);
+ assert.equal(feed[1].direction,null);
+ assert.equal(feed[1].entry_price,null);
+ assert.equal(feed[1].target_line,null);
+ assert.equal(feed[1].status,null);
+ assert.equal(feed[1].outcome,null);
+ assert.equal(feed[1].won,null);
+ assert.equal(feed[1].net_per_call,null);
+ const manyCalls=cx.cleanLiveGrading({tests:[{id:'late_window',
+  recent_calls:Array.from({length:30},(_,i)=>({call_id:'c'+i}))}]});
+ assert.equal(manyCalls.tests[0].recent_calls.length,25);
+ // A pre-feed payload (no list) stays null, so the UI renders no feed.
+ assert.equal(cx.cleanLiveGrading({tests:[{id:'late_window'}]})
+  .tests[0].recent_calls,null);
  assert.equal(archiveGrade.candidates.stopped_candidates[0].verdict,'KILL');
  assert.equal(archiveGrade.candidates.counts.killed,18);
  assert.equal(receipt.provenance.verified,true);

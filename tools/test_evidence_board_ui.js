@@ -661,6 +661,46 @@ assert.match(cx.opsSignals(),/Market price first/);
 assert.match(cx.opsSignals(),/Champion per slot/);
 assert.match(cx.opsSignals(),/betting stays off/);
 
+
+// Calls feed: the late-window block's own calls render as cards with
+// the target line, entry and outcome; a pre-feed payload (no list)
+// renders no feed, and an empty list says so plainly.
+cx.state.evidence.live_grading={schema:'rival-live-grading-v1',computed_at:at,
+tests:[{
+ id:'late_window',title:'Late-window settlement mechanics (Polymarket 15m)',
+ kind:'late_window',venue:'polymarket',status:'ACCRUAL',verdict:null,
+ floors:{graded_calls:{have:257,need:150}},legs:{},
+ recent_calls:[
+  {call_id:'btc-updown-15m-1796128200',asset:'BTC',venue:'polymarket',
+   window_open:'2026-12-01T12:30:00.000Z',window_close:'2026-12-01T12:45:00.000Z',
+   call_at:'2026-12-01T12:44:00.000Z',direction:'up',entry_price:0.92,
+   target_line:61154.52,status:'graded',outcome:'up',won:true,net_per_call:0.0763},
+  {call_id:'eth-updown-15m-1796141700',asset:'ETH',venue:'polymarket',
+   window_open:'2026-12-01T16:15:00.000Z',window_close:'2026-12-01T16:30:00.000Z',
+   call_at:'2026-12-01T16:29:00.000Z',direction:'down',entry_price:0.87,
+   target_line:1695.69,status:'open',outcome:null,won:null,net_per_call:null},
+  {call_id:'sol-updown-15m-1796127300',asset:'SOL',venue:'polymarket',
+   window_open:'2026-12-01T12:15:00.000Z',window_close:'2026-12-01T12:30:00.000Z',
+   call_at:'2026-12-01T12:29:00.000Z',direction:'up',entry_price:0.54,
+   target_line:73.708,status:'graded',outcome:'down',won:false,net_per_call:-0.5425}]}]};
+assert.match(cx.opsGrading(),/id="ops-calls-feed"/);
+assert.match(cx.opsGrading(),/Calls feed/);
+assert.match(cx.opsGrading(),/not a verdict/);
+assert.match(cx.opsGrading(),/RivaL places no bets/);
+assert.match(cx.opsGrading(),/\$61,154\.52/);
+assert.match(cx.opsGrading(),/92\.0\u00a2/);
+assert.match(cx.opsGrading(),/>Won</);
+assert.match(cx.opsGrading(),/>Lost</);
+assert.match(cx.opsGrading(),/Awaiting settlement/);
+assert.match(cx.opsGrading(),/right side of the line/);
+assert.match(cx.opsGrading(),/wrong side of the line/);
+assert.match(cx.opsGrading(),/\+0\.0763/);
+assert.match(cx.opsGrading(),/Settled DOWN/);
+cx.state.evidence.live_grading.tests[0].recent_calls=[];
+assert.match(cx.opsGrading(),/No calls recorded in the current window set yet/);
+delete cx.state.evidence.live_grading.tests[0].recent_calls;
+assert.doesNotMatch(cx.opsGrading(),/Calls feed/);
+
 console.log('RivaL operations dashboard UI regressions passed');
 
 console.log('Evidence Board source-backed UI smoke passed');

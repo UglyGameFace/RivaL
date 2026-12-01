@@ -232,6 +232,25 @@ function cleanLiveGrading(value){
       delta_brier_ci95:ci(g.delta_brier_ci95),accuracy:probability(g.accuracy),
       baseline_accuracy:probability(g.baseline_accuracy),days:cnt(g.days)};
   };
+  const cleanRecentCalls=(list)=>{
+    if(!Array.isArray(list))return null;
+    const out=[];
+    for(const r of list.slice(0,25)){
+      if(!r||typeof r!=='object')continue;
+      out.push({
+        call_id:str(r.call_id,90),asset:str(r.asset,10),venue:str(r.venue,20),
+        window_open:isoOrNull(r.window_open),window_close:isoOrNull(r.window_close),
+        call_at:isoOrNull(r.call_at),
+        direction:(r.direction==='up'||r.direction==='down')?r.direction:null,
+        entry_price:probability(r.entry_price),
+        target_line:num(r.target_line),
+        status:(r.status==='open'||r.status==='graded')?r.status:null,
+        outcome:(r.outcome==='up'||r.outcome==='down')?r.outcome:null,
+        won:typeof r.won==='boolean'?r.won:null,
+        net_per_call:num(r.net_per_call)});
+    }
+    return out;
+  };
   const cleanTest=(t)=>{return {
       id:str(t.id,40),title:str(t.title,80),kind:str(t.kind,30),venue:str(t.venue,30),
       status:str(t.status,40),verdict:str(t.verdict,20),
@@ -253,6 +272,7 @@ function cleanLiveGrading(value){
         band:Array.isArray(t.registered.band)?t.registered.band.slice(0,2).map(probability):null,
         deadline:str(t.registered.deadline,20),rule:str(t.registered.rule,300)}:null,
       live_counters:null,
+      recent_calls:cleanRecentCalls(t.recent_calls),
       note:str(t.note,500)
     };};
   const cleanTests=(list)=>{const out=[];

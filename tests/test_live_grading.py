@@ -281,3 +281,141 @@ def test_read_live_grading_late_block_retries_a_failed_shared_load(
     degraded = {(t.get("kind"), t.get("status")) for t in section["tests"]}
     assert ("fair_value", "read_unavailable") in degraded
     assert ("late_window", "read_unavailable") not in degraded
+
+
+# ---------------------------------------------------------------------------
+# Calls feed (2026-12-01): the late-window block carries its newest calls
+# with the target line each window settles against. Graded rows are the
+# frozen evaluator's own observations; the frozen math is untouched.
+# ---------------------------------------------------------------------------
+
+LATE_NOW = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+
+
+def _pm_series(anchor):
+    import math as _math
+
+    start = anchor - timedelta(hours=2)
+    ticks, price, sign = [], 100.0, 1
+    at = start
+    end = anchor + timedelta(hours=26)
+    step = _math.sqrt(5) * 0.001
+    while at <= end:
+        ticks.append((at, price))
+        price *= _math.exp(sign * step)
+        sign = -sign
+        at += timedelta(seconds=5)
+    return ticks
+
+
+def _pm_window(ticks, *, open_at, label=1):
+    import math as _math
+    from statistics import NormalDist
+
+    from parlay_bot.perpetuals.fair_value_evaluation import (
+        projected_settlement_average,
+        trailing_sigma,
+    )
+
+    at = open_at + timedelta(seconds=300)
+    mu, level = projected_settlement_average(ticks, window_open=open_at, at=at)
+    sigma = trailing_sigma(ticks, at=at)
+    strike = mu - NormalDist().inv_cdf(0.85) * level * sigma * _math.sqrt(560.0)
+    snaps = [{
+        "source_at": (open_at + timedelta(seconds=off)).isoformat(),
+        "avg_bid": 0.58, "avg_ask": 0.62,
+        "fee_rate": 0.0, "book_sha256": "x" * 64,
+    } for off in (300, 600, 840)]
+    return {
+        "venue": "polymarket", "asset": "BTC",
+        "contract_id": f"btc-updown-15m-{int(open_at.timestamp())}",
+        "window_open": open_at,
+        "window_close": open_at + timedelta(minutes=15),
+        "strike": strike, "settlement": label, "snapshots": snaps,
+        "index_ticks": ticks, "recording_days": 7,
+        "recording_first_full_start": datetime(2026, 11, 21, tzinfo=UTC),
+        "recording_last_tick": open_at + timedelta(days=2),
+    }
+
+
+def test_late_window_block_recent_calls_graded_row(store):
+    open_at = datetime(2026, 12, 1, 11, 0, tzinfo=UTC)
+    window = _pm_window(_pm_series(open_at), open_at=open_at, label=1)
+    block = live_grading._late_window_block(
+        store, LATE_NOW, windows=[window])
+    # Grading parity: the block's floors count the same call the feed
+    # prints, and the frozen evaluator agrees on the same windows.
+    from parlay_bot.perpetuals import late_window_evaluation
+
+    report = late_window_evaluation.evaluate_late_window(
+        [window], now=LATE_NOW)
+    assert block["floors"]["graded_calls"]["have"] == \
+        report["floors"]["calls"]["have"] == 1
+    assert block["status"] == report["status"]
+    rows = block["recent_calls"]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["call_id"] == window["contract_id"]
+    assert row["status"] == "graded"
+    assert row["direction"] == "up" and row["outcome"] == "up"
+    assert row["won"] is True
+    assert row["entry_price"] == pytest.approx(0.62)
+    assert row["target_line"] == pytest.approx(window["strike"])
+    assert row["net_per_call"] == pytest.approx(0.38)
+    assert row["call_at"] == (open_at + timedelta(seconds=840)).isoformat()
+
+
+def test_late_window_block_recent_calls_open_row(store):
+    open_at = datetime(2026, 12, 1, 11, 30, tzinfo=UTC)
+    window = _pm_window(_pm_series(open_at), open_at=open_at, label=None)
+    now = open_at + timedelta(minutes=20)
+    block = live_grading._late_window_block(store, now, windows=[window])
+    rows = block["recent_calls"]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["status"] == "open"
+    assert row["direction"] == "up"
+    assert row["outcome"] is None and row["won"] is None
+    assert row["net_per_call"] is None
+    assert row["entry_price"] == pytest.approx(0.62)
+    assert row["target_line"] == pytest.approx(window["strike"])
+    # The frozen test itself counts no call for an unsettled window.
+    assert block["floors"]["graded_calls"]["have"] == 0
+
+
+def test_late_window_recent_calls_cap_order_and_down_entry():
+    base = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
+    observations, windows = [], []
+    for i in range(30):
+        opened = base + timedelta(minutes=15 * i)
+        observations.append({
+            "window_key": f"w{i}", "asset": "BTC", "window_open": opened,
+            "call_side": "down" if i % 2 else "up", "label": 0,
+            "call_net": -0.4, "_avg_ask": 0.60, "_avg_bid": 0.58})
+        windows.append({
+            "venue": "polymarket", "contract_id": f"w{i}", "asset": "BTC",
+            "window_open": opened,
+            "window_close": opened + timedelta(minutes=15),
+            "strike": 100.0 + i, "settlement": 0,
+            "snapshots": [], "index_ticks": []})
+    rows = live_grading._late_window_recent_calls(
+        windows, observations, LATE_NOW)
+    assert len(rows) == live_grading.RECENT_CALLS_MAX == 25
+    assert rows[0]["call_id"] == "w29"  # newest first
+    down = next(r for r in rows if r["direction"] == "down")
+    assert down["entry_price"] == pytest.approx(1 - 0.58)
+    assert down["won"] is True  # down call, DOWN outcome
+    assert down["target_line"] == pytest.approx(100.0 + int(down["call_id"][1:]))
+
+
+def test_late_window_recent_calls_failure_never_sinks_the_block(
+        store, monkeypatch):
+    def raiser(*args, **kwargs):
+        raise RuntimeError("feed extraction broke")
+
+    monkeypatch.setattr(
+        live_grading, "_late_window_recent_calls", raiser)
+    block = live_grading._late_window_block(store, LATE_NOW, windows=[])
+    assert block["id"] == "late_window"
+    assert block["floors"]["graded_calls"] == {"have": 0, "need": 150}
+    assert "recent_calls" not in block

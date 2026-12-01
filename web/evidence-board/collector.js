@@ -347,10 +347,20 @@ function cleanForwardCalls(value){
    if(x.status!=='settled'&&settled!==null)continue;
    if(typeof x.lead_seconds!=='number'||!Number.isFinite(x.lead_seconds)
       ||x.lead_seconds<=0||x.lead_seconds>7200)continue;
+   // Additive optional prices: the line the call is judged against and
+   // the recorded settlement close. Absent (older publisher) or invalid
+   // values become null — the row survives and the board renders
+   // "not recorded". A settlement price is only kept once settled.
+   const priceOrNull=v=>(typeof v==='number'&&Number.isFinite(v)&&v>0&&v<1e9)
+     ?+v.toFixed(6):null;
+   const linePrice=priceOrNull(x.line_price);
+   const settledPrice=(x.status==='settled'||x.status==='ungraded')
+     ?priceOrNull(x.settled_price):null;
    counts[key]=(counts[key]||0)+1;rows.push({
      asset:x.asset,horizon:x.horizon,venue:x.venue,quote:x.quote,
      issued_at:issued,target_opened_at:opened,target_close_at:target,
      settled_at:x.status==='settled'?settled:null,
+     line_price:linePrice,settled_price:settledPrice,
      probability_up:+x.probability_up.toFixed(6),baseline_up:+x.baseline_up.toFixed(6),
      direction,status:x.status,lead_seconds:+x.lead_seconds.toFixed(2),
      outcome_up:x.status==='settled'?x.outcome_up:null,

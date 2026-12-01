@@ -310,12 +310,27 @@ def _recent_forecast_summary(source: object) -> dict:
                 continue
         elif settled is not None:
             continue
+        # The line and the settlement price are additive, optional fields:
+        # a bot that predates them publishes rows without them and the
+        # board renders "not recorded" rather than losing the row. A
+        # present-but-invalid price is nulled, never passed through. A
+        # settlement price is only meaningful once a row has settled
+        # (graded or no-trade); it is forced to None before that.
+        line_price = _finite_number(row.get("line_price"), limit=1e9)
+        if line_price is not None and line_price <= 0:
+            line_price = None
+        settled_price = _finite_number(row.get("settled_price"), limit=1e9)
+        if settled_price is not None and (
+            settled_price <= 0 or status not in ("settled", "ungraded")
+        ):
+            settled_price = None
         counts[(asset, horizon)] = counts.get((asset, horizon), 0) + 1
         rows.append({
             "asset": asset, "horizon": horizon, "venue": venue,
             "quote": quote, "issued_at": issued,
             "target_opened_at": opened, "target_close_at": target,
             "settled_at": settled if status == "settled" else None,
+            "line_price": line_price, "settled_price": settled_price,
             "probability_up": round(float(prob), 6),
             "baseline_up": round(float(baseline), 6),
             "direction": direction, "status": status,

@@ -57,11 +57,13 @@ async function main(){
    rows:[{asset:'BTC',horizon:5,venue:'okx',quote:'USDT',issued_at:issued,
     target_opened_at:opened,target_close_at:target,settled_at:null,
     probability_up:0.62,baseline_up:0.52,direction:'UP',status:'open',outcome_up:null,
+    line_price:97123.45,settled_price:97400.10,
     lead_seconds:300,model_version:'prospective-logistic-persistent-v3',
     raw_contract:'PRIVATE',weights_sha256:'PRIVATE',discord_user_id:'PRIVATE'},
     {asset:'SOL',horizon:5,venue:'okx',quote:'USDT',issued_at:olderIssue,
      target_opened_at:oldOpened,target_close_at:oldTarget,settled_at:null,
      probability_up:0.51,baseline_up:0.49,direction:'UP',status:'ungraded',outcome_up:null,
+     line_price:214.35,settled_price:213.90,
      lead_seconds:180,contract:'PRIVATE',weights_sha256:'PRIVATE'},
     {asset:'ETH',horizon:5,venue:'bad/PRIVATE',quote:'USD',issued_at:issued,target_close_at:target,
      probability_up:0.6,baseline_up:0.5,direction:'UP',status:'open',outcome_up:null,lead_seconds:300}]},
@@ -207,6 +209,12 @@ async function main(){
  assert.equal(receipt.host.recent_forward_calls.rows[0].probability_up,0.62);
  assert.equal(receipt.host.recent_forward_calls.rows[0].direction,'UP');
  assert.equal(receipt.host.recent_forward_calls.rows[0].outcome_up,null);
+ // The line passes through; a settlement price on an open row is nulled.
+ assert.equal(receipt.host.recent_forward_calls.rows[0].line_price,97123.45);
+ assert.equal(receipt.host.recent_forward_calls.rows[0].settled_price,null);
+ // The ungraded row keeps both its line and its recorded close.
+ assert.equal(receipt.host.recent_forward_calls.rows[1].line_price,214.35);
+ assert.equal(receipt.host.recent_forward_calls.rows[1].settled_price,213.90);
  assert.ok(!Object.hasOwn(receipt.host.recent_forward_calls.rows[0],'raw_contract'));
 
  // Retired sections removed (2026-12-01): the payload may still carry

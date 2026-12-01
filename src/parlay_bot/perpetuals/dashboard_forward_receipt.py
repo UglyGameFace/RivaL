@@ -6,6 +6,7 @@ The output is research evidence, NOT an actionable trading signal.
 """
 from __future__ import annotations
 
+import math
 import re
 from datetime import UTC, datetime, timedelta
 
@@ -29,6 +30,17 @@ def _prob(value: object) -> float | None:
     try:
         n = float(value)
         if 0 <= n <= 1:
+            return round(n, 6)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return None
+
+
+def _price(value: object) -> float | None:
+    """A stored candle price, or None when absent/corrupt (never invented)."""
+    try:
+        n = float(value)
+        if math.isfinite(n) and 0 < n < 1e9:
             return round(n, 6)
     except (TypeError, ValueError, OverflowError):
         pass
@@ -76,6 +88,15 @@ def _row(item: dict, *, asset: str, horizon: int, now: datetime) -> dict | None:
         "target_opened_at": opened.isoformat(),
         "target_close_at": close.isoformat(),
         "settled_at": settled.isoformat() if settled is not None else None,
+        # The line this call is judged against: the reference candle's
+        # close, i.e. the price standing when the target candle opened.
+        # Settlement grades the target close strictly above it. The
+        # settled price is the target candle's recorded close, present
+        # for graded and no-trade (ungraded) settlements alike.
+        "line_price": _price(item.get("reference_close")),
+        "settled_price": (
+            _price(item.get("realized_close")) if settled is not None else None
+        ),
         "probability_up": prob, "baseline_up": baseline,
         "direction": "UP" if prob > 0.5 else "DOWN" if prob < 0.5 else "NEUTRAL",
         "lead_seconds": round((close - issued).total_seconds(), 2),
@@ -110,7 +131,8 @@ def read_forward_calls(store, now: datetime) -> dict:
                     selected = conn.execute(
                         """SELECT asset,horizon_minutes,venue,quote,issued_at,
                                   target_opened_at,probability_up,baseline_up,
-                                  settled_at,outcome_up
+                                  settled_at,outcome_up,reference_close,
+                                  realized_close
                            FROM perp_forward_audit
                            WHERE asset=? AND horizon_minutes=? AND model_version=?
                              AND issued_at>=? AND issued_at<=?

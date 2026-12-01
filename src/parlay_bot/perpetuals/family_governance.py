@@ -178,8 +178,15 @@ FAMILY_PROMOTION_SCHEMA = """CREATE TABLE IF NOT EXISTS rival_family_promotion (
     evaluated_at TEXT NOT NULL,selected_family TEXT,
     status TEXT NOT NULL,reason TEXT NOT NULL,
     evidence_json TEXT NOT NULL,
+    promoted_at TEXT,evidence_ref TEXT,demoted_at TEXT,
     PRIMARY KEY(venue,contract,quote,horizon_minutes)
 )"""
+
+# Step 4.5 champion registry: when the sitting champion earned the slot
+# (promoted_at), the sha256 of the evidence that earned it (evidence_ref),
+# and when a champion lost the slot with no successor (demoted_at).
+# evaluated_at cannot serve: it is overwritten on every evaluation cycle.
+_REGISTRY_COLUMNS = ("promoted_at", "evidence_ref", "demoted_at")
 
 
 class FamilyPromotion:
@@ -195,7 +202,42 @@ class FamilyPromotion:
             # status card also runs this DDL on its shared connection,
             # and name-keyed row wrappers expose execute only.
             conn.execute(FAMILY_PROMOTION_SCHEMA)
+            existing = self.store.database.column_names(
+                conn, "rival_family_promotion")
+            for column in _REGISTRY_COLUMNS:
+                if column not in existing:
+                    conn.execute(
+                        "ALTER TABLE rival_family_promotion "
+                        f"ADD COLUMN {column} TEXT")
         self._initialized = True
+
+    def champion(self, *, asset, venue, contract, quote, horizon):
+        """The slot's champion-registry record (Step 4.5), or None.
+
+        Unlike selected(), this is a *record* read: no freshness gate, no
+        kill switches — it reports who earned the slot, when, and on what
+        evidence, including a demoted champion's last reign. Displays that
+        decide what serves keep using selected().
+        """
+        self.initialize()
+        with self.store.connect() as conn:
+            row = conn.execute(
+                """SELECT selected_family,status,promoted_at,evidence_ref,
+                          demoted_at
+                   FROM rival_family_promotion
+                   WHERE asset=? AND venue=? AND contract=? AND quote=?
+                    AND horizon_minutes=?""",
+                (asset, venue, contract, quote, horizon),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "family": row["selected_family"],
+            "status": row["status"],
+            "promoted_at": row["promoted_at"],
+            "evidence_ref": row["evidence_ref"],
+            "demoted_at": row["demoted_at"],
+        }
 
     def evaluate(self, *, asset, venue, contract, quote, horizon, now=None):
         stamp=utc(now or datetime.now(UTC))
@@ -219,6 +261,52 @@ class FamilyPromotion:
                 (asset,venue,contract,quote,horizon,
                  (stamp-LOOKBACK).isoformat(),stamp.isoformat()),
             ).fetchall()
+            prior_row=conn.execute(
+                """SELECT selected_family,status FROM rival_family_promotion
+                   WHERE venue=? AND contract=? AND quote=?
+                    AND horizon_minutes=?""",
+                (venue,contract,quote,horizon),
+            ).fetchone()
+        # Step 4.5: the sitting champion (the prior cycle's promoted
+        # family, if any) is the dynamic reference each family is also
+        # paired against. Load its settled per-target Brier record once,
+        # earliest issued row per target, Brier verified against its own
+        # stored probability and outcome exactly as the family loop does.
+        champion_family=None
+        if prior_row is not None and prior_row["status"]=="promoted_paper":
+            champion_family=prior_row["selected_family"]
+        champion_record={}
+        if champion_family is not None:
+            with self.store.connect() as conn:
+                champion_rows=conn.execute(
+                    """SELECT target_opened_at,probability_up,model_brier,
+                              outcome_up
+                       FROM rival_model_shadow_forecasts
+                       WHERE asset=? AND venue=? AND contract=? AND quote=?
+                        AND horizon_minutes=? AND family=?
+                        AND issued_at>=? AND issued_at<=?
+                        AND settled_at IS NOT NULL AND outcome_up IN (0,1)
+                       ORDER BY target_opened_at,issued_at
+                       LIMIT ?""",
+                    (asset,venue,contract,quote,horizon,champion_family,
+                     (stamp-LOOKBACK).isoformat(),stamp.isoformat(),
+                     MAX_FORECASTS_PER_FAMILY+1),
+                ).fetchall()
+            for crow in champion_rows:
+                try:
+                    ctarget=utc(datetime.fromisoformat(
+                        str(crow["target_opened_at"]))).isoformat()
+                    if ctarget in champion_record:
+                        continue
+                    cprob=float(crow["probability_up"])
+                    cbrier=float(crow["model_brier"])
+                    if (not (math.isfinite(cprob) and math.isfinite(cbrier))
+                            or not 0<=cprob<=1 or not 0<=cbrier<=1
+                            or abs(cbrier-(cprob-crow["outcome_up"])**2)>1e-8):
+                        continue
+                    champion_record[ctarget]=(cbrier,int(crow["outcome_up"]))
+                except (ValueError,TypeError,OverflowError):
+                    continue
         scored={}
         # D14 pinning: for the offline families, only rows issued by the
         # pinned artifact count as that family's evidence. A queued fit's
@@ -277,6 +365,7 @@ class FamilyPromotion:
                               s.target_opened_at,s.settled_at,s.outcome_up,
                               s.probability_up,s.incumbent_up,s.baseline_up,
                               s.model_brier,s.incumbent_brier,s.baseline_brier,
+                              s.market_up,s.market_brier,
                               q.state,q.training_sha256 AS quote_training,
                               s.training_sha256,q.entry_at,q.exit_at,
                               q.target_close_at,q.challenger_gross_bps,
@@ -309,6 +398,8 @@ class FamilyPromotion:
             scored_pairs=[]
             scored_base=[]
             scored_coin=[]
+            scored_market=[]
+            scored_champion=[]
             calibration_rows=[]
             quote_pairs={label:[] for label,_ in source_costs}
             covered=eligible=trades=0
@@ -377,6 +468,29 @@ class FamilyPromotion:
                 scored_pairs.append((target.isoformat(),values[3],values[4]))
                 scored_base.append((target.isoformat(),values[3],values[5]))
                 scored_coin.append((target.isoformat(),values[3],.25))
+                # Step 4.5 additive pairings. Market: only rows carrying a
+                # genuine issuance-time reference, its Brier verified
+                # against the stored probability and outcome; a partial or
+                # inconsistent market pair is skipped, never counted as an
+                # invalid legacy row. Champion: paired against the sitting
+                # champion's verified record on the same target, only when
+                # the outcomes agree and the family is not the champion.
+                if row["market_up"] is not None and row["market_brier"] is not None:
+                    try:
+                        market_up=float(row["market_up"])
+                        market_brier=float(row["market_brier"])
+                        if (math.isfinite(market_up) and math.isfinite(market_brier)
+                                and 0<=market_up<=1 and 0<=market_brier<=1
+                                and abs(market_brier-(market_up-y)**2)<=1e-8):
+                            scored_market.append(
+                                (target.isoformat(),values[3],market_brier))
+                    except (ValueError,TypeError,OverflowError):
+                        pass
+                if champion_family is not None and family!=champion_family:
+                    champion_hit=champion_record.get(target.isoformat())
+                    if champion_hit is not None and champion_hit[1]==y:
+                        scored_champion.append(
+                            (target.isoformat(),values[3],champion_hit[0]))
                 calibration_rows.append({
                     "target_opened_at":target.isoformat(),
                     "issued_at":issued.isoformat(),
@@ -437,9 +551,14 @@ class FamilyPromotion:
                 proof=score_paired_forward(scored_pairs)
                 base_proof=score_paired_forward(scored_base)
                 coin_proof=score_paired_forward(scored_coin)
+                market_proof=(score_paired_forward(scored_market)
+                              if scored_market else None)
+                champion_proof=(score_paired_forward(scored_champion)
+                                if scored_champion else None)
                 calibration=unique_window_calibration(calibration_rows)
             except (ValueError,TypeError,OverflowError):
                 proof=base_proof=coin_proof=None
+                market_proof=champion_proof=None
                 calibration={"status":"invalid","ece":None}
             coverage=covered/eligible if eligible else 0.
             cost_proofs={}
@@ -515,6 +634,18 @@ class FamilyPromotion:
                 "forward_gain":proof.paired_gain if proof else None,
                 "baseline_gain":base_proof.paired_gain if base_proof else None,
                 "coin_gain":coin_proof.paired_gain if coin_proof else None,
+                # Step 4.5 headline references (additive; gate legs above
+                # are unchanged and still read the legacy gains). None
+                # means the reference does not exist for this slot yet —
+                # perp slots have no market probability reference, and a
+                # slot without a sitting champion has no champion pairing.
+                "market_gain":market_proof.paired_gain if market_proof else None,
+                "market_targets":market_proof.targets if market_proof else 0,
+                "champion_gain":(champion_proof.paired_gain
+                                  if champion_proof else None),
+                "champion_targets":(champion_proof.targets
+                                    if champion_proof else 0),
+                "champion_family":champion_family,
                 "ece":calibration["ece"],
                 "calibration_status":calibration["status"],
                 "eligible_quotes":eligible,"closed_quotes":covered,
@@ -649,7 +780,8 @@ class FamilyPromotion:
         selected=winners[0] if winners else None
         with self.store.connect() as conn:
             previous=conn.execute(
-                """SELECT selected_family,status FROM rival_family_promotion
+                """SELECT selected_family,status,promoted_at,evidence_ref,
+                          demoted_at FROM rival_family_promotion
                    WHERE venue=? AND contract=? AND quote=? AND horizon_minutes=?""",
                 (venue,contract,quote,horizon),
             ).fetchone()
@@ -658,17 +790,46 @@ class FamilyPromotion:
                     else "held")
             reason=("All same-source forward and severe after-cost PAPER gates passed"
                     if selected else "NO CALL: no family passed all future and cost gates")
+            evidence_text=json.dumps(scored,sort_keys=True,allow_nan=False)
+            # Champion-registry transitions (Step 4.5): the registry
+            # columns move ONLY on a selection change. A new champion
+            # stamps promoted_at and the sha256 of the exact evidence
+            # being written; a champion losing the slot with no successor
+            # stamps demoted_at and keeps the last reign's fields;
+            # otherwise all three carry forward untouched while
+            # evaluated_at advances as before.
+            prev_family=previous["selected_family"] if previous else None
+            prev_status=previous["status"] if previous else None
+            if selected is not None and (
+                    selected!=prev_family or prev_status!="promoted_paper"):
+                promoted_at=stamp.isoformat()
+                evidence_ref=hashlib.sha256(
+                    evidence_text.encode()).hexdigest()
+                demoted_at=None
+            elif (selected is None and prev_family is not None
+                    and prev_status=="promoted_paper"):
+                promoted_at=previous["promoted_at"]
+                evidence_ref=previous["evidence_ref"]
+                demoted_at=stamp.isoformat()
+            else:
+                promoted_at=previous["promoted_at"] if previous else None
+                evidence_ref=previous["evidence_ref"] if previous else None
+                demoted_at=previous["demoted_at"] if previous else None
             conn.execute(
                 """INSERT INTO rival_family_promotion
                   (venue,contract,quote,asset,horizon_minutes,evaluated_at,
-                   selected_family,status,reason,evidence_json)
-                  VALUES (?,?,?,?,?,?,?,?,?,?)
+                   selected_family,status,reason,evidence_json,
+                   promoted_at,evidence_ref,demoted_at)
+                  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
                   ON CONFLICT(venue,contract,quote,horizon_minutes)
                   DO UPDATE SET evaluated_at=excluded.evaluated_at,
                    selected_family=excluded.selected_family,status=excluded.status,
-                   reason=excluded.reason,evidence_json=excluded.evidence_json""",
+                   reason=excluded.reason,evidence_json=excluded.evidence_json,
+                   promoted_at=excluded.promoted_at,
+                   evidence_ref=excluded.evidence_ref,
+                   demoted_at=excluded.demoted_at""",
                 (venue,contract,quote,asset,horizon,stamp.isoformat(),selected,
-                 status,reason,json.dumps(scored,sort_keys=True,allow_nan=False)),
+                 status,reason,evidence_text,promoted_at,evidence_ref,demoted_at),
             )
         # Live stream relay (LIVE-RELAY-SPEC.md): champion transitions
         # only — a selection appearing, changing, or being demoted —

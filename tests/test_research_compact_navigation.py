@@ -302,7 +302,8 @@ def test_advanced_models_show_screening_blocker_not_paper_profit():
     assert "**Advanced models built from history so far:** 54" in explanation
     assert "**Passed screening:** 0" in explanation
     assert "**Advanced-model forecasts (30d):** 0 logged" in explanation
-    assert "Main model: see Results for separate forward records." in explanation
+    # Step 4.5: the incumbent line names the baseline comparator.
+    assert "Baseline: see Results for separate forward records." in explanation
     assert "did not improve enough over basic forecasts in validation" in explanation
     assert "No model qualifies for simulated testing yet" in explanation
     assert "Real profit" in explanation
@@ -315,7 +316,7 @@ def test_advanced_models_show_screening_blocker_not_paper_profit():
         60: {"issued": 30, "settled": 18},
     }}
     with_baseline = _plain_boosted_proof(proof, incumbent=incumbent)
-    assert "**Main model (all timeframes, 7d):** 236 predictions, 183 graded." in with_baseline
+    assert "**Baseline (all timeframes, 7d):** 236 predictions, 183 graded." in with_baseline
     assert "**Advanced-model forecasts (30d):** 0 logged" in with_baseline
     assert len(with_baseline) < 1024
 

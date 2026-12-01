@@ -284,7 +284,7 @@ _TOPIC_FIELDS = {
     "tracker": ("Prediction tracking",),
     # PR-5: Math's old learning section, folded under Test models; the
     # static model field renders in every configuration.
-    "shadow": ("Main model",),
+    "shadow": ("Baseline model",),
     "costs": ("Execution cost verification",),
     "method": ("How accuracy is audited",),
     "technical": ("Model training actually used",

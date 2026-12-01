@@ -174,7 +174,12 @@ def _attach_champions(store, scopes: list[dict],
                         asset=scope["asset"], venue=venue,
                         contract=contract, quote=quote,
                         horizon=scope["horizon"])
-                    if isinstance(result, dict) and result.get("family"):
+                    # champion() is a record read: it also returns a
+                    # demoted champion's last reign. Only a sitting
+                    # champion (status promoted_paper) may publish.
+                    if (isinstance(result, dict) and result.get("family")
+                            and result.get("status", "promoted_paper")
+                            == "promoted_paper"):
                         found[str(result["family"])] = result.get("promoted_at")
             except Exception:  # noqa: BLE001 - one scope must not sink the read
                 found = {}

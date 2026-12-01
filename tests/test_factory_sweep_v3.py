@@ -49,6 +49,7 @@ async def test_sweep_wires_v3_frames_masks_and_trial_digests(tmp_path, monkeypat
         if "groups_off" in kwargs:
             seen.setdefault("calls", []).append(kwargs)
             seen["frames"] = frames
+            seen["training"] = training
             model = {"schema": "rival-archive-model-v1", "family": "archive_v1",
                      "provenance": {"provider_sha256_by_month": {"2026-10": "a" * 64}}}
             return {"gates_passed": True, "gate_failures": []}, model, "passed"
@@ -85,6 +86,13 @@ async def test_sweep_wires_v3_frames_masks_and_trial_digests(tmp_path, monkeypat
     assert not ((candles.index >= "2026-11-03")
                 & (candles.index <= "2026-11-30T23:59:59Z")).any()
 
+    # Variant split boundaries derive from the excluded frames (the
+    # run-level ones point into the locked holdout): same 28d/14d
+    # scheme, anchored at the latest permitted bar.
+    latest = features.index.max()
+    assert seen["training"]["train_end"] == latest - pd.Timedelta(days=28)
+    assert seen["training"]["test_start"] == latest - pd.Timedelta(days=14)
+
     # M5's book_depth group is named unavailable in its report, and
     # every factory trial row is stamped with the v3 digest.
     m5_report = json.loads(
@@ -99,7 +107,7 @@ async def test_sweep_wires_v3_frames_masks_and_trial_digests(tmp_path, monkeypat
         assert row["feature_digest"] == v3.FEATURE_DIGEST
 
 
-def _walk_frame(n=4000, seed=3):
+def _walk_frame(n=14000, seed=3):
     rng = np.random.default_rng(seed)
     idx = pd.date_range("2025-01-01", periods=n, freq="5min", tz="UTC")
     r = np.zeros(n)
@@ -121,10 +129,14 @@ async def test_sweep_factory_unmocked_train_run_completes_variants(tmp_path):
     for venue, seed in (("binance", 1), ("bitget", 2)):
         k = _walk_frame(seed=seed)
         frames[f"{venue}|BTC"] = (k, k)
+    # Run-level boundaries deliberately sit AFTER the frames end --
+    # the production shape, where they are computed from data the
+    # variants may not see. The sweep must derive usable boundaries
+    # from the permitted frames instead of blocking on empty splits.
     training = {"asset": "BTC", "horizon": 5,
-                "train_end": datetime(2025, 1, 9, tzinfo=UTC),
-                "test_start": datetime(2025, 1, 12, tzinfo=UTC),
-                "trained_through": "2025-01-15T00:00:00+00:00",
+                "train_end": datetime(2025, 3, 1, tzinfo=UTC),
+                "test_start": datetime(2025, 3, 15, tzinfo=UTC),
+                "trained_through": "2025-02-18T00:00:00+00:00",
                 "provenance": PROV, "code_version": "test-sha"}
     out = tmp_path / "models"
     await weekly_archive._sweep_factory(
@@ -135,11 +147,11 @@ async def test_sweep_factory_unmocked_train_run_completes_variants(tmp_path):
     by_family = {r["family"]: r for r in rows}
     # The pre-migration sweep recorded "error" for every one of these
     # (the mask raised before any fit). Now each fit completes the
-    # real trainer: passed, rejected on gates, or blocked on data --
-    # never an exception outcome.
+    # real trainer: passed or rejected on gates -- never an exception
+    # outcome, never an empty-split block.
     for family in ("factory_m7_vol_compression_v1", "factory_m8_swing_state_v1",
                    "factory_m9_leg_timing_v1", "factory_m5_book_depth_v1"):
-        assert by_family[family]["outcome"] in ("passed", "rejected", "blocked"), \
+        assert by_family[family]["outcome"] in ("passed", "rejected"), \
             by_family[family]
         assert by_family[family]["feature_digest"] == v3.FEATURE_DIGEST
     for family in ("factory_m2a_basis_daily_v1", "factory_m6_funding_extremes_v1"):
@@ -153,3 +165,44 @@ async def test_sweep_factory_unmocked_train_run_completes_variants(tmp_path):
         (out / "factory_m5_book_depth_v1-BTC-5m-report.json").read_text())
     assert m5_report["feature_groups_unavailable"] == ["book_depth"]
     assert m5_report["feature_contract"] == v3.FEATURE_CONTRACT
+
+
+@pytest.mark.asyncio
+async def test_sweep_factory_fits_despite_locked_trailing_holdout(
+        tmp_path, monkeypatch):
+    """Production regression: the run-level test_start lands inside
+    the trailing locked holdout window (the 2026-12-01 live proof
+    run blocked every variant with "split too small: test=0").
+    Variants must still complete real fits on pre-holdout data, and
+    no fitted split may reach into the locked window."""
+    from parlay_bot.research import factory_holdout
+
+    frame = _walk_frame(n=26000, seed=5)
+    latest = frame.index.max()
+    window = factory_holdout.HoldoutWindow(
+        start=latest - pd.Timedelta(days=28),
+        end=latest + pd.Timedelta(days=1),
+        frame_index_sha256="0" * 64)
+    manifest = factory_holdout.HoldoutManifest(version=1, windows=(window,))
+    monkeypatch.setattr(factory_holdout, "load_manifest", lambda path=None: manifest)
+
+    training = {"asset": "BTC", "horizon": 5,
+                "train_end": latest - pd.Timedelta(days=28),
+                "test_start": latest - pd.Timedelta(days=14),
+                "trained_through": str(latest),
+                "provenance": PROV, "code_version": "test-sha"}
+    out = tmp_path / "models"
+    await weekly_archive._sweep_factory(
+        load_registry(), common={"binance|BTC": (frame, frame)},
+        training=training, census={}, out=out, drive=None,
+        asset="BTC", horizon=5, run_id="locked-tail")
+
+    rows = factory_trials.read_trials(out / "factory-trials.jsonl")
+    by_family = {r["family"]: r for r in rows}
+    for family in ("factory_m7_vol_compression_v1", "factory_m9_leg_timing_v1"):
+        assert by_family[family]["outcome"] in ("passed", "rejected"), \
+            by_family[family]
+        assert by_family[family]["feature_digest"] == v3.FEATURE_DIGEST
+    m7_report = json.loads(
+        (out / "factory_m7_vol_compression_v1-BTC-5m-report.json").read_text())
+    assert pd.Timestamp(m7_report["evaluation"]["test_from"]) < window.start

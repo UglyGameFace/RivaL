@@ -394,6 +394,28 @@ def _build_v3_frames(frames: dict, *, asset: str, market_data: dict | None,
     return built
 
 
+def _variant_training(training: dict, v3_frames: dict) -> dict:
+    """Split boundaries for factory variants, derived from the frames
+    the variants are allowed to see.
+
+    The run-level boundaries are computed from the FULL frames' latest
+    bar, which sits inside the trailing locked holdout window; applied
+    to holdout-excluded frames they leave the test split empty
+    ("split too small: test=0" in the 2026-12-01 live proof run), so
+    no variant could ever complete a fit. Deriving the same 28d/14d
+    scheme archive_training.main uses from the excluded frames'
+    latest bar keeps every split inside permitted data; the holdout
+    itself stays locked and is never trained or validated on.
+    """
+    from datetime import timedelta
+
+    latest = max(features.index.max() for _, features in v3_frames.values())
+    derived = dict(training)
+    derived["train_end"] = latest - timedelta(days=28)
+    derived["test_start"] = latest - timedelta(days=14)
+    return derived
+
+
 async def _sweep_factory(registry, *, common: dict, training: dict, census: dict,
                          out: Path, drive, asset: str, horizon: int,
                          run_id: str, market_data: dict | None = None,
@@ -412,6 +434,7 @@ async def _sweep_factory(registry, *, common: dict, training: dict, census: dict
     from parlay_bot.research.factory_trials import record_trial
 
     variant_frames = None
+    variant_training: dict | None = None
     for entry in registry.active_entries():
         def _record(outcome: str, gate_failures=(), feature_digest=None,
                     _entry=entry) -> None:
@@ -443,6 +466,11 @@ async def _sweep_factory(registry, *, common: dict, training: dict, census: dict
                 variant_frames = _build_v3_frames(
                     _exclude_holdout(common), asset=asset,
                     market_data=market_data, reference_frames=reference_frames)
+                variant_training = _variant_training(training, variant_frames)
+                print(f"factory sweep {asset} {horizon}m: variant splits "
+                      f"derived from holdout-excluded frames "
+                      f"(train_end={variant_training['train_end']}, "
+                      f"test_start={variant_training['test_start']})")
             kept = [g for g in entry.feature_groups if g in features_v3.GROUPS]
             unavailable = [g for g in entry.feature_groups
                            if g not in features_v3.GROUPS]
@@ -458,7 +486,7 @@ async def _sweep_factory(registry, *, common: dict, training: dict, census: dict
                 # never shadow-issued (directional labels only there).
                 variant["label_kind"] = "leg_end_timing"
             report, model, status = _fit(
-                archive_training, variant_frames, training, **variant)
+                archive_training, variant_frames, variant_training, **variant)
         except Exception as exc:  # noqa: BLE001 - isolate the variant, keep peers
             status, model = "error", None
             report = {"gates_passed": False,
@@ -468,6 +496,8 @@ async def _sweep_factory(registry, *, common: dict, training: dict, census: dict
             stamp["feature_groups_unavailable"] = unavailable
         report = {**report, "training_status": status, "asset": asset,
                   "horizon_minutes": horizon, "family": entry.family,
+                  "feature_contract": features_v3.FEATURE_CONTRACT,
+                  "feature_digest": features_v3.FEATURE_DIGEST,
                   "factory": stamp}
         if unavailable:
             report["feature_groups_unavailable"] = unavailable
@@ -476,9 +506,10 @@ async def _sweep_factory(registry, *, common: dict, training: dict, census: dict
         if model is not None:
             provenance = dict(model.get("provenance") or {})
             provenance["holdout_excluded"] = True
+            used = variant_training or training
             provenance["training_window"] = {
-                "start": str(training.get("train_start") or training.get("train_end")),
-                "end": str(training.get("train_end")),
+                "start": str(used.get("train_start") or used.get("train_end")),
+                "end": str(used.get("train_end")),
             }
             model = {**model, "provenance": provenance, "factory": stamp}
             await _save(drive, out / f"{entry.family}-{asset}-{horizon}m-model.json",

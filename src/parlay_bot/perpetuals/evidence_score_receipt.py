@@ -165,10 +165,10 @@ def _attach_champions(store, scopes: list[dict],
             return
         promotion = FamilyPromotion(store)
         for scope in scopes:
+            found: dict[str, object] = {}
+            slots = slots_by_scope.get(
+                (scope["asset"], scope["horizon"]), ())
             try:
-                found: dict[str, object] = {}
-                slots = slots_by_scope.get(
-                    (scope["asset"], scope["horizon"]), ())
                 for venue, contract, quote in slots:
                     result = promotion.champion(
                         asset=scope["asset"], venue=venue,
@@ -176,13 +176,13 @@ def _attach_champions(store, scopes: list[dict],
                         horizon=scope["horizon"])
                     if isinstance(result, dict) and result.get("family"):
                         found[str(result["family"])] = result.get("promoted_at")
-                if len(found) == 1:
-                    family, promoted_at = next(iter(found.items()))
-                    scope["champion_family"] = family
-                    scope["champion_promoted_at"] = (
-                        promoted_at if isinstance(promoted_at, str) else None)
             except Exception:  # noqa: BLE001 - one scope must not sink the read
-                continue
+                found = {}
+            if len(found) == 1:
+                family, promoted_at = next(iter(found.items()))
+                scope["champion_family"] = family
+                scope["champion_promoted_at"] = (
+                    promoted_at if isinstance(promoted_at, str) else None)
     except Exception:  # noqa: BLE001 - registry absent: nulls stand
         return
 

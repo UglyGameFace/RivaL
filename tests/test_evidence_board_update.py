@@ -18,15 +18,17 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "src"))
 
-from parlay_bot.perpetuals import evidence_score_receipt  # noqa: E402
-from parlay_bot.perpetuals import late_window_evaluation  # noqa: E402
-from parlay_bot.perpetuals import learning_health_receipt  # noqa: E402
-from parlay_bot.perpetuals import live_grading  # noqa: E402
-from parlay_bot.perpetuals.model_competition import (  # noqa: E402
+import evidence_board_receipt as receipt
+
+from parlay_bot.perpetuals import (
+    evidence_score_receipt,
+    late_window_evaluation,
+    learning_health_receipt,
+    live_grading,
+)
+from parlay_bot.perpetuals.model_competition import (
     RETIRED_SHADOW_FAMILIES,
 )
-
-import evidence_board_receipt as receipt  # noqa: E402
 
 NOW = datetime(2026, 12, 1, 5, 0, tzinfo=UTC)
 
@@ -289,7 +291,7 @@ def test_b6_publisher_drops_retired_and_xmarket_sections() -> None:
 
 
 def test_b6_candidates_block_excludes_retired_families(monkeypatch) -> None:
-    retired = sorted(RETIRED_SHADOW_FAMILIES)[0]
+    retired = min(RETIRED_SHADOW_FAMILIES)
     record = {"candidates": [
         {"candidate_id": retired, "display": "retired pooled",
          "status": "EVALUATED", "verdict": "KILL",
@@ -313,7 +315,7 @@ def test_b6_candidates_block_excludes_retired_families(monkeypatch) -> None:
 
 
 def test_b6_future_proof_denominators_count_active_only(monkeypatch) -> None:
-    retired = sorted(RETIRED_SHADOW_FAMILIES)[0]
+    retired = min(RETIRED_SHADOW_FAMILIES)
 
     def evaluation(name: str, *, qualified: bool) -> dict:
         candidate = {

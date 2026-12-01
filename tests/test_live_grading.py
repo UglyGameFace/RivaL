@@ -419,3 +419,97 @@ def test_late_window_recent_calls_failure_never_sinks_the_block(
     assert block["id"] == "late_window"
     assert block["floors"]["graded_calls"] == {"have": 0, "need": 150}
     assert "recent_calls" not in block
+
+
+# ---------------------------------------------------------------------------
+# Container memory (2026-12-01): the receipt process shares the bot's
+# container cap and this section is its peak (~1,060 MB RSS measured
+# against the bot's ~490 MB). The convergence and fair-value window
+# sets must never coexist: convergence is loaded, judged and released
+# before the fair-value load begins. The published section — block
+# order, completed routing, per-block degradation — is unchanged.
+# ---------------------------------------------------------------------------
+
+
+def test_read_live_grading_releases_convergence_before_fair_value_load(
+        store, monkeypatch):
+    from parlay_bot.perpetuals import (
+        convergence_evaluation,
+        fair_value_evaluation,
+    )
+
+    events = []
+
+    def conv_load(store_):
+        events.append("conv_load")
+        return []
+
+    def fv_load(store_):
+        events.append("fv_load")
+        return []
+
+    monkeypatch.setattr(convergence_evaluation, "load_windows", conv_load)
+    monkeypatch.setattr(fair_value_evaluation, "load_windows", fv_load)
+    monkeypatch.setattr(
+        live_grading, "_release_memory", lambda: events.append("release"))
+    section = live_grading.read_live_grading(store, NOW)
+    assert events[0] == "conv_load"
+    assert events.index("release") < events.index("fv_load")
+    assert events.count("release") >= 2
+    kinds = [t.get("kind") for t in section["tests"]]
+    assert kinds.index("convergence") > max(
+        i for i, kind in enumerate(kinds) if kind == "fair_value")
+    assert kinds.index("late_window") > kinds.index("convergence")
+    assert kinds[-1] == "n3"
+
+
+def test_read_live_grading_completed_routing_order(store, monkeypatch):
+    """Verdict-finished blocks keep their original completed order —
+    fair-value completions in venue order, then the late-window
+    completion — even though convergence is computed before both."""
+    from parlay_bot.perpetuals import (
+        convergence_evaluation,
+        fair_value_evaluation,
+    )
+
+    monkeypatch.setattr(convergence_evaluation, "load_windows", lambda s: [])
+    monkeypatch.setattr(fair_value_evaluation, "load_windows", lambda s: [])
+    monkeypatch.setattr(
+        fair_value_evaluation, "evaluate_fair_value", lambda w, now: {})
+    monkeypatch.setattr(
+        live_grading, "_fair_value_block",
+        lambda venue, fv: {"id": f"fv-{venue}", "kind": "fair_value",
+                           "status": "EVALUATED", "verdict": "KILL"})
+    monkeypatch.setattr(
+        live_grading, "_late_window_block",
+        lambda store_, now, windows=None: {
+            "id": "late_window", "kind": "late_window",
+            "status": "EVALUATED", "verdict": "KILL"})
+    section = live_grading.read_live_grading(store, NOW)
+    expected = [f"fv-{venue}" for venue in fair_value_evaluation.VENUES]
+    expected.append("late_window")
+    assert [b["id"] for b in section["completed_tests"]] == expected
+    assert [t.get("kind") for t in section["tests"]] == ["convergence", "n3"]
+
+
+def test_read_live_grading_convergence_failure_keeps_its_slot(
+        store, monkeypatch):
+    """A failed convergence load degrades in place; the fair-value
+    and late-window blocks still grade from the shared load."""
+    from parlay_bot.perpetuals import (
+        convergence_evaluation,
+        fair_value_evaluation,
+    )
+
+    def boom(store_):
+        raise RuntimeError("convergence load failed")
+
+    monkeypatch.setattr(convergence_evaluation, "load_windows", boom)
+    monkeypatch.setattr(fair_value_evaluation, "load_windows", lambda s: [])
+    section = live_grading.read_live_grading(store, NOW)
+    kinds = [t.get("kind") for t in section["tests"]]
+    conv = section["tests"][kinds.index("convergence")]
+    assert conv["status"] == "read_unavailable"
+    degraded = {(t.get("kind"), t.get("status")) for t in section["tests"]}
+    assert ("fair_value", "read_unavailable") not in degraded
+    assert ("late_window", "read_unavailable") not in degraded

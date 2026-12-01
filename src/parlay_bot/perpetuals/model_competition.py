@@ -30,7 +30,7 @@ FAMILIES = ("gaussian_nb_v1", "knn21_v1")
 # their unquoted forecasts dragged the live quote_coverage check to ~55%.
 CHALLENGER_PREFIXES = ("boosted_", "historical_", "pooled_", "flow_", "calib_",
                        "archive_", "liq_", "gbm_", "regime_", "cross_", "lab_",
-                       "volcal_", "xmarket_")
+                       "volcal_", "xmarket_", "factory_")
 MIN_TRAIN = 80
 MAX_TRAIN = 480
 # Owner-approved challenger issuance prune (Bucket C audit P1/P2,

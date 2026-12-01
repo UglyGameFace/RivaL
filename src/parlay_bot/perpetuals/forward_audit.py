@@ -14,7 +14,12 @@ import time
 from datetime import UTC, datetime, timedelta
 
 from parlay_bot.perpetuals import early_stop, live_stream, regime_live_model
-from parlay_bot.perpetuals.archive_model import ArchiveModelSet, archive_calls
+from parlay_bot.perpetuals.archive_model import (
+    ArchiveModelSet,
+    FactoryModelSet,
+    archive_calls,
+    factory_calls_all,
+)
 from parlay_bot.perpetuals.calibrated_challenger import CalibratedIncumbent
 from parlay_bot.perpetuals.cross_model import CrossModel
 from parlay_bot.perpetuals.family_governance import FamilyPromotion
@@ -483,6 +488,19 @@ class ForwardAccuracyMonitor:
                 self.market.archive_models = current
             except Exception:  # noqa: BLE001 - optional challenger only
                 _LOG.exception("RivaL archive model registry unavailable")
+                return None
+        return current
+
+    def _factory_models(self):
+        """The bot-wide factory model set (None if its table is unavailable)."""
+        current = getattr(self.market, "factory_models", None)
+        if current is None:
+            try:
+                current = FactoryModelSet(self.store)
+                current.initialize()
+                self.market.factory_models = current
+            except Exception:  # noqa: BLE001 - optional challenger only
+                _LOG.exception("RivaL factory model registry unavailable")
                 return None
         return current
 
@@ -1273,6 +1291,7 @@ class ForwardAccuracyMonitor:
         # BTC-lead inputs. Read each venue's BTC candles at most once.
         pooled_set = self._pooled_models()
         archive_set = self._archive_models()
+        factory_set = self._factory_models()
         gbm_set = self._gbm_models()
         regime2_set = self._regime2_models()
         volcal_set = self._volcal_models()
@@ -1588,6 +1607,15 @@ class ForwardAccuracyMonitor:
                             archive_set, asset=asset, horizon=horizon,
                             vector=archive_vector, now=stamp,
                         )
+                    # Factory families (FACTORY-SPEC step 6): enrolled
+                    # registry artifacts issue beside the ordinary
+                    # families, each under its own kill switch.
+                    factory_items = ()
+                    if archive_vector is not None:
+                        factory_items = factory_calls_all(
+                            factory_set, asset=asset, horizon=horizon,
+                            vector=archive_vector, now=stamp,
+                        )
                     gbm_items = ()
                     if archive_vector is not None and ISSUE_GBM_V1_CHALLENGERS:
                         gbm_items = gbm_calls(
@@ -1881,7 +1909,7 @@ class ForwardAccuracyMonitor:
                                         historical_candidates=historical_shadows,
                                         pooled=(self._pooled_calls(pooled_set, horizon, pooled_vector)
                                                 if ISSUE_POOLED_CHALLENGERS else ()),
-                                        challengers=(*flow_calls, *archive_items, *gbm_items, *volcal_items, *xmarket_items, *regime_items, *wild_items, *regime2_items, *regime_live_items, *regime_live_fast_items, *lab_items),
+                                        challengers=(*flow_calls, *archive_items, *factory_items, *gbm_items, *volcal_items, *xmarket_items, *regime_items, *wild_items, *regime2_items, *regime_live_items, *regime_live_fast_items, *lab_items),
                                         prepared=shadow_prepared, stopped=stream_stops,
                                     )
                             except Exception:  # noqa: BLE001 - optional challenger

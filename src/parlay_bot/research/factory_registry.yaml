@@ -42,3 +42,38 @@ entries:
     horizons: [1440]
     label: daily_cross_section
     status: active
+  # M8 (perp gap fill): swing-state directional. The friend's engines
+  # conditioned direction on swing asymmetry and leg state; RivaL had
+  # no such variant. Exact spec: plain logistic on the contract groups
+  # below (v1 keep-set candle+multi_horizon+calendar today; the v3
+  # groups swing/vol_state/dc_state/dc_prev/trend_slope take effect
+  # when contract v3 is the training contract, the same staging v2
+  # groups went through), strict-UP directional label, unchanged
+  # trainer gates. Judged in shadow under the unchanged promotion
+  # gate, like every factory family.
+  - method_id: M8
+    family: factory_m8_swing_state_v1
+    feature_groups: [candle, multi_horizon, calendar, swing, vol_state, dc_state, dc_prev, trend_slope]
+    model_shape: logistic
+    assets: [BTC, ETH, SOL, XRP]
+    horizons: [5, 15, 60]
+    label: directional
+    status: active
+  # M9 (perp gap fill): hazard leg-timing. The engines' timing layer
+  # was a hazard lookup over leg-age x regime; here it is a trainable
+  # logistic on the same state, with the exact label: 1 iff the DC leg
+  # live at issuance is confirmed ended (volcal confirmation rule)
+  # within the next horizon_minutes of bars, else 0; NaN where the
+  # outcome window is incomplete (archive_training.build_leg_end_labels).
+  # Offline-gated only: factory_calls_all serves directional labels
+  # exclusively, so a passing artifact can never be shadow-issued or
+  # direction-graded. A timing-graded live ledger is the named
+  # remaining step if this variant ever passes its offline gates.
+  - method_id: M9
+    family: factory_m9_leg_timing_v1
+    feature_groups: [candle, swing, vol_state, dc_state, dc_prev]
+    model_shape: logistic
+    assets: [BTC, ETH, SOL, XRP]
+    horizons: [5, 15, 60]
+    label: leg_end_timing
+    status: active

@@ -28,7 +28,7 @@ ASSETS = ("BTC", "ETH", "SOL", "XRP")
 DIRECTIONAL_HORIZONS = (5, 15, 60)
 DAILY_HORIZON = 1440
 MODEL_SHAPES = ("logistic",)
-LABELS = ("directional", "daily_cross_section")
+LABELS = ("directional", "daily_cross_section", "leg_end_timing")
 STATUSES = ("active", "retired")
 
 # METHOD-LIBRARY.md KILLED list. The factory does NOT re-run these
@@ -46,7 +46,10 @@ KILLED_METHOD_IDS = frozenset((
 # current trainer's groups_off masking. Contract-v2-only groups
 # (cross_asset_ext, vol_compression, perp_context, prediction_market,
 # cross_venue) are valid registry values; they simply do not narrow the
-# v1 mask until contract v2 is the training contract.
+# v1 mask until contract v2 is the training contract. The same holds
+# for the contract-v3 groups (perp gap fill): swing, trend_slope,
+# vol_state, dc_state, dc_prev, dist_moments, autocorr, efficiency,
+# range_pos, range_vol, boll_ext, cci, adx, illiq, osc_ext.
 V1_GROUP_MAP = {
     "candle": "candle",
     "multi_horizon": "multi_horizon",
@@ -59,6 +62,9 @@ V1_GROUP_MAP = {
 KNOWN_FEATURE_GROUPS = frozenset(V1_GROUP_MAP) | frozenset((
     "cross_asset_ext", "vol_compression", "perp_context",
     "prediction_market", "cross_venue",
+    "swing", "trend_slope", "vol_state", "dc_state", "dc_prev",
+    "dist_moments", "autocorr", "efficiency", "range_pos", "range_vol",
+    "boll_ext", "cci", "adx", "illiq", "osc_ext",
 ))
 
 _ENTRY_FIELDS = (
@@ -219,6 +225,10 @@ def _entry_from_raw(raw: dict, index: int) -> FactoryEntry:
         raise RegistryError(
             f"registry entry {index}: daily_cross_section horizon must be "
             f"({DAILY_HORIZON},), got {horizons}")
+    if label == "leg_end_timing" and any(h not in DIRECTIONAL_HORIZONS for h in horizons):
+        raise RegistryError(
+            f"registry entry {index}: leg_end_timing horizons must be "
+            f"directional horizons {DIRECTIONAL_HORIZONS}, got {horizons}")
     status = str(raw["status"])
     if status not in STATUSES:
         raise RegistryError(f"registry entry {index}: invalid status {status!r}")

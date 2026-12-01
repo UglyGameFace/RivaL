@@ -1,0 +1,237 @@
+"""Perp-context export: how ``perp_market_contexts`` reaches the trainer.
+
+The bot's Postgres is unreachable from the weekly GitHub Actions job,
+so the contract-v2/v3 ``perp_context`` feature group (pc_funding,
+pc_funding_chg_24h, pc_funding_xdisp, pc_basis, pc_oi_chg_24h) was
+defined-but-unfed: the sweep always built its v3 frames with
+``contexts=None``, and the census never carried a perp_context section,
+so the daily track's readiness gate (``daily_track_ready``) could never
+read true in the weekly path. This module is the bridge, and it
+deliberately reuses the export that already exists instead of adding a
+second one:
+
+THE EXPORT (bot side, already running): the nightly records backup
+(``perpetuals/records_backup.py``, driven by the bot's records loop)
+writes each completed UTC day of ``perp_market_contexts`` as one
+gzipped NDJSON file ``rival-records__perp_market_contexts__<day>.ndjson.gz``
+in the Drive history folder (``ensure_history_file``, batch
+``records-perp_market_contexts-<day>``). A saved day is never rewritten,
+so the Drive estate is append-only and accumulates the full history
+even though the live table folds raw rows into hourly aggregates after
+35 days. Cadence is daily (completed days only), which is all a weekly
+trainer needs. Size: contexts are written once per 5-minute collection
+cycle per venue/contract -- the context-writing clients (bitget,
+deribit, kucoin, hyperliquid) x 3-4 contracts x 288 cycles bound the
+table at ~4.6k rows/day, ~200 B/row as JSON: under ~1 MB/day raw, a
+few hundred KB gzipped, so a 400-day restore window stays far below
+the warehouse byte budgets.
+
+THE RESTORE (trainer side): ``restore_contexts`` reads those day files
+back through ``TrainingWarehouse.records`` (integrity-verified against
+the Drive listing, the same path recorded candles use) and
+``parse_context_payloads`` normalizes them into the raw-row shape
+``archive_features_v2._context_frame`` consumes. Point-in-time
+discipline lives in the v2/v3 builder's backward asof join; nothing
+here imputes or backfills: no context exists before collection began
+on 2026-11-30 and none is fabricated for earlier bars (they read NaN).
+
+FUNDING INTERVALS -- NAMED ABSENCE: ``perp_market_contexts`` stores no
+funding-interval column and the venue collectors do not record one.
+The single interval documented in the codebase is Deribit's: its
+collector stores the ticker's ``funding_8h`` field, i.e. the rate per
+8h interval (see ``perpetuals/additional_venues.py``). For every other
+venue the stored ``funding_rate`` is the venue's published per-interval
+rate with the interval unrecorded, so cross-venue funding comparisons
+(the v2 group's cross-venue mean/std, and the daily track's funding
+features) compare per-interval rates as published, NOT
+interval-normalized rates. ``FUNDING_INTERVAL_HOURS`` carries only what
+the code itself documents; extending it requires collector evidence,
+not convention.
+"""
+
+from __future__ import annotations
+
+import gzip
+import json
+import math
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+TABLE = "perp_market_contexts"
+EXPORT_COLUMNS = (
+    "venue", "contract", "quote", "observed_at",
+    "mark_price", "oracle_price", "funding_rate", "open_interest_base",
+)
+# Only Deribit's interval is documented by its collector (funding_8h).
+# Every other venue's interval is unrecorded -- see the module docstring.
+FUNDING_INTERVAL_HOURS: dict[str, int] = {"deribit": 8}
+FUNDING_INTERVAL_NOTE = (
+    "funding intervals are not stored in perp_market_contexts; only "
+    "deribit's stored rate is documented in its collector as the 8h "
+    "rate. Other venues' funding_rate values are per-interval rates as "
+    "published, with the interval unrecorded -- cross-venue funding "
+    "comparisons are not interval-normalized."
+)
+# Restore window: bounded by TrainingWarehouse.records' 400-file cap.
+# Readiness needs only 28 days; the window keeps over a year of the
+# estate visible to the census and the asof join.
+RESTORE_DAYS = 400
+
+
+def parse_context_payloads(payloads: list[bytes]) -> list[dict]:
+    """Normalize records-backup day payloads into raw context rows.
+
+    Each payload is one ``rival-records__perp_market_contexts__<day>``
+    gzipped NDJSON file (one JSON object per stored row, written by
+    ``records_backup`` from ``SELECT *``). Rows are validated against
+    the table's shape, deduplicated on the table primary key
+    (venue, contract, quote, observed_at) -- a day file is never
+    rewritten, so a duplicate key with different values is corruption
+    and raises -- and returned oldest first in the exact shape
+    ``archive_features_v2._context_frame`` consumes.
+    """
+    rows: dict[tuple, dict] = {}
+    for payload in payloads:
+        text = gzip.decompress(payload).decode("utf-8")
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            raw = json.loads(line)
+            if not isinstance(raw, dict):
+                raise TypeError("perp context export row is not an object")
+            row = _normalize_row(raw)
+            key = (row["venue"], row["contract"], row["quote"], row["observed_at"])
+            if key in rows and rows[key] != row:
+                raise ValueError("conflicting perp context export rows for one key")
+            rows[key] = row
+    return [rows[key] for key in sorted(rows, key=lambda k: (k[3], k[0], k[1]))]
+
+
+def _normalize_row(raw: dict) -> dict:
+    try:
+        row = {
+            "venue": str(raw["venue"]),
+            "contract": str(raw["contract"]),
+            "quote": str(raw["quote"]),
+            "observed_at": str(raw["observed_at"]),
+            "mark_price": float(raw["mark_price"]),
+            "oracle_price": float(raw["oracle_price"]),
+            "funding_rate": float(raw["funding_rate"]),
+            "open_interest_base": float(raw["open_interest_base"]),
+        }
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("perp context export row lacks the table shape") from exc
+    if not row["venue"] or not row["contract"] or not row["quote"]:
+        raise ValueError("perp context export row has an empty identity field")
+    if "T" not in row["observed_at"]:
+        raise ValueError("perp context export row has a malformed observed_at")
+    if not all(math.isfinite(row[k]) for k in
+               ("mark_price", "oracle_price", "funding_rate", "open_interest_base")):
+        raise ValueError("perp context export row has a non-finite value")
+    if row["mark_price"] <= 0 or row["oracle_price"] <= 0:
+        raise ValueError("perp context export row has a non-positive price")
+    return row
+
+
+def asset_of_contract(contract: str) -> str | None:
+    """Asset for a context contract, or None when it is not one of ours.
+
+    Same prefix convention as ``funding_daily._asset_of``, plus the one
+    naming exception the prefix rule misses: KuCoin names its BTC
+    perpetual XBTUSDTM, so XBT-prefixed contracts are BTC.
+    """
+    name = str(contract).upper()
+    if name.startswith("XBT"):
+        return "BTC"
+    for asset in ("BTC", "ETH", "SOL", "XRP"):
+        if name.startswith(asset):
+            return asset
+    return None
+
+
+def contexts_for_asset(rows: list[dict], asset: str) -> list[dict]:
+    """The rows one asset's frame build consumes (all venues, oldest first)."""
+    return [row for row in rows if asset_of_contract(row["contract"]) == asset]
+
+
+def context_history_from_rows(rows: list[dict]) -> dict:
+    """``market_store.context_history``-shaped depth summary, from export rows.
+
+    Distinct UTC days are counted from ``observed_at`` exactly as the
+    store-side summary counts them (``substr(observed_at,1,10)``), so
+    the census verdict computed from the export matches the verdict the
+    bot-side history would give on the same rows.
+    """
+    venues: dict[str, dict] = {}
+    for row in rows:
+        entry = venues.setdefault(str(row["venue"]), {
+            "days_set": set(), "first_at": str(row["observed_at"]),
+            "last_at": str(row["observed_at"]), "rows": 0,
+        })
+        entry["days_set"].add(str(row["observed_at"])[:10])
+        entry["first_at"] = min(entry["first_at"], str(row["observed_at"]))
+        entry["last_at"] = max(entry["last_at"], str(row["observed_at"]))
+        entry["rows"] += 1
+    summary = {
+        venue: {"days": len(e["days_set"]), "first_at": e["first_at"],
+                "last_at": e["last_at"], "rows": e["rows"]}
+        for venue, e in sorted(venues.items())
+    }
+    return {
+        "venues": summary,
+        "venues_with_28_days": sum(1 for v in summary.values() if v["days"] >= 28),
+        "max_days": max((v["days"] for v in summary.values()), default=0),
+    }
+
+
+def census_section(rows: list[dict], *, coverage: dict | None = None) -> dict:
+    """The census ``perp_context`` section, measured from the export.
+
+    The verdict math is ``funding_daily.context_readiness`` via
+    ``drive_source_census.perp_context_history_section`` -- the same
+    function the sweep's skip log names -- fed with the history the
+    restored export rows measure. Until the estate matures the section
+    reads ``daily_track_ready: False`` with the real per-venue day
+    counts visible; nothing here is hard-coded.
+    """
+    from parlay_bot.research.drive_source_census import (
+        perp_context_history_section,
+    )
+
+    section = perp_context_history_section(context_history_from_rows(rows))
+    section["source"] = "records_backup_export"
+    section["funding_interval_hours"] = dict(FUNDING_INTERVAL_HOURS)
+    section["funding_interval_note"] = FUNDING_INTERVAL_NOTE
+    if coverage is not None:
+        section["export_coverage"] = coverage
+    return section
+
+
+async def restore_contexts(drive, *, cache: Path,
+                           days: int = RESTORE_DAYS) -> tuple[list[dict], dict]:
+    """Restore the perp-context export from Drive, integrity-verified.
+
+    Returns (rows, coverage): every context row in the most recent
+    ``days`` UTC days of day files, oldest first, plus the warehouse's
+    coverage record (days found/returned) extended with the restored
+    day range. Raises on any integrity failure -- the caller decides
+    whether a failed restore degrades the run to contexts=None.
+    """
+    from parlay_bot.research.training_warehouse import TrainingWarehouse
+
+    if not 28 <= days <= 400:
+        raise ValueError("perp context restore window must be 28..400 days")
+    warehouse = TrainingWarehouse(drive, Path(cache))
+    last_day = datetime.now(UTC).date()
+    first_day = last_day - timedelta(days=days - 1)
+    payloads = await warehouse.records(
+        TABLE, max_files=400, first_day=first_day, last_day=last_day,
+        require_sha256=True)
+    rows = parse_context_payloads(payloads)
+    coverage = dict(warehouse.stats.get(f"records_{TABLE}_coverage") or {})
+    receipts = warehouse.record_provenance.get(TABLE) or []
+    coverage["days_restored"] = len(receipts)
+    coverage["rows"] = len(rows)
+    coverage["first_day"] = receipts[0]["day"] if receipts else None
+    coverage["last_day"] = receipts[-1]["day"] if receipts else None
+    return rows, coverage

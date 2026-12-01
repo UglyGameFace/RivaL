@@ -49,7 +49,12 @@ KILLED_METHOD_IDS = frozenset((
 # v1 mask until contract v2 is the training contract. The same holds
 # for the contract-v3 groups (perp gap fill): swing, trend_slope,
 # vol_state, dc_state, dc_prev, dist_moments, autocorr, efficiency,
-# range_pos, range_vol, boll_ext, cci, adx, illiq, osc_ext.
+# range_pos, range_vol, boll_ext, cci, adx, illiq, osc_ext. The
+# book_depth group (M5) is not a candle-contract group at all: it is
+# produced by research/depth_features.py from the Drive book-depth
+# estate and reaches training frames only once the trainer joins it
+# onto the candle frames by bar close; until then it likewise does
+# not narrow the v1 mask.
 V1_GROUP_MAP = {
     "candle": "candle",
     "multi_horizon": "multi_horizon",
@@ -65,6 +70,7 @@ KNOWN_FEATURE_GROUPS = frozenset(V1_GROUP_MAP) | frozenset((
     "swing", "trend_slope", "vol_state", "dc_state", "dc_prev",
     "dist_moments", "autocorr", "efficiency", "range_pos", "range_vol",
     "boll_ext", "cci", "adx", "illiq", "osc_ext",
+    "book_depth",
 ))
 
 _ENTRY_FIELDS = (

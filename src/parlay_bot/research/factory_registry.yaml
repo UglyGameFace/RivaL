@@ -77,3 +77,34 @@ entries:
     horizons: [5, 15, 60]
     label: leg_end_timing
     status: active
+  # M5 (book-depth estate): L2 order-book imbalance / flow toxicity,
+  # Grade B in the method library AS FEATURES, not as a directional
+  # method. Exact spec: plain logistic on the candle anchor groups
+  # plus the book_depth group produced by
+  # research/depth_features.py from the Drive book-depth estate
+  # (Binance bookDepth band imbalances/slopes, Bitget L2 replay
+  # spread/top/band features and trades flow/VPIN, Gate slice
+  # spread/top features), one feature vector per 5-minute bar,
+  # indexed by bar close, NaN where a source/era honestly lacks the
+  # quantity (no spread or flow from bookDepth in any era, no 20 bps
+  # features before the 2026-01-15 band-era boundary, Bitget/Gate
+  # coverage on sample days/hours only). Strict-UP directional
+  # label, unchanged trainer gates; judged in shadow under the
+  # unchanged promotion gate, like every factory family. The
+  # book_depth group takes effect when the trainer joins the depth
+  # frames onto the candle frames (the same staging the v2/v3
+  # groups went through); until then the variant trains on its
+  # candle anchor groups alone. Prior evidence on the record: the
+  # 2026-11-30 retrospective ablation of the Binance band features
+  # against the candle logistic was negative, so this entry exists
+  # to let the sweep judge the full feature set (incl. spread, top
+  # of book and flow, which the ablation never had) under its own
+  # discipline -- it asserts no edge.
+  - method_id: M5
+    family: factory_m5_book_depth_v1
+    feature_groups: [candle, multi_horizon, calendar, book_depth]
+    model_shape: logistic
+    assets: [BTC, ETH, SOL, XRP]
+    horizons: [5, 15, 60]
+    label: directional
+    status: active

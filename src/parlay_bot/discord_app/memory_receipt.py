@@ -92,6 +92,34 @@ def limit_allocator_arenas(max_arenas: int = ARENA_CAP) -> bool:
         return False
 
 
+def release_job_memory() -> tuple[int, bool]:
+    """Return a finished job's freed memory to the OS, at job end.
+
+    gc.collect() drops reference cycles among tracked objects, then
+    malloc_trim hands the freed C-heap pages back. The 2026-12-01 census
+    verdict named records_backup and archive on exactly this pattern:
+    their bracketed steps (+363 MB for one records_backup run, fifteen
+    steps of +22..+55 MB for archive) carried NO tracked-object growth
+    -- the memory was transient, already freed at Python level, and
+    simply stayed mapped in the allocator. The periodic receipt trims
+    on its own 30-minute cadence, which left the worst step's level
+    held for minutes after the job ended; the 2026-12-01T03:21Z kill
+    landed ~3 minutes after records_backup's +363 MB step closed at
+    1,228 MB, the level the process died at. Releasing inside the job
+    bracket, before the after snapshot, closes that window and makes
+    the census row itself measure the post-release RSS.
+
+    Fail-safe like the rest of this module: returns (0, False) on any
+    failure and never raises into the job it serves.
+    """
+    try:
+        collected = gc.collect()
+    except Exception:  # noqa: BLE001 - instrumentation must not break jobs
+        _LOG.warning("RivaL memory release gc failed", exc_info=True)
+        collected = 0
+    return collected, _malloc_trim()
+
+
 def _deep_size(root, seen: set, budget: list) -> int:
     """Bytes reachable from ``root`` not already counted (bounded walk)."""
     total = 0
@@ -394,10 +422,19 @@ def log_job_census(job: str, before, store=None) -> str:
     window unrecoverable, because Discloud retains seconds of it and
     restarts erase the rest. A persistence failure logs a warning and
     the line is still emitted and returned, exactly as before.
+
+    Before the after snapshot, the job's freed memory is released to
+    the OS (release_job_memory): the 2026-12-01 census verdict named
+    this bracket's jobs on steps that were freed-but-held transients,
+    so the stored after RSS is the post-release reading and the
+    release itself gets its own INFO line (``memory release job=...``)
+    alongside the census line, whose format is unchanged.
     """
     if before is None:
         return ""
     try:
+        pre_release = getattr(host_memory.snapshot(), "rss_bytes", None) or 0
+        collected, trimmed = release_job_memory()
         after = census_snapshot()
         recorded_at = datetime.now(UTC)
         delta = census_delta(before, after)
@@ -405,6 +442,9 @@ def log_job_census(job: str, before, store=None) -> str:
         _LOG.warning("RivaL memory census for job=%s unavailable", job,
                      exc_info=True)
         return ""
+    _LOG.info(
+        "RivaL memory release job=%s released_mb=%d collected=%d trimmed=%s",
+        job, (pre_release - after[0]) // MIB, collected, trimmed)
     line = (f"memory census job={job} rss_delta_mb={delta['rss_delta_mb']}"
             f" top_counts=[{delta['top_counts'] or 'none'}]"
             f" top_bytes=[{delta['top_bytes'] or 'none'}]")

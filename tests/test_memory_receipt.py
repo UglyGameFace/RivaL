@@ -564,3 +564,91 @@ def test_log_job_census_survives_a_failing_store(monkeypatch, caplog):
                     "top_counts=[dict+8] top_bytes=[dict+2.0]")
     assert any("persist for job=archive failed" in r.getMessage()
                for r in caplog.records)
+
+
+def test_log_job_census_releases_before_the_after_snapshot(monkeypatch, caplog):
+    """Job-end release (2026-12-01 census verdict): the wrapped job's
+    freed memory goes back to the OS BEFORE the after snapshot, so the
+    stored census row is the post-release reading; the release gets its
+    own line and the census line's format is unchanged."""
+    mib = memory_receipt.MIB
+    before, after = _synthetic_pair()
+    calls = []
+
+    def _release():
+        calls.append("release")
+        return 7, True
+
+    def _snapshot():
+        calls.append("snapshot")
+        return after
+
+    monkeypatch.setattr(memory_receipt.host_memory, "snapshot",
+                        lambda: _Snap(150 * mib))
+    monkeypatch.setattr(memory_receipt, "release_job_memory", _release)
+    monkeypatch.setattr(memory_receipt, "census_snapshot", _snapshot)
+    with caplog.at_level(logging.INFO,
+                         logger="parlay_bot.discord_app.memory_receipt"):
+        line = memory_receipt.log_job_census("archive", before)
+    assert calls == ["release", "snapshot"]
+    assert line == ("memory census job=archive rss_delta_mb=12 "
+                    "top_counts=[dict+8] top_bytes=[dict+2.0]")
+    assert any("memory release job=archive released_mb=38 collected=7 "
+               "trimmed=True" in r.getMessage() for r in caplog.records)
+
+
+def test_release_job_memory_never_raises(monkeypatch):
+    """A failing gc must not turn the release into a job failure: the
+    trim still runs and the pair comes back as (0, trimmed)."""
+    def boom():
+        raise RuntimeError("gc is broken")
+
+    monkeypatch.setattr(memory_receipt.gc, "collect", boom)
+    monkeypatch.setattr(memory_receipt, "_malloc_trim", lambda: True)
+    assert memory_receipt.release_job_memory() == (0, True)
+
+
+def test_wrapped_job_transient_is_returned_at_job_end():
+    """Regression for the 2026-12-01 census verdict: records_backup's
+    +363 MB step (and archive's fifteen +22..+55 MB steps) carried no
+    tracked-object growth -- freed transients the allocator kept mapped,
+    with the 03:21Z kill landing minutes after the biggest step closed
+    at its held level. A wrapped job that allocates and drops a large
+    transient must end near its starting RSS once log_job_census has
+    run its job-end release; without the release the freed ~192 MB
+    stays resident in the arenas and this delta stays large."""
+    import sys
+
+    import pytest
+
+    if sys.platform != "linux":
+        pytest.skip("glibc malloc_trim is Linux-only")
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6")
+    except (OSError, AttributeError):
+        pytest.skip("glibc unavailable")
+    memory_receipt.release_job_memory()  # settle this process first
+    before = memory_receipt.census_start()
+    assert before is not None
+    # ~192 MB of small non-GC-tracked payloads (32 KB each: arena-served,
+    # never mmap-sized) -- the production steps' exact shape -- allocated
+    # in waves interleaved with persistent pins and capped by a live
+    # block, the way a long-lived process's heap actually fragments.
+    # (A single contiguous transient self-trims on free and would not
+    # discriminate; the pinned shape holds +167 MB resident without the
+    # release and +2 MB with it, measured on this platform.)
+    keep = []
+    chunks = []
+    for _wave in range(8):
+        for _ in range(768):
+            chunks.append(bytes(32768))
+        keep.append(bytearray(65536))
+    cap = bytearray(2 * memory_receipt.MIB)
+    assert sum(len(c) for c in chunks) >= 192 * memory_receipt.MIB
+    del chunks
+    line = memory_receipt.log_job_census("records_backup", before)
+    delta = int(line.split("rss_delta_mb=")[1].split()[0])
+    assert delta <= 64
+    assert keep and cap  # the pins stay live for the whole bracket

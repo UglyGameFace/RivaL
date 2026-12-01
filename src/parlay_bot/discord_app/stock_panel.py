@@ -1,18 +1,30 @@
-"""The /stocks PROVING panel: today's stock prediction markets.
+"""The /stocks panel: today's stock prediction markets, on one screen.
 
-Slice 3 of the stock prediction-markets lane (FINAL-DESIGN
-2026-12-01). Display only: it reads the stock lane's own tables
-(``rival_stock_markets`` / snapshots from Slice 1, ``rival_stock_calls``
-/ ``rival_stock_grades`` from Slice 2 when present) and renders today's
-markets, the baseline's calls, and the evaluation-only gate status.
+Slice 3 shipped this panel as a one-line-per-market wall (PR #888);
+the operator rejected that render on 2026-12-01 in plain words --
+"grocery list", "must be easily understandable for all ages and
+backgrounds", and "modular, all on one screen". This rewrite is
+presentation only: same reads, same data, no gate math, calls or
+storage changes.
 
-Everything on this panel is labeled PROVING -- not qualified: the
-stock gate's floors (>=150 settled calls and >=21 settled trading days
-per venue x family) cannot be met at launch, and this panel never
-promotes anything. No pickers/selects are involved (there is nothing
-to pick -- the panel is a read-only board), so the house picker
-framework is not triggered. Calls only: no order is ever placed, and
-grades come only from the venues' published results.
+Shape (owner-set): ONE embed, built from small independent modules,
+one embed field per module, each with its own builder function so a
+module can change without touching the others:
+
+1. status line (the embed description) -- still learning, not proven
+2. Today's score -- calls made, scored, wins/losses
+3. Big indexes -- S&P 500 / Nasdaq, plus the price ladders in one line
+4. Big stocks -- the single names, a few per line
+5. Our calls -- a summary plus the biggest differences from traders
+6. Can this be trusted yet? -- plain-words progress toward proven
+
+Plain language rules for every user-facing string here: short words,
+"chance" instead of probability-speak, and no jargon (no edge /
+Brier / coverage / settled / calibration / superiority / PROVING).
+The whole render is capped at roughly one phone screen (~25 lines);
+a module with nothing new shows one short line, never a list. Calls
+only: no order is ever placed, and scores come only from the venues'
+published results.
 """
 from __future__ import annotations
 
@@ -28,6 +40,23 @@ ET = ZoneInfo("America/New_York")
 INDEX_UNDERLYINGS = ("SPX", "NDX", "SPY")
 NAME_UNDERLYINGS = ("NVDA", "AAPL", "MSFT", "TSLA", "GOOGL", "AMZN", "META")
 
+# Plain names a reader of any background can follow.
+PLAIN_NAMES = {
+    "SPX": "S&P 500",
+    "NDX": "Nasdaq 100",
+    "SPY": "S&P 500 fund (SPY)",
+    "NVDA": "Nvidia (NVDA)",
+    "AAPL": "Apple (AAPL)",
+    "MSFT": "Microsoft (MSFT)",
+    "TSLA": "Tesla (TSLA)",
+    "GOOGL": "Google (GOOGL)",
+    "AMZN": "Amazon (AMZN)",
+    "META": "Meta (META)",
+}
+VENUE_NAMES = {"kalshi": "Kalshi", "polymarket": "Polymarket"}
+
+MAX_RENDER_LINES = 25
+
 
 def _parse_time(value) -> datetime | None:
     try:
@@ -41,8 +70,16 @@ def _parse_time(value) -> datetime | None:
 
 def _pct(value) -> str:
     if value is None:
-        return "n/a"
+        return "?"
     return f"{float(value) * 100:.0f}%"
+
+
+def _plain_name(underlying: str) -> str:
+    return PLAIN_NAMES.get(underlying, underlying)
+
+
+def _venue(venue: str) -> str:
+    return VENUE_NAMES.get(str(venue).lower(), str(venue).title())
 
 
 def _safe_rows(store, sql: str, params: tuple = ()) -> list[dict]:
@@ -99,11 +136,11 @@ def read_stock_panel(store, now: datetime) -> dict:
         call["edge_vs_market"] = (
             grade.get("edge_vs_market") if grade else None)
 
-    gate_lines: list[str] = []
+    gate: dict = {}
     try:
-        from parlay_bot.perpetuals.stock_gate import StockGate, render_lines
+        from parlay_bot.perpetuals.stock_gate import StockGate
 
-        gate_lines = render_lines(StockGate(store).summary())
+        gate = StockGate(store).summary()
     except Exception:  # noqa: BLE001 - the panel never dies on the gate
         _LOG.exception("stock gate summary unavailable for panel")
 
@@ -112,92 +149,230 @@ def read_stock_panel(store, now: datetime) -> dict:
         "trading_day": is_trading_day(today),
         "markets": markets,
         "calls": calls,
-        "gate_lines": gate_lines,
+        "gate": gate,
     }
 
 
-def _market_line(market: dict) -> str:
-    label = market["underlying"]
-    if market["family"] == "closes_above" and market.get("strike_low"):
-        label += f" above ${market['strike_low']:,.0f}"
-    return f"{label} {market['venue']}: {_pct(market.get('price'))}"
+# ---------------------------------------------------------------------------
+# Modules -- one builder per block. Each returns the field value text
+# (or None to show the module's one-line empty state in the assembler).
+# ---------------------------------------------------------------------------
+
+def _plural(count: int, word: str) -> str:
+    return f"{count} {word}" + ("" if count == 1 else "s")
+
+
+def _score_module(data: dict) -> str:
+    """Module 2: today's score -- calls made, scored, wins/losses."""
+    calls = data["calls"]
+    if not calls:
+        return ("No calls yet today. On market days we make our calls "
+                "at 10 in the morning and 1 in the afternoon.")
+    wins = sum(1 for c in calls if c.get("outcome") == "win")
+    losses = sum(1 for c in calls if c.get("outcome") == "loss")
+    scored = wins + losses
+    lines = [f"We made {_plural(len(calls), 'call')} today. "
+             f"{scored} have a final score so far."]
+    if scored:
+        lines.append(f"Score so far: {_plural(wins, 'win')} · "
+                     f"{_plural(losses, 'loss')}")
+    waiting = len(calls) - scored
+    if waiting:
+        lines.append(f"Still waiting on {_plural(waiting, 'call')} — "
+                     "the final answers come in after the market "
+                     "closes.")
+    return "\n".join(lines)
+
+
+def _ladder_line(markets: list[dict]) -> str | None:
+    """One line for a whole strike ladder: where traders draw the line."""
+    priced = [m for m in markets if m.get("price") is not None
+              and m.get("strike_low") is not None]
+    if not priced:
+        return None
+    name = _plain_name(priced[0]["underlying"]).split(" (")[0]
+    likely = [m for m in priced if float(m["price"]) >= 0.5]
+    unlikely = [m for m in priced if float(m["price"]) < 0.5]
+    if likely and unlikely:
+        top = max(float(m["strike_low"]) for m in likely)
+        bottom = min(float(m["strike_low"]) for m in unlikely)
+        return (f"{name} price ladder: traders think it ends the day "
+                f"above ${top:,.0f}, but not above ${bottom:,.0f} "
+                f"({len(priced)} prices watched).")
+    if likely:
+        top = max(float(m["strike_low"]) for m in likely)
+        return (f"{name} price ladder: traders think it ends the day "
+                f"above every price on the ladder, even ${top:,.0f} "
+                f"({len(priced)} prices watched).")
+    bottom = min(float(m["strike_low"]) for m in unlikely)
+    return (f"{name} price ladder: traders think it ends the day "
+            f"below every price on the ladder, even ${bottom:,.0f} "
+            f"({len(priced)} prices watched).")
+
+
+def _indexes_module(data: dict) -> str | None:
+    """Module 3: the big indexes in a couple of lines, ladders folded."""
+    markets = [m for m in data["markets"]
+               if m["underlying"] in INDEX_UNDERLYINGS]
+    if not markets:
+        return None
+    lines = []
+    for underlying in INDEX_UNDERLYINGS:
+        duds = [m for m in markets if m["underlying"] == underlying
+                and m["family"] == "dud"]
+        if duds:
+            chances = " · ".join(
+                f"{_pct(m.get('price'))} chance of going up "
+                f"({_venue(m['venue'])})" for m in duds)
+            lines.append(f"{_plain_name(underlying)}: {chances}")
+        ladders = [m for m in markets if m["underlying"] == underlying
+                   and m["family"] == "closes_above"]
+        ladder = _ladder_line(ladders)
+        if ladder:
+            lines.append(ladder)
+    ranges = [m for m in markets if m["family"] == "range"]
+    if ranges:
+        lines.append(f"We are also watching {len(ranges)} index price "
+                     "ranges today — just watching, no calls on those.")
+    return "\n".join(lines) if lines else None
+
+
+def _stocks_module(data: dict) -> str | None:
+    """Module 4: the big stocks, a few names per line, never a list."""
+    duds = [m for m in data["markets"]
+            if m["underlying"] in NAME_UNDERLYINGS
+            and m["family"] == "dud"]
+    if not duds:
+        return None
+    by_name = {}
+    for market in duds:
+        by_name.setdefault(market["underlying"], market)
+    parts = [f"{u}: {_pct(by_name[u].get('price'))} chance of going up"
+             for u in NAME_UNDERLYINGS if u in by_name]
+    lines = [" · ".join(parts[i:i + 3]) for i in range(0, len(parts), 3)]
+    ladders = [m for m in data["markets"]
+               if m["underlying"] in NAME_UNDERLYINGS
+               and m["family"] == "closes_above"]
+    if ladders:
+        lines.append(f"Plus {len(ladders)} stock price ladders — "
+                     "just watching those, no calls yet.")
+    return "\n".join(lines)
+
+
+def _calls_module(data: dict) -> str | None:
+    """Module 5: our calls -- a summary and the biggest differences."""
+    calls = data["calls"]
+    if not calls:
+        return None
+    ups = sum(1 for c in calls if str(c["direction"]).lower() == "yes")
+    downs = len(calls) - ups
+    lines = [f"We said UP on {ups} calls and DOWN on {downs}."]
+    ranked = sorted(
+        calls,
+        key=lambda c: abs(float(c["probability_yes"])
+                          - float(c["market_yes_at_issue"])),
+        reverse=True)[:3]
+    if ranked:
+        lines.append("Where we differed most from traders:")
+        for call in ranked:
+            ours = float(call["probability_yes"])
+            theirs = float(call["market_yes_at_issue"])
+            line = (f"{_plain_name(call['underlying'])}: we said "
+                    f"{_pct(ours)} chance of going up — traders said "
+                    f"{_pct(theirs)}")
+            if call.get("outcome") == "win":
+                line += " → we were right"
+            elif call.get("outcome") == "loss":
+                line += " → we were wrong"
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def _trust_module(data: dict) -> str | None:
+    """Module 6: plain-words progress toward 'proven', from the gate."""
+    from parlay_bot.perpetuals.stock_gate import (
+        MIN_SETTLED,
+        MIN_TRADING_DAYS,
+    )
+
+    scopes = (data.get("gate") or {}).get("scopes", {})
+    dud = [s for s in scopes.values() if s.get("family") == "dud"]
+    if not dud:
+        return None
+    lines = [f"To be trusted, each site needs {MIN_SETTLED} scored "
+             f"calls over {MIN_TRADING_DAYS} market days. "
+             "We are not there yet."]
+    for scope in sorted(dud, key=lambda s: s["venue"]):
+        lines.append(
+            f"{_venue(scope['venue'])}: "
+            f"{_plural(scope['settled'], 'scored call')} · day "
+            f"{scope['trading_days']} of {MIN_TRADING_DAYS}")
+    return "\n".join(lines)
 
 
 def build_stock_embed(data: dict) -> discord.Embed:
-    """Render the PROVING embed from :func:`read_stock_panel` data."""
+    """Assemble the one-screen panel from its modules."""
     embed = discord.Embed(
-        title="RivaL • Stock Prediction Markets — PROVING",
+        title="RivaL • Stock Prediction Markets",
         description=(
-            "**PROVING — not qualified.** The stock baseline is being "
-            "graded against the market price frozen at issuance. "
-            "Promotion needs >=150 settled calls and >=21 settled "
-            "trading days per venue x family, with coverage, "
-            "superiority and calibration legs — none of that is met "
-            "yet, by design."
+            "**Still learning — not proven yet.** We guess if big "
+            "stocks and indexes go up or down today, and we keep "
+            "score honestly."
         ),
         color=discord.Color.blurple(),
     )
     if not data["markets"]:
         embed.add_field(
-            name=f"Today ({data['today'].isoformat()})",
-            value=("No stock markets collected yet for today."
-                   if data["trading_day"] else
-                   "Not a trading day — the stock lane is closed."),
+            name="Today",
+            value=("The stock market is closed today, so there are "
+                   "no stock calls."
+                   if not data["trading_day"] else
+                   "No stock markets have come in yet today."),
             inline=False)
     else:
-        indices = [m for m in data["markets"]
-                   if m["underlying"] in INDEX_UNDERLYINGS]
-        names = [m for m in data["markets"]
-                 if m["underlying"] in NAME_UNDERLYINGS]
-        range_count = sum(1 for m in data["markets"]
-                          if m["family"] == "range")
-        index_lines = [_market_line(m) for m in indices
-                       if m["family"] != "range"]
-        if range_count:
-            index_lines.append(
-                f"Index range ladders tracked: {range_count} markets")
-        if index_lines:
-            embed.add_field(name="Indices", value="\n".join(
-                index_lines)[:1024], inline=False)
-        name_lines = [_market_line(m) for m in names if m["family"] == "dud"]
-        if name_lines:
-            embed.add_field(name="Single names — Daily Up/Down",
-                            value="\n".join(name_lines)[:1024],
+        embed.add_field(name="Today's score",
+                        value=_score_module(data), inline=False)
+        indexes = _indexes_module(data)
+        if indexes:
+            embed.add_field(name="Big indexes", value=indexes,
                             inline=False)
-        ladder_count = sum(1 for m in names if m["family"] == "closes_above")
-        if ladder_count:
-            embed.add_field(
-                name="Closes Above ladders",
-                value=f"{ladder_count} strike markets tracked today "
-                      "(collection only in this phase).",
-                inline=False)
-    if data["calls"]:
-        lines = []
-        for call in data["calls"]:
-            edge = (float(call["probability_yes"])
-                    - float(call["market_yes_at_issue"]))
-            line = (
-                f"{call['underlying']} {call['venue']}: "
-                f"{call['direction'].upper()} — baseline "
-                f"{_pct(call['probability_yes'])} vs market "
-                f"{_pct(call['market_yes_at_issue'])} at issuance "
-                f"(edge {edge:+.0%})")
-            if call.get("outcome"):
-                line += f" → {call['outcome']}"
-            lines.append(line)
-        embed.add_field(name="Baseline calls today",
-                        value="\n".join(lines)[:1024], inline=False)
-    elif data["markets"]:
-        embed.add_field(
-            name="Baseline calls today",
-            value="None issued yet — issuance windows are 10:00 AM and "
-                  "1:00 PM ET on trading days.",
-            inline=False)
-    if data["gate_lines"]:
-        embed.add_field(name="Stock gate (evaluation only)",
-                        value="\n".join(data["gate_lines"])[:1024],
+        stocks = _stocks_module(data)
+        if stocks:
+            embed.add_field(name="Big stocks", value=stocks,
+                            inline=False)
+        calls = _calls_module(data)
+        if calls:
+            embed.add_field(name="Our calls", value=calls, inline=False)
+    trust = _trust_module(data)
+    if trust:
+        embed.add_field(name="Can this be trusted yet?", value=trust,
                         inline=False)
     embed.set_footer(
-        text="Calls only — no orders are placed. Grades use the "
-             "venues' published results only.")
+        text="We only make calls — we never place bets. Scores come "
+             "from Kalshi and Polymarket's own final results.")
     return embed
+
+
+def render_text(embed: discord.Embed) -> str:
+    """The embed as plain lines (proof renders, tests, logs)."""
+    lines = []
+    if embed.title:
+        lines.append(embed.title)
+    if embed.description:
+        lines.extend(embed.description.splitlines())
+    for field in embed.fields:
+        lines.append(field.name)
+        lines.extend(str(field.value).splitlines())
+    if embed.footer and embed.footer.text:
+        lines.append(embed.footer.text)
+    return "\n".join(lines)
+
+
+__all__ = [
+    "INDEX_UNDERLYINGS",
+    "MAX_RENDER_LINES",
+    "NAME_UNDERLYINGS",
+    "build_stock_embed",
+    "read_stock_panel",
+    "render_text",
+]

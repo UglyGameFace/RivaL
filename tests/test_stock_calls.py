@@ -19,6 +19,7 @@ from parlay_bot.perpetuals.stock_calls import (
     StockCalls,
     digital_fair_value,
     normal_cdf,
+    prior_close_from_bars,
     realized_vol_from_closes,
 )
 from parlay_bot.perpetuals.stock_thresholds import (
@@ -278,3 +279,16 @@ async def test_issue_skips_non_trading_day(tmp_path):
                                 vols={"SPX": 0.01})
     assert receipt["trading_day"] is False
     assert calls.calls() == []
+
+
+# -- prior-close reference (the strike a Daily Up/Down actually uses) ----
+
+
+def test_prior_close_from_bars_picks_last_bar_before_the_day():
+    bars = [(date(2026, 11, 26), 100.0), (date(2026, 11, 27), 101.5),
+            (date(2026, 12, 1), 999.0)]
+    # Today's own bar never counts, even when present in the payload.
+    assert prior_close_from_bars(bars, date(2026, 12, 1)) == 101.5
+    assert prior_close_from_bars(bars, date(2026, 11, 27)) == 100.0
+    assert prior_close_from_bars(bars, date(2026, 11, 26)) is None
+    assert prior_close_from_bars([], date(2026, 12, 1)) is None

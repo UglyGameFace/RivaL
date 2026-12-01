@@ -103,6 +103,12 @@ class Settings(BaseSettings):
     # Discord output. Snapshots keep 35 days via retention.AGED_TABLES.
     rival_stock_lane_enabled: bool = Field(default=True)
     rival_stock_collection_seconds: int = Field(default=60, ge=30, le=3600)
+    # Slice 2: baseline/control issuance (stock-baseline-v1, DUD family
+    # only, 10:00/13:00 ET windows) + venue-result grading + the
+    # evaluation-only stock gate. Issuance is shadow-recorded: calls
+    # are graded against the market price frozen at issuance and the
+    # gate's verdict has no promotion effect anywhere.
+    rival_stock_issuance_enabled: bool = Field(default=True)
     # Shared, read-only websocket feeds; offload only verified quote samples
     # into forward shadow research. Never persist a database row per tick.
     rival_stream_enabled: bool = Field(default=True)

@@ -101,6 +101,9 @@ from parlay_bot.perpetuals.settlement_index import (
 )
 from parlay_bot.perpetuals.shadow_monitor import ShadowLearningMonitor
 from parlay_bot.perpetuals.spike_watch import SpikeWatch
+from parlay_bot.perpetuals.stock_calls import StockCalls
+from parlay_bot.perpetuals.stock_gate import StockGate
+from parlay_bot.perpetuals.stock_outcomes import StockOutcomeSettler
 from parlay_bot.perpetuals.stock_thresholds import StockThresholdsRecorder
 from parlay_bot.perpetuals.stream_quotes import StreamingBookHub
 from parlay_bot.perpetuals.stream_shadow import SUPPORTED_VENUES, StreamShadowLedger
@@ -715,6 +718,12 @@ class RivalDiscordClient(discord.Client):
         # Yahoo underlying levels on the hybrid session grid. Silent:
         # no issuance, no grading, no Discord output.
         self.stock_thresholds = StockThresholdsRecorder(self.store)
+        # Slice 2: baseline issuance (shadow-recorded), venue-result
+        # grading, and the evaluation-only stock gate (no promotion
+        # effect). Driven inside the stock collection loop below.
+        self.stock_calls = StockCalls(self.store)
+        self.stock_outcomes = StockOutcomeSettler(self.store)
+        self.stock_gate = StockGate(self.store)
         self._stock_collection_task: asyncio.Task[None] | None = None
         self.kalshi_forward = KalshiForwardResearch(self.store)
         self.kalshi_browser = KalshiCryptoBrowser(forward=self.kalshi_forward)
@@ -2600,18 +2609,24 @@ class RivalDiscordClient(discord.Client):
         issues, grades or posts from these rows yet, and a failure here
         can never touch the bot's other work.
         """
+        from parlay_bot.perpetuals.stock_calls import ISSUE_WINDOWS
         from parlay_bot.perpetuals.stock_thresholds import (
             ET,
             current_stamp,
             is_trading_day,
+            session_close,
         )
 
         await self.wait_until_ready()
         await asyncio.to_thread(self.stock_thresholds.initialize)
+        await asyncio.to_thread(self.stock_calls.initialize)
+        await asyncio.to_thread(self.stock_outcomes.initialize)
+        await asyncio.to_thread(self.stock_gate.initialize)
         async with httpx.AsyncClient(
                 timeout=httpx.Timeout(30.0)) as client:
             checked_day = None
             last_stamp = None
+            issued_windows: set[str] = set()
             while not self.is_closed():
                 now = datetime.now(UTC)
                 day = now.astimezone(ET).date()
@@ -2641,6 +2656,47 @@ class RivalDiscordClient(discord.Client):
                             _LOG.info(
                                 "RivaL stock snapshot cycle receipt=%s",
                                 receipt)
+                # Slice 2 lane steps, each failure-isolated like the
+                # collection step above: baseline issuance once per
+                # window (10:00 / 13:00 ET, trading days), then venue
+                # settlement after the close (or whenever due exist).
+                if self.settings.rival_stock_issuance_enabled \
+                        and is_trading_day(day):
+                    for window in ISSUE_WINDOWS:
+                        label = f"{day.isoformat()}T{window:%H:%M}"
+                        if label in issued_windows:
+                            continue
+                        if now.astimezone(ET).time() < window:
+                            continue
+                        issued_windows.add(label)
+                        try:
+                            receipt = await self.stock_calls.issue(
+                                client, now=now, window=window)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:  # noqa: BLE001 - lane-local
+                            _LOG.exception(
+                                "RivaL stock issuance cycle failed")
+                        else:
+                            _LOG.info(
+                                "RivaL stock issuance receipt=%s", receipt)
+                try:
+                    after_close = now.astimezone(ET).time() >= \
+                        session_close(day)
+                    due = 0
+                    if not after_close:
+                        due = await asyncio.to_thread(
+                            self.stock_outcomes.due_count, now)
+                    if after_close or due:
+                        receipt = await self.stock_outcomes.settle(
+                            client, now=now)
+                        if receipt.get("graded"):
+                            _LOG.info(
+                                "RivaL stock outcome receipt=%s", receipt)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - lane-local
+                    _LOG.exception("RivaL stock outcome cycle failed")
                 await asyncio.sleep(
                     self.settings.rival_stock_collection_seconds)
 

@@ -177,6 +177,23 @@ async def train_weekly_archive(frames: dict, *, training: dict, census: dict,
                                     for f in traceback.extract_tb(exc.__traceback__)[-8:]]}
             report = {**report, "census": census, "training_status": status,
                       "asset": asset, "horizon_minutes": horizon, "family": module.FAMILY}
+            # Trial ledger (FACTORY-SPEC §3.6): every fit outcome --
+            # passed, rejected, blocked, or error -- appends one row so
+            # a winner's denominator is always on the record.
+            try:
+                from parlay_bot.research.factory_trials import record_trial
+
+                record_trial(
+                    out / "factory-trials.jsonl",
+                    method_id=module.FAMILY, family=module.FAMILY,
+                    asset=asset, horizon=horizon,
+                    run_id=str(training.get("run_id")
+                               or f"weekly-{asset}-{horizon}-{through}"),
+                    outcome=status if status in ("passed", "rejected", "blocked") else "error",
+                    gate_failures=report.get("gate_failures", ()))
+            except Exception:  # noqa: BLE001 - a ledger failure fails the run, not silently
+                errors = True
+                print(f"trial ledger write failed for {module.FAMILY} {asset} {horizon}m")
             await _save(drive if model is None else None,
                         out / f"{prefix}-{asset}-{horizon}m-report.json", report, kind="report")
             if model is not None:

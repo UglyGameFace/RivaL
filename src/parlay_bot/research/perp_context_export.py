@@ -19,12 +19,13 @@ in the Drive history folder (``ensure_history_file``, batch
 so the Drive estate is append-only and accumulates the full history
 even though the live table folds raw rows into hourly aggregates after
 35 days. Cadence is daily (completed days only), which is all a weekly
-trainer needs. Size: contexts are written once per 5-minute collection
-cycle per venue/contract -- the context-writing clients (bitget,
-deribit, kucoin, hyperliquid) x 3-4 contracts x 288 cycles bound the
-table at ~4.6k rows/day, ~200 B/row as JSON: under ~1 MB/day raw, a
-few hundred KB gzipped, so a 400-day restore window stays far below
-the warehouse byte budgets.
+trainer needs. Size (measured live 2026-12-01): contexts are written
+once per 5-minute collection cycle per venue/contract -- ~1.2k
+rows/day from hyperliquid alone (2026-10-28 through 2026-11-29) and
+~5k rows/day across all four context-writing venues (bitget, deribit,
+kucoin, hyperliquid) since 2026-11-30, ~200 B/row as JSON: ~1 MB/day
+raw, a few hundred KB gzipped, so a 400-day restore window stays far
+below the warehouse byte budgets.
 
 THE RESTORE (trainer side): ``restore_contexts`` reads those day files
 back through ``TrainingWarehouse.records`` (integrity-verified against
@@ -33,7 +34,8 @@ the Drive listing, the same path recorded candles use) and
 ``archive_features_v2._context_frame`` consumes. Point-in-time
 discipline lives in the v2/v3 builder's backward asof join; nothing
 here imputes or backfills: no context exists before collection began
-on 2026-11-30 and none is fabricated for earlier bars (they read NaN).
+(2026-10-28 for hyperliquid, 2026-11-30 for bitget/deribit/kucoin)
+and none is fabricated for earlier bars (they read NaN).
 
 FUNDING INTERVALS -- NAMED ABSENCE: ``perp_market_contexts`` stores no
 funding-interval column and the venue collectors do not record one.

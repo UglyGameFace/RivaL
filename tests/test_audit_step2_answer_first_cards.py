@@ -55,9 +55,9 @@ OLD_TO_NEW = [
     ("baseline", "base-rate forecast"),
     ("basic forecast", "base-rate forecast"),
     ("guess 0.250", "coin flip 0.250"),
-    ("incumbent", "main model"),
-    ("live model", "main model"),
-    ("mathematical model", "main model"),
+    ("incumbent", "baseline model"),
+    ("live model", "baseline model"),
+    ("mathematical model", "baseline model"),
     ("challenger", "test model"),
     ("shadow", "test model"),
     ("family", "test model"),
@@ -276,7 +276,7 @@ def test_lineage_card_partly_no_and_cant_tell():
           "online_training_venues": 1}])
     # Nov 11: it IS learning (live); the card no longer opens with "No".
     assert none.field_value().split("\n")[0] == (
-        "Yes, live: the main model updates itself after every graded result.")
+        "Yes, live: the baseline model updates itself after every graded result.")
     assert none.question == "How is RivaL learning?"
     empty = lineage_card([{"lineage_proven": 0, "historically_seeded": 0}])
     assert empty.field_value().split("\n")[0] == (
@@ -530,7 +530,7 @@ async def test_performance_page_uses_the_one_name_set(tmp_path, monkeypatch):
                 "regime_live_v1", "live-learning", "pooled 6-year model",
                 "price feeds", "shadow", "challenger", "settled"):
         assert old not in lowered, old
-    for new in ("base-rate forecast", "error", "main model", "trend-only", "trend learn",
+    for new in ("base-rate forecast", "error", "baseline model", "trend-only", "trend learn",
                 "6-year", "exchanges live", "graded"):
         assert new in lowered, new
     assert embeds[0].footer.text == RESEARCH_FOOTER + " · Snapshot — Refresh checks again"

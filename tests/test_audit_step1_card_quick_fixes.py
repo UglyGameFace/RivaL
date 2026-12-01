@@ -131,7 +131,8 @@ async def test_regime_field_hides_always_zero_line_and_fits(monkeypatch):
     assert "regime_v1" not in value
     assert "trend learner 5m" in value
     assert "fast trend learner 15m" in value
-    assert "main model 5m" in value
+    # Step 4.5: the incumbent row is the baseline comparator now.
+    assert "baseline 5m" in value
     assert "A stable shadow score is not trading profit." in value
     assert len(value) < 1024
     assert not value.endswith("tradin")

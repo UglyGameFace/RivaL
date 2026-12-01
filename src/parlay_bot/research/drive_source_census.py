@@ -557,3 +557,26 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def perp_context_history_section(history: dict | None) -> dict:
+    """Census section for the daily track's data-readiness gate.
+
+    The weekly census measures Drive sources; perp contexts live in the
+    bot's store, so the section is built from market_store's measured
+    history when a caller supplies it, and states plainly when it was
+    not measured in this environment. The verdict math is
+    funding_daily.context_readiness, shared with the sweep's skip log.
+    """
+    from parlay_bot.research.funding_daily import context_readiness
+
+    if history is None:
+        return {"measured": False,
+                "reason": "perp contexts are measured in the bot store, "
+                          "not by the Drive census"}
+    verdict = context_readiness(history)
+    return {"measured": True, "venues": history.get("venues", {}),
+            "venues_with_28_days": verdict["venues_with_28_days"],
+            "max_days": verdict["max_days"],
+            "daily_track_ready": verdict["ready"],
+            "daily_track_reason": verdict["reason"]}

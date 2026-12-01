@@ -221,14 +221,20 @@ class ReceiptTests(unittest.TestCase):
     def test_missing_host_is_unknown_not_zero(self) -> None:
         host, db = summarize_host(None)
         self.assertEqual(host["status"], "unavailable")
-        self.assertIsNone(host["xmarket_imported_scopes"])
-        self.assertIsNone(host["xmarket_shadow_rows"])
+        # Retired sections are removed from the board entirely
+        # (operator decision 2026-12-01): no xmarket key is published.
+        self.assertFalse(any(key.startswith("xmarket") for key in host))
         self.assertIsNone(db["qualified_paper_scopes"])
         self.assertIsNone(db["weight_updates_observed"])
-        self.assertEqual(host["xmarket_stage"], "read_unavailable")
-        self.assertIsNone(host["xmarket_exports"])
+        self.assertEqual(host["perp_contexts"],
+                         {"status": "unavailable", "venues": []})
+        self.assertEqual(host["venue_streams"],
+                         {"status": "unavailable", "venues": []})
 
     def test_export_chain_preserves_known_zero_and_discards_private_ids(self) -> None:
+        # The xmarket export chain is no longer published at all
+        # (retired sections removed 2026-12-01), so nothing from it —
+        # counts or private identifiers — can reach the receipt.
         host, _ = summarize_host({"xmarket": {
             "status": "waiting_for_completed_day_export", "export_coverage": {
                 "published": [{"asset": "BTC", "exported_days": 1,
@@ -238,15 +244,13 @@ class ReceiptTests(unittest.TestCase):
                 "eligible_before": "2026-11-13T00:00:00+00:00",
                 "database_password": "PRIVATE",
             }}})
-        self.assertEqual(host["xmarket_stage"], "waiting_for_completed_day_export")
-        exports = host["xmarket_exports"]
-        self.assertEqual(exports["recent_completed_days_pending"], 1)
-        self.assertEqual(exports["published"][0]["latest_exported_day"], "2026-11-12")
-        self.assertEqual(exports["pending_by_asset"], [{"asset": "ETH", "days": 1}])
+        self.assertFalse(any(key.startswith("xmarket") for key in host))
         self.assertNotIn("PRIVATE", str(host))
-        self.assertTrue(exports["does_not_prove_independent_drive_restore"])
 
     def test_host_scope_progress_is_bounded_and_never_exports_model_documents(self) -> None:
+        # Scope progress is not published anymore (retired sections
+        # removed 2026-12-01): model documents and private identifiers
+        # in the host's section cannot reach the receipt in any form.
         samples = [
             {"asset": "BTC", "horizon_minutes": 15, "status": "shadow_issuing",
              "stored_gate_passing_artifacts": 2, "shadow_rows_24h": 97,
@@ -266,25 +270,16 @@ class ReceiptTests(unittest.TestCase):
         ]
         host, _ = summarize_host({"xmarket": {
             "status": "shadow_issuing", "scope_progress": samples}})
-        rows = host["xmarket_scope_progress"]
-        self.assertEqual(len(rows), 2)
-        self.assertEqual(rows[0]["asset"], "BTC")
-        self.assertEqual(rows[0]["horizon"], 15)
-        self.assertEqual(rows[0]["shadow_rows_24h"], 97)
-        self.assertEqual(rows[1]["asset"], "ETH")
-        self.assertEqual(rows[1]["stored_artifacts"], 0)
-        self.assertEqual(rows[1]["missing_native_sources"], ["kalshi"])
-        self.assertFalse(rows[0]["proves_live_edge"])
-        self.assertNotIn("NEVER_PUBLISH", str(rows))
-        self.assertNotIn("PRIVATE", str(rows))
-        self.assertIsNone(summarize_host(None)[0]["xmarket_scope_progress"])
-        self.assertIsNone(summarize_host({"xmarket": {
-            "status": "waiting_for_fit"}})[0]["xmarket_scope_progress"])
+        self.assertFalse(any(key.startswith("xmarket") for key in host))
+        self.assertNotIn("NEVER_PUBLISH", str(host))
+        self.assertNotIn("PRIVATE", str(host))
+        self.assertNotIn("xmarket_scope_progress",
+                         summarize_host(None)[0])
 
-    def test_fitless_5m_scope_is_not_board_progress(self) -> None:
-        # Cleanup audit B4: a 5-minute scope with no imported fit can
-        # never issue, so it is not progress on the board. A 5m scope
-        # WITH a fit stays published.
+    def test_xmarket_scope_progress_is_not_published(self) -> None:
+        # Supersedes the cleanup-audit B4 fitless-5m rule: since
+        # 2026-12-01 no xmarket scope progress is board progress,
+        # fitted or not — the sections are removed entirely.
         samples = [
             {"asset": "BTC", "horizon_minutes": 5, "status": "waiting_for_fit",
              "stored_gate_passing_artifacts": 0, "shadow_rows_24h": 0,
@@ -297,9 +292,7 @@ class ReceiptTests(unittest.TestCase):
         ]
         host, _ = summarize_host({"xmarket": {
             "status": "shadow_issuing", "scope_progress": samples}})
-        rows = host["xmarket_scope_progress"]
-        self.assertEqual([(r["asset"], r["horizon"]) for r in rows],
-                         [("SOL", 5)])
+        self.assertFalse(any(key.startswith("xmarket") for key in host))
 
     def test_source_and_fit_failures_remain_actionable(self) -> None:
         doc = {"schema": "rival-xmarket-model-v1", "asset": "BTC",
@@ -360,9 +353,7 @@ class ReceiptTests(unittest.TestCase):
             },
         })
         self.assertEqual(host["status"], "verified")
-        self.assertEqual(host["xmarket_imported_scopes"], 0)
-        self.assertEqual(host["xmarket_shadow_rows"], 0)
-        self.assertEqual(host["xmarket_fresh_inputs"], 8)
+        self.assertFalse(any(key.startswith("xmarket") for key in host))
         self.assertEqual(db["status"], "verified_read")
         self.assertEqual(db["weight_updates_observed"], 102)
         self.assertEqual(db["qualified_paper_scopes"], 0)
@@ -481,20 +472,27 @@ class ReceiptTests(unittest.TestCase):
         })
         artifacts = host["model_artifacts"]
         self.assertEqual(artifacts["status"], "recorded")
-        incumbent = artifacts["incumbent"]
-        self.assertEqual(incumbent["model_version"],
+        # Three-layer baseline architecture (2026-12-01): the artifact
+        # is the baseline comparator; "incumbent" is a deprecated alias
+        # for the same object, kept one release for worker skew.
+        comparator = artifacts["baseline_comparator"]
+        self.assertIs(comparator, artifacts["incumbent"])
+        self.assertEqual(
+            comparator["family"],
+            "prospective-logistic-persistent-v3 — baseline (unqualified)")
+        self.assertEqual(comparator["model_version"],
                          "prospective-logistic-persistent-v3")
-        self.assertEqual(incumbent["serving_status"], "serving")
-        self.assertEqual(incumbent["weights_sha256_prefix"], "abcdef012345")
-        self.assertEqual(incumbent["lab"]["streams_with_training_updates"], 2)
-        self.assertFalse(incumbent["proves_improvement"])
-        self.assertEqual(len(artifacts["xmarket"]), 1)
-        self.assertEqual(artifacts["xmarket"][0]["artifact_sha256_prefix"],
-                         "deadbeef1234")
+        self.assertEqual(comparator["serving_status"], "serving")
+        self.assertEqual(comparator["weights_sha256_prefix"], "abcdef012345")
+        self.assertEqual(comparator["lab"]["streams_with_training_updates"], 2)
+        self.assertFalse(comparator["proves_improvement"])
+        self.assertNotIn("xmarket", artifacts)
+        self.assertNotIn("deadbeef1234", str(artifacts))
         self.assertNotIn("weights", str(artifacts).replace(
             "weights_sha256_prefix", ""))
         missing, _ = summarize_host(None)
         self.assertEqual(missing["model_artifacts"]["status"], "unavailable")
+        self.assertIsNone(missing["model_artifacts"]["baseline_comparator"])
         self.assertIsNone(missing["model_artifacts"]["incumbent"])
 
     def test_paper_proof_keeps_zero_qualified_and_gate_detail(self) -> None:
@@ -554,18 +552,9 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(best["severe_lower_bps"], -3.5)
         self.assertNotIn("PRIVATE", str(proof))
         self.assertTrue(proof["does_not_prove_real_fills"])
-        scopes = proof["xmarket_v1"]["scopes"]
-        self.assertEqual(len(scopes), 1)
-        self.assertEqual(scopes[0]["sources_evaluated"], 2)
-        self.assertEqual(scopes[0]["fresh_valid_sources"], 2)
-        self.assertEqual(scopes[0]["min_targets"], 40)
-        self.assertEqual(scopes[0]["min_days"], 1)
-        self.assertEqual(scopes[0]["min_coverage"], 0.0)
-        self.assertEqual(scopes[0]["failing_checks"]["quote_coverage"], 2)
-        self.assertEqual(scopes[0]["venue_count"], 2)
-        handoff = proof["xmarket_v1"]["scope_handoff"]
-        self.assertEqual(handoff["issuing_scopes"], 5)
-        self.assertNotIn("scopes", handoff)
+        # The xmarket_v1 sub-block is removed from the board entirely
+        # (2026-12-01), even when the host still computes it.
+        self.assertNotIn("xmarket_v1", proof)
 
     def test_paper_trade_count_is_bounded_like_every_other_count(self) -> None:
         # Delivery 4: trades used to pass through unbounded in both the

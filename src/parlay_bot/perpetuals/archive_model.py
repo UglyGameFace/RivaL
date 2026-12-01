@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import time
 from datetime import UTC, datetime
 
@@ -306,3 +307,190 @@ def calibration_status(store, asset: str, horizon: int) -> dict:
     calibration.setdefault("method", "platt")
     calibration.setdefault("status", "unevaluated")
     return calibration
+
+
+# --- Factory enrollment (FACTORY-SPEC step 6) ---------------------------
+# A factory artifact is an archive-training document carrying a
+# ``factory`` block ({method_id, family}) produced by the registry
+# sweep. Enrollment is generalized beyond the archive_v1 payload: the
+# artifact's FEATURE_DIGEST must match a known contract (v1 or v2) and
+# its factory family must appear, active, in the registry. Enrollment
+# starts shadow issuance into the forward ledgers; Path B's
+# FamilyPromotion then treats the family as an ordinary citizen.
+
+import os
+
+from parlay_bot.research import archive_features as _features_v1
+from parlay_bot.research import archive_features_v2 as _features_v2
+
+KNOWN_CONTRACT_DIGESTS = {
+    _features_v1.FEATURE_DIGEST: _features_v1,
+    _features_v2.FEATURE_DIGEST: _features_v2,
+}
+
+
+def issuance_enabled(family: str) -> bool:
+    """Per-family kill switch: ISSUE_<FAMILY>_CHALLENGERS, default ON."""
+    raw = os.getenv(f"ISSUE_{family.upper()}_CHALLENGERS")
+    return raw is None or raw.strip().lower() not in ("0", "false", "off", "no")
+
+
+def validate_factory_document(doc: dict) -> dict:
+    """Fail closed on any factory artifact that must not enroll."""
+    factory_block = doc.get("factory") if isinstance(doc, dict) else None
+    if not isinstance(factory_block, dict):
+        raise TypeError("not a factory model document")
+    digest = doc.get("feature_digest")
+    contract = KNOWN_CONTRACT_DIGESTS.get(digest)
+    if contract is None:
+        raise ValueError("factory model feature digest matches no known contract")
+    if doc.get("feature_contract") != contract.FEATURE_CONTRACT:
+        raise ValueError("factory model feature contract mismatch")
+    if tuple(doc.get("features", ())) != contract.FEATURES:
+        raise ValueError("factory model built for different inputs")
+    weights = doc.get("weights")
+    if not isinstance(weights, list) or len(weights) != len(contract.FEATURES) + 1:
+        raise ValueError("factory model weights have the wrong width")
+    if not all(isinstance(w, (int, float)) and math.isfinite(w) for w in weights):
+        raise ValueError("factory model weights are not finite")
+    calibration = doc.get("calibration") or {}
+    if calibration.get("status") != "evaluated":
+        raise ValueError("factory model calibration did not pass its gate")
+    if doc.get("gates_passed") is not True:
+        raise ValueError("factory model did not pass its offline gates")
+    from parlay_bot.research.factory import load_registry
+
+    entry = load_registry().entry_for_family(str(factory_block.get("family")))
+    if entry is None:
+        raise ValueError("factory family is not in the registry")
+    if not entry.active:
+        raise ValueError("factory family is retired in the registry")
+    if str(factory_block.get("method_id")) != entry.method_id:
+        raise ValueError("factory method_id does not match the registry entry")
+    # Locked-holdout discipline: a factory artifact must state its
+    # training window, and the window must not touch the holdout.
+    from parlay_bot.research.factory_holdout import check_artifact_provenance
+
+    check_artifact_provenance(doc)
+    return doc
+
+
+class FactoryModelSet:
+    """Imported factory artifacts, one table beside the archive set."""
+
+    def __init__(self, store) -> None:
+        self.store = store
+        self._ready = False
+
+    def initialize(self) -> None:
+        if self._ready:
+            return
+        with self.store.connect() as conn:
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS rival_factory_models (
+                    asset TEXT NOT NULL, horizon_minutes INTEGER NOT NULL,
+                    family TEXT NOT NULL, model_sha256 TEXT NOT NULL,
+                    trained_through TEXT NOT NULL,
+                    imported_at TEXT NOT NULL, drive_file_id TEXT NOT NULL,
+                    document TEXT NOT NULL,
+                    PRIMARY KEY(asset, horizon_minutes, family, model_sha256)
+                )"""
+            )
+        self._ready = True
+
+    def import_document(self, file_id: str, payload: bytes) -> int:
+        doc = validate_factory_document(json.loads(payload))
+        self.initialize()
+        family = str(doc["factory"]["family"])
+        with self.store.connect() as conn:
+            row = conn.execute(
+                """INSERT INTO rival_factory_models
+                   (asset,horizon_minutes,family,model_sha256,trained_through,
+                    imported_at,drive_file_id,document)
+                   VALUES (?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+                (doc["asset"], int(doc["horizon_minutes"]), family,
+                 model_sha256(doc), str(doc["trained_through"]),
+                 datetime.now(UTC).isoformat(), file_id, payload.decode()),
+            )
+        return row.rowcount
+
+    def active(self, asset: str, horizon: int, family: str, *,
+               now: datetime | None = None) -> dict | None:
+        """Newest usable artifact for (asset, horizon, family), or None."""
+        self.initialize()
+        with self.store.connect() as conn:
+            rows = conn.execute(
+                """SELECT document FROM rival_factory_models
+                   WHERE asset=? AND horizon_minutes=? AND family=?
+                   ORDER BY trained_through DESC, imported_at DESC""",
+                (asset, int(horizon), family),
+            ).fetchall()
+        stamp = now or datetime.now(UTC)
+        for row in rows:
+            try:
+                doc = validate_factory_document(json.loads(row["document"]))
+            except (ValueError, TypeError, KeyError):
+                continue
+            trained = datetime.fromisoformat(str(doc["trained_through"]))
+            trained = trained if trained.utcoffset() else trained.replace(tzinfo=UTC)
+            if trained >= stamp:
+                continue
+            clean = {k: v for k, v in doc.items() if not k.startswith("_")}
+            clean["_family"] = family
+            clean["_sha256"] = model_sha256(clean)
+            return clean
+        return None
+
+
+def factory_calls(model_set, *, family: str, asset: str, horizon: int,
+                  vector, now: datetime | None = None) -> list[dict]:
+    """One shadow call for an enrolled factory family, or none.
+
+    Honors the per-family kill switch before anything else. v1-contract
+    artifacts serve through archive_training.probability (the artifact
+    is an archive document plus its factory block); v2-contract
+    artifacts evaluate through the shared logistic runtime. Never
+    raises: an unavailable challenger is an empty list.
+    """
+    if model_set is None or vector is None or not issuance_enabled(family):
+        return []
+    try:
+        values, flags = vector
+        if all(float(f) == 0 for f in flags):
+            return []
+        doc = model_set.active(asset, horizon, family, now=now)
+        if doc is None:
+            return []
+        if doc["feature_digest"] == _features_v1.FEATURE_DIGEST:
+            probability = archive_training.probability(doc, values)
+        else:
+            from parlay_bot.research.logistic_runtime import calibrated_probability
+
+            probability = calibrated_probability(
+                doc, list(values), serve_clamp=archive_training.SERVE_CLAMP)
+        return [{"family": family, "probability": probability,
+                 "training_rows": int(doc.get("training_rows") or 0),
+                 "model_sha256": doc.get("_sha256") or model_sha256(doc)}]
+    except (ValueError, KeyError, TypeError, OverflowError):
+        _LOG.warning("RivaL factory model call unavailable family=%s asset=%s horizon=%s",
+                     family, asset, horizon)
+        return []
+
+
+def factory_calls_all(model_set, *, asset: str, horizon: int, vector,
+                      now: datetime | None = None) -> list[dict]:
+    """Shadow calls for every active registry family with an artifact."""
+    if model_set is None or vector is None:
+        return []
+    from parlay_bot.research.factory import load_registry
+
+    items: list[dict] = []
+    for entry in load_registry().active_entries():
+        if entry.label != "directional":
+            continue
+        if asset not in entry.assets or horizon not in entry.horizons:
+            continue
+        items.extend(factory_calls(
+            model_set, family=entry.family, asset=asset, horizon=horizon,
+            vector=vector, now=now))
+    return items

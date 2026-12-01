@@ -79,10 +79,16 @@ DISPLAY_NAMES: dict[str, str] = {
     "simple guess": "base-rate forecast",
     "basic forecast": "base-rate forecast",
     "guess 0.250": "coin flip 0.250",
-    "mathematical model": "main model",
-    "main exchange model": "main model",
-    "current model": "main model",
-    "live model": "main model",
+    "mathematical model": "baseline model",
+    "main exchange model": "baseline model",
+    "current model": "baseline model",
+    "live model": "baseline model",
+    "main model": "baseline model",
+    # Identity on purpose: the longest-first single pass claims
+    # "baseline model" before the bare "baseline" rule can see it, so
+    # already-renamed text stays renamed (idempotence) instead of
+    # degrading to "base-rate forecast model".
+    "baseline model": "baseline model",
     "6-year history model": "6-year model",
     "models on trial": "test models",
     "challengers": "test models",
@@ -101,7 +107,7 @@ DISPLAY_NAMES: dict[str, str] = {
     "on trial": "being tested",
     # Bare words.
     "challenger": "test model",
-    "incumbent": "main model",
+    "incumbent": "baseline model",
     "baseline": "base-rate forecast",
     "guess": "base-rate forecast",
     "brier": "error score",
@@ -123,16 +129,25 @@ DISPLAY_NAMES: dict[str, str] = {
 }
 
 # Longest old term first, so "regime_live_fast_v1" wins over "regime_v1"
-# and "paired brier gain" wins over "brier".
-_NAME_RULES: list[tuple[re.Pattern, str]] = [
-    (
-        re.compile(r"\b" + re.escape(old) + r"\b", re.IGNORECASE),
-        new,
+# and "paired brier gain" wins over "brier". All terms compile into ONE
+# alternation applied in a single pass: replacement text is never
+# rescanned, so a new name that contains an old term (Step 4.5:
+# "incumbent" -> "baseline model", while "baseline" alone maps to
+# "base-rate forecast") is not rewritten again by a later rule.
+_NAME_LOOKUP: dict[str, str] = {
+    old.lower(): new for old, new in DISPLAY_NAMES.items()
+}
+_NAME_PATTERN = re.compile(
+    r"\b(?:"
+    + "|".join(
+        re.escape(old)
+        for old, _ in sorted(
+            DISPLAY_NAMES.items(), key=lambda item: -len(item[0])
+        )
     )
-    for old, new in sorted(
-        DISPLAY_NAMES.items(), key=lambda item: -len(item[0])
-    )
-]
+    + r")\b",
+    re.IGNORECASE,
+)
 
 _NUMBER_RE = re.compile(r"\d[\d,]*\.?\d*")
 
@@ -152,14 +167,14 @@ def rename_text(text: str) -> str:
     if not text:
         return text
     head, sep, raw = text.partition(RAW_MARKER)
-    renamed = head
-    for pattern, new in _NAME_RULES:
-        def _replace(match: re.Match, new: str = new) -> str:
-            word = new
-            if match.group(0)[:1].isupper():
-                word = word[:1].upper() + word[1:]
-            return word
-        renamed = pattern.sub(_replace, renamed)
+
+    def _replace(match: re.Match) -> str:
+        word = _NAME_LOOKUP[match.group(0).lower()]
+        if match.group(0)[:1].isupper():
+            word = word[:1].upper() + word[1:]
+        return word
+
+    renamed = _NAME_PATTERN.sub(_replace, head)
     if not sep:
         return renamed
     return renamed + sep + raw
@@ -401,7 +416,7 @@ def lineage_card(
         return AnswerCard(
             question="How is RivaL learning?",
             verdict="Yes",
-            answer="Yes, live: the main model updates itself after every graded result.",
+            answer="Yes, live: the baseline model updates itself after every graded result.",
             reason=(
                 "It does not start from stored history. History is tried by separate "
                 "test models (the 6-year and boosted history models), and none has "

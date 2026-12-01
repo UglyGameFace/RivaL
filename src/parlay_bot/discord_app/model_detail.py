@@ -339,14 +339,25 @@ def model_report(store, asset: str, name: str, now: datetime | None = None) -> d
             continue
         family = scopes[0][3]
         weighted = weight = 0.0
+        base_weighted = base_weight = 0.0
         exchanges = []
         fees: dict[str, list[float]] = {}
         best_scope = None
         for venue, contract, quote, _family, info, selected in scopes:
-            gain, n = _finite(info.get("forward_gain")), int(info["targets"])
-            if gain is not None and n:
-                weighted += gain * n
-                weight += n
+            # Step 4.5: headline gain is vs the market price at issuance;
+            # pre-rework evidence (no "market_gain" key) falls back to
+            # forward_gain vs the baseline model, labeled by basis and
+            # never blended with the market aggregate.
+            if "market_gain" in info:
+                gain, n = _finite(info.get("market_gain")), int(info["targets"])
+                if gain is not None and n:
+                    weighted += gain * n
+                    weight += n
+            else:
+                gain, n = _finite(info.get("forward_gain")), int(info["targets"])
+                if gain is not None and n:
+                    base_weighted += gain * n
+                    base_weight += n
             cut = ((venue, contract, horizon, family) in stops
                    if stops_known else None)
             exchanges.append({"venue": venue, "results": n, "gain": gain,
@@ -381,7 +392,10 @@ def model_report(store, asset: str, name: str, now: datetime | None = None) -> d
             "family": family,
             "days": max(e["days"] for e in exchanges),
             "results": max(e["results"] for e in exchanges),
-            "gain": weighted / weight if weight else None,
+            "gain": (weighted / weight if weight else
+                     base_weighted / base_weight if base_weight else None),
+            "gain_basis": ("market" if weight else
+                           "baseline" if base_weight else "market"),
             "ahead": sum((e["gain"] or 0) > LEVEL_WITHIN for e in exchanges),
             "exchanges": sorted(exchanges, key=lambda e: -e["results"]),
             "cut": sum(1 for e in exchanges if e["cut"]),
@@ -442,15 +456,17 @@ def _lead(report: dict) -> tuple[int, dict]:
 def _standing(report: dict) -> str:
     horizon, h = _lead(report)
     status = _status(h)
-    where = (f"ahead of the main model on {h['ahead']} of {len(h['exchanges'])} exchanges"
+    opponent = ("the market" if h.get("gain_basis") != "baseline"
+                else "the baseline model")
+    where = (f"ahead of {opponent} on {h['ahead']} of {len(h['exchanges'])} exchanges"
              if h["gain"] is not None else "no paired score yet")
     if status == "PASSED":
-        verdict = "✅ **Passed every test** and can replace the main model here."
+        verdict = "✅ **Passed every test** and can become champion here."
     elif status == "cut":
         verdict = "🛑 **Cut for losing** on every exchange it ran on."
     else:
         verdict = {"ahead": "🟢 **Ahead so far**", "level": "⚪ **About level**",
-                   "behind": "🔴 **Behind the main model**",
+                   "behind": f"🔴 **Behind {opponent}**",
                    "early": "⏳ **Too early to judge**"}[status] + ", not proven."
     scope = h.get("scope") or {}
     scope_line = (f" · best scope {scope['venue']} · {report['asset']} · {scope['quote']}"
@@ -462,7 +478,7 @@ def _standing(report: dict) -> str:
 
 def _timeframes(report: dict) -> str:
     # 34 characters: one line per timeframe on a phone.
-    lines = [f"{'TF':<4} {'Right':>5} {'Main':>5} {'Edge':>5} {'Res':>5} {'Day':>5}"]
+    lines = [f"{'TF':<4} {'Right':>5} {'Base':>5} {'Edge':>5} {'Res':>5} {'Day':>5}"]
     for horizon in HORIZONS:
         h = report["horizons"].get(horizon)
         if h is None:
@@ -476,10 +492,11 @@ def _timeframes(report: dict) -> str:
                      f"{main:>5} {_pts(h['gain']):>5} "
                      f"{results:>5} {min(h['days'], 99):>2}/{MIN_DAYS}")
     return ("```\n" + "\n".join(lines) + "\n```\n"
-            f"-# Right = its calls that came true, Main = the main model on the same "
+            f"-# Right = its calls that came true, Base = the baseline model on the same "
             f"candles (last {report['ledger_days']} days, all exchanges summed). "
-            "Res/Day = the best single exchange's trial record. Edge vs main "
-            "(Brier pts) = less error than the main model. "
+            "Res/Day = the best single exchange's trial record. Edge vs market "
+            "(Brier pts) = less error than the market price at issuance "
+            "(than the baseline model on evidence from before the rework). "
             "? = couldn't read right now, try Refresh.")
 
 
@@ -501,7 +518,7 @@ def _confidence(report: dict) -> str:
     judged = [b for b in h["bands"] if b["n"] >= TOO_FEW]
     if not judged:
         return "Too few graded calls to check its confidence yet."
-    lines = [f"{'It said':<8} {'Came true':>9} {'Main':>6} {'Calls':>6}"]
+    lines = [f"{'It said':<8} {'Came true':>9} {'Base':>6} {'Calls':>6}"]
     for (low, high), band in zip(BANDS, h["bands"]):
         label = f"{low:.0%}–{high:.0%}" if high < 1 else f"{low:.0%}+"
         enough = band["n"] >= TOO_FEW
@@ -520,7 +537,7 @@ def _confidence(report: dict) -> str:
     else:
         verdict = f"**Underconfident:** says {said:.0%} on average, right {happened:.0%}."
     return (verdict + "\n```\n" + "\n".join(lines) + "\n```\n"
-            "-# Main = how often the main model was right on those same calls.")
+            "-# Base = how often the baseline model was right on those same calls.")
 
 
 def _conditions(report: dict) -> str | None:
@@ -528,14 +545,14 @@ def _conditions(report: dict) -> str | None:
     rows = [(k, h["conditions"][k]) for k in CONDITIONS if k in h["conditions"]]
     if not rows:
         return None
-    lines = [f"{'Market':<9} {'Right':>6} {'Main':>6} {'Edge vs main':>12} {'Calls':>6}"]
+    lines = [f"{'Market':<9} {'Right':>6} {'Base':>6} {'Edge vs base':>12} {'Calls':>6}"]
     for key, c in rows:
         enough = c["n"] >= TOO_FEW
         edge = (c["main_sum"] - c["model_sum"]) / c["n"] if enough else None
         lines.append(f"{key.title():<9} {_rate(c['right'], c['n']):>6} "
                      f"{_rate(c['main_right'], c['n']):>6} {_pts(edge):>12} {c['n']:>6,}")
     return ("```\n" + "\n".join(lines) + "\n```\n"
-            "-# Edge vs main (Brier pts) = less error than the main model on the "
+            "-# Edge vs base (Brier pts) = less error than the baseline model on the "
             "same calls. A lead in one condition is a clue, not proof.")
 
 
@@ -543,11 +560,11 @@ _PLAIN_CONDITION = {"quiet": "calm", "normal": "normal", "turbulent": "wild"}
 
 
 def why(report: dict) -> str | None:
-    """Why this model is ahead of or behind the main model, from its own results.
+    """Why this model is ahead of or behind the baseline model, from its own results.
 
     Same graded calls as the tables above (last LEDGER_DAYS days): which
     market condition its edge (or loss) comes from, whether its confident
-    calls beat the main model's on the same targets, and its best timeframe.
+    calls beat the baseline model's on the same targets, and its best timeframe.
     Only parts with at least TOO_FEW calls are used; nothing is guessed.
     """
     horizon, h = _lead(report)
@@ -557,7 +574,7 @@ def why(report: dict) -> str | None:
     total = (led["main_sum"] - led["model_sum"]) / led["n"]
     direction = ("ahead of" if total > LEVEL_WITHIN else "behind" if total < -LEVEL_WITHIN
                  else "level with")
-    lines = [(f"On its {horizon_label(horizon, 'adjective')} calls it is **{direction}** the main model "
+    lines = [(f"On its {horizon_label(horizon, 'adjective')} calls it is **{direction}** the baseline model "
               f"({_pts(total)} points over {led['n']:,} graded calls).")]
     parts = []
     for key in CONDITIONS:
@@ -592,7 +609,7 @@ def why(report: dict) -> str | None:
         verb = ("beat" if mine > main + 0.01 else "trailed" if mine < main - 0.01
                 else "matched")
         lines.append(f"When it is confident (60%+), its calls came true {mine:.0%} vs the "
-                     f"main model's {main:.0%} on the same targets ({n:,} calls): it {verb} it.")
+                     f"baseline model's {main:.0%} on the same targets ({n:,} calls): it {verb} it.")
     gains = {hz: x["gain"] for hz, x in report["horizons"].items()
              if x["gain"] is not None and x["results"] >= TOO_FEW}
     if len(gains) > 1:
@@ -609,8 +626,9 @@ def _graded(report: dict) -> str:
     horizon, h = _lead(report)
     scope = h.get("scope") or {}
     return (
-        "**Metric:** paired Brier (probability error) against the main model, "
-        "on the same targets, plus the qualification legs below.\n"
+        "**Metric:** paired Brier (probability error) against the baseline model, "
+        "on the same targets, plus the qualification legs below. The headline "
+        "comparison is the market price at issuance (see the timeframe table).\n"
         "**Window:** last 30 days, deduplicated targets, judged per single "
         "market scope — never pooled across exchanges.\n"
         f"**Best scope:** {venue_name(scope.get('venue')) if scope.get('venue') else '—'} · {report['asset']} · "
@@ -672,8 +690,10 @@ def _gate_legs(report: dict) -> str:
         (f"{tick(checks['future_outcomes'])} Outcomes: {gate['targets']:,}/{MIN_WINDOWS} "
          f"independent targets · day {gate['days']} ({MIN_DAYS} required)"),
         (f"{tick(checks['beats_baselines'])} Baselines: paired error gain "
-         f"{_pts(gate['gain'])} vs the main model · calibration "
-         f"{'passed' if gate['calibrated'] else 'not passed'}"),
+         f"{_pts(gate['gain'])} vs the baseline model"
+         + (f" · market gain {_pts(gate['market_gain'])} vs the market price "
+            "at issuance" if gate.get("market_gain") is not None else "")
+         + f" · calibration {'passed' if gate['calibrated'] else 'not passed'}"),
         (f"{tick(checks['quote_coverage'])} Quotes: {gate['eligible_quotes']:,}/{MIN_WINDOWS} "
          f"eligible · {gate['closed_quotes']:,}/{MIN_WINDOWS} with matched exits · "
          f"coverage {gate['quote_coverage']:.0%} (needs {MIN_COVERAGE:.0%}) · "
@@ -764,7 +784,7 @@ def _unevaluated_text(report: dict) -> str | None:
         lines.append(
             f"**{venue_name(u['venue'])}** ({horizon_label(horizon, 'adjective')}, last {report['ledger_days']} days): "
             f"{u['n']:,} graded calls · right {_rate(u['right'], u['n'])} · "
-            f"edge vs main {_pts(u['edge'])} (Brier pts)\n{reason} "
+            f"edge vs baseline {_pts(u['edge'])} (Brier pts)\n{reason} "
             f"{verdict}")
     return "\n".join(lines)
 
@@ -793,7 +813,7 @@ def model_embed(report: dict | None, *, asset: str, name: str) -> discord.Embed:
         how = ("A design RivaL's Model Lab picked itself. " + found) if found else None
     embed = discord.Embed(
         title=f"🧪 {name} · {asset} · model detail",
-        description=(f"{how or 'A test model running beside the main model.'}"
+        description=(f"{how or 'A test model running beside the baseline model.'}"
                      f"\n\n{_standing(report)}"),
         color=discord.Color.blurple(),
     )

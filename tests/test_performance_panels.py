@@ -41,7 +41,7 @@ def test_mobile_overview_is_compact_and_xmarket_lives_on_models_only():
     embeds = _build()
     assert len(embeds) == 1 and len(embeds[0]) < 2200
     text = _text(embeds)
-    assert "Main model (baseline — unqualified): behind the base-rate forecast" in text
+    assert "Baseline (unqualified): behind the base-rate forecast" in text
     assert "Polymarket · last 7 days" in text
     assert "XMarket" not in text
     assert "```" not in text and "Model Lab" not in text
@@ -87,7 +87,7 @@ def test_overview_leads_with_the_ahead_verdict_when_polymarket_is_ahead():
 def test_overview_demotes_the_exchange_line_to_its_field():
     embeds = _build()
     value = _field(embeds, "Exchange model · last 7 days")
-    assert value.startswith("Main model (baseline — unqualified): behind the base-rate forecast")
+    assert value.startswith("Baseline (unqualified): behind the base-rate forecast")
     assert "graded calls" in value and "Probability error" in value
 
 
@@ -100,7 +100,7 @@ def test_overview_polymarket_field_states_the_after_fee_gap_plainly():
 
 def test_accuracy_section_still_leads_with_the_exchange_headline():
     embeds = _build("accuracy")
-    assert embeds[0].description.startswith("**Main model (baseline — unqualified): behind the base-rate forecast.**")
+    assert embeds[0].description.startswith("**Baseline (unqualified): behind the base-rate forecast.**")
 
 
 def test_selector_holds_exactly_five_sections_and_legacy_keys_resolve():

@@ -1,0 +1,14 @@
+# Locked holdout manifest (FACTORY-SPEC.md §3.6).
+#
+# A fixed 28-day block sequestered at factory launch. Registry variants
+# never train or validate on any window listed here. Rotation is by PR
+# only, and a rotated-out window stays in this list forever: the loader
+# rejects any training window intersecting ANY window ever recorded
+# here, so rotation can never quietly convert a holdout into training
+# data. frame_index_sha256 commits to the sequestered frame index
+# (sha256 of "start|end|perp-5m-frames-v1").
+version: 1
+windows:
+  - start: 2026-11-03T00:00:00Z
+    end: 2026-11-30T23:59:59Z
+    frame_index_sha256: c8dd69a4fa36eec8a281c01097c2f47bc59a11e3e219462895d8132c78ebc774

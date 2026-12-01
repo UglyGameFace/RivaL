@@ -148,7 +148,7 @@ _FIELD_GROUPS = {
     },
     "accuracy": {
         "engine": ("Automatic learning engine", "Forward issue audit"),
-        "readiness": ("Main model forecast readiness",
+        "readiness": ("Baseline forecast readiness",
                       "Mathematical forecast readiness",),
         "progress": ("Future model proof", "Prospective skill by market",
                      "Prospective skill by market regime",
@@ -170,14 +170,14 @@ _FIELD_GROUPS = {
         "method": ("How accuracy is audited",),
         # PR-5: Math's old "Is RivaL learning?" section, now a detail
         # topic under Test models (same fields, polished names first).
-        "shadow": ("Main model", "Mathematical model",
+        "shadow": ("Baseline model", "Mathematical model",
                    "Automatic test model evaluation",
                    "Automatic shadow evaluation", "Automatic learning"),
         # Audit Step 3: the consolidated cards show the headline
         # answer-first card of each absorbed topic (live feed + two);
         # the rest of the topics sit behind detail buttons.
         "running": ("Automatic learning engine",
-                    "Main model forecast readiness",
+                    "Baseline forecast readiness",
                     "Mathematical forecast readiness",
                     "Why this exchange", "Forward issue audit"),
         "accuracy": ("Forward 5-minute evaluation",
@@ -480,7 +480,7 @@ def _history_headline(proofs: list[dict]) -> str:
         return "**Is it learning from history?** Cannot tell yet."
     seeded = sum(int(p["historically_seeded"]) for p in seen)
     if not seeded:
-        return ("**How is it learning? Live.** The main model updates itself after every "
+        return ("**How is it learning? Live.** The baseline model updates itself after every "
                 "graded result. It does not start from stored history; separate test "
                 "models try that, and none has passed yet.")
     total = sum(int(p["lineage_proven"]) for p in seen)
@@ -508,7 +508,7 @@ def _plain_boosted_proof(proof: dict, *, incumbent: dict | None = None) -> str:
         "Some qualify for simulated testing, not real trades." if paper
         else "No model qualifies for simulated testing yet."
     )
-    incumbent_line = "Main model: see Results for separate forward records."
+    incumbent_line = "Baseline: see Results for separate forward records."
     if incumbent is not None:
         recent = incumbent.get("last_7d")
         if isinstance(recent, dict):
@@ -525,7 +525,7 @@ def _plain_boosted_proof(proof: dict, *, incumbent: dict | None = None) -> str:
                         since = f", live since {first:%b %d}"
                 if min(main_issued, main_settled) >= 0 and main_settled <= main_issued:
                     incumbent_line = (
-                        f"**Main model ({coin}all timeframes, 7d{since}):** "
+                        f"**Baseline ({coin}all timeframes, 7d{since}):** "
                         f"{main_issued:,} predictions, {main_settled:,} graded."
                     )
             except (KeyError, TypeError, ValueError, OverflowError):
@@ -952,7 +952,7 @@ def _regime_line(family: str, horizon: int, proof: dict) -> str:
     """One family's per-regime gains for one horizon: three short numbers.
 
     Audit Step 2: the family label arrives already renamed
-    ("main model", "trend learner", ...) and the regime words use the
+    ("baseline", "trend learner", ...) and the regime words use the
     one display set (calm / normal / wild market); the proof dict keys
     stay the stored quiet/normal/turbulent.
     """
@@ -1359,14 +1359,15 @@ class ResearchDashboard(discord.ui.View):
         """
         try:
             monitor = ForwardAccuracyMonitor(self.market)
-            lines = [("Edge by market type, in points (+ is better). Main model: vs a coin "
-                      "flip. Test models: vs the main model on the calls they made.")]
+            lines = [("Edge by market type, in points (+ is better). Baseline: vs a coin "
+                      "flip. Test models: vs the market price at issuance on the calls "
+                      "they made (vs the baseline model on pre-rework evidence).")]
             for horizon in (5, 15):
                 proof = await asyncio.to_thread(
                     monitor.regime_summary,
                     asset=self.asset, horizon_minutes=horizon,
                 )
-                lines.append(_regime_line("main model", horizon, proof))
+                lines.append(_regime_line("baseline", horizon, proof))
             # Family subsets: the same per-regime split, but only over
             # the targets each family actually issued on, so the page
             # shows whether the family won on the targets it chose.
@@ -2087,7 +2088,7 @@ class ResearchDashboard(discord.ui.View):
                                 asset=self.asset,
                             )
                         except Exception:  # noqa: BLE001 - baseline read is independent
-                            _LOG.exception("RivaL main model forward counters unavailable")
+                            _LOG.exception("RivaL baseline model forward counters unavailable")
                     embed.add_field(
                         name=("Are advanced models ready?" if "lineage" in topics
                               else "Boosted model production proof"),

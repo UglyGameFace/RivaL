@@ -65,24 +65,47 @@ def summarize_rows(asset: str, rows: list[dict]) -> list[dict]:
                     or not (math.isfinite(model) and math.isfinite(baseline))
                     or not (0 <= model <= 1 and 0 <= baseline <= 1)):
                 continue
+            # Optional market reference (Step 4.5 addition): a row may
+            # carry the market's own Brier on the same target. It is
+            # never required and never fabricated — a scope publishes a
+            # market gain only when every paired row carries one.
+            market = row.get("market_brier")
+            if market is not None:
+                market = float(market)
+                if not (math.isfinite(market) and 0 <= market <= 1):
+                    market = None
             if key not in unique or issued < unique[key][0]:
-                unique[key] = (issued, model, baseline, opened)
+                unique[key] = (issued, model, baseline, opened, market)
         except (KeyError, TypeError, ValueError):
             continue
     scores = defaultdict(list)
-    for key, (issued, model, baseline, opened) in unique.items():
+    for key, (issued, model, baseline, opened, market) in unique.items():
         lead = (opened + timedelta(minutes=TARGET_CANDLE_MINUTES) - issued).total_seconds()
-        scores[key[3]].append((model, baseline, lead, issued >= opened))
+        scores[key[3]].append((model, baseline, lead, issued >= opened, market))
     results = []
     for horizon in HORIZONS:
         pairs = scores.get(horizon, [])
         if not pairs:
             continue
         n = len(pairs)
+        market_gain = None
+        if all(x[4] is not None for x in pairs):
+            market_gain = round(
+                sum(x[4] for x in pairs) / n - sum(x[0] for x in pairs) / n, 6)
         results.append({
             "asset": asset, "horizon": horizon, "paired_outcomes": n,
             "model_brier": round(sum(x[0] for x in pairs) / n, 6),
             "baseline_brier": round(sum(x[1] for x in pairs) / n, 6),
+            # Three-layer baseline architecture (2026-12-01): the market
+            # gain is the headline where a real reference exists, else
+            # null — displays must say "no market reference", never
+            # substitute another pairing. Champion fields are filled by
+            # read_scores() from the champion registry when it exists;
+            # until then they publish as explicit nulls.
+            "market_gain": market_gain,
+            "champion_family": None,
+            "champion_promoted_at": None,
+            "champion_market_gain": None,
             "sample_bounded": True, "after_cost_qualified": False,
             "model_version": MODEL,
             "sampling_policy": SAMPLING_POLICY,
@@ -122,6 +145,53 @@ def _scope_rows(conn, asset: str, horizon: int, now: datetime) -> list[dict]:
     return [dict(row) for row in result if _causal_clock(dict(row)) is not None]
 
 
+def _attach_champions(store, scopes: list[dict],
+                        slots_by_scope: dict) -> None:
+    """Fill champion fields from the Step 4.5 champion registry.
+
+    The registry reader (``FamilyPromotion.champion``) lands with the
+    baseline rework; until it exists — or whenever a slot has no
+    promoted champion — the fields stay explicit nulls and displays
+    render "Champion: none — market only". A scope aggregates several
+    venue slots, so a champion is published only when every slot in
+    the scope agrees on one family. Any failure leaves nulls: a board
+    field must never guess a champion.
+    """
+    try:
+        from parlay_bot.perpetuals.family_governance import FamilyPromotion
+
+        champion = getattr(FamilyPromotion, "champion", None)
+        if not callable(champion):
+            return
+        promotion = FamilyPromotion(store)
+        for scope in scopes:
+            found: dict[str, object] = {}
+            slots = slots_by_scope.get(
+                (scope["asset"], scope["horizon"]), ())
+            try:
+                for venue, contract, quote in slots:
+                    result = promotion.champion(
+                        asset=scope["asset"], venue=venue,
+                        contract=contract, quote=quote,
+                        horizon=scope["horizon"])
+                    # champion() is a record read: it also returns a
+                    # demoted champion's last reign. Only a sitting
+                    # champion (status promoted_paper) may publish.
+                    if (isinstance(result, dict) and result.get("family")
+                            and result.get("status", "promoted_paper")
+                            == "promoted_paper"):
+                        found[str(result["family"])] = result.get("promoted_at")
+            except Exception:  # noqa: BLE001 - one scope must not sink the read
+                found = {}
+            if len(found) == 1:
+                family, promoted_at = next(iter(found.items()))
+                scope["champion_family"] = family
+                scope["champion_promoted_at"] = (
+                    promoted_at if isinstance(promoted_at, str) else None)
+    except Exception:  # noqa: BLE001 - registry absent: nulls stand
+        return
+
+
 def read_scores() -> dict:
     """Never call any initialize()/create method on the production database."""
     from parlay_bot.config import Settings
@@ -135,6 +205,7 @@ def read_scores() -> dict:
     store = PostgresHotStore(settings.rival_database_url.get_secret_value())
     now = datetime.now(UTC)
     scopes = []
+    slots_by_scope: dict = {}
     failures = 0
     try:
         for asset in ASSETS:
@@ -148,9 +219,13 @@ def read_scores() -> dict:
                             return {"status": "unavailable",
                                     "reason": "table_not_initialized", "scopes": []}
                         rows = _scope_rows(conn, asset, horizon, now)
+                    slots_by_scope[(asset, horizon)] = {
+                        (row["venue"], row["contract"], row["quote"])
+                        for row in rows}
                     scopes.extend(summarize_rows(asset, rows))
                 except Exception:  # noqa: BLE001 - isolate each asset/horizon read
                     failures += 1
+        _attach_champions(store, scopes, slots_by_scope)
         return {
             "status": "observed" if scopes and not failures else
                       "partial" if scopes else "unavailable" if failures else "no_pairs",

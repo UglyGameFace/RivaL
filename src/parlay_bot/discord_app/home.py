@@ -1113,13 +1113,15 @@ def _best_sections(reports: dict) -> tuple[str | None, str | None]:
         if top == "error":
             leaders.append(f"**{horizon_label(h, 'compact')}** · couldn't load right now")
         elif top is None:
-            leaders.append(f"**{horizon_label(h, 'compact')}** · no test model is ahead of the main model yet")
+            leaders.append(f"**{horizon_label(h, 'compact')}** · no test model is ahead of the market yet")
         else:
             proof = ("✅ passed every test" if top.status == "PASSED"
                      else f"{top.results:,} results over {top.days} day"
                           f"{'s' if top.days != 1 else ''}, not proven yet")
             leaders.append(f"**{horizon_label(h, 'compact')}** · **{top.name}** {trial_board._pts(top.gain)} edge · {proof}")
-    footnote = ("-# Edge vs main (error pts) = less error than the main model. "
+    footnote = ("-# Edge vs market (error pts) = less error than the market price at "
+                "issuance (on perp markets: less error than the quoted book after "
+                "costs where no market probability exists). "
                 "Proven = 21 days, 150 results and a win after fees.")
     lab_text = None
     if lab_busy:
@@ -1159,7 +1161,7 @@ def _best_text(reports: dict) -> str | None:
 
 
 def _calibration_record(market: object, asset: str, horizon: int) -> dict:
-    """Confidence bands and market conditions for the main model (one read)."""
+    """Confidence bands and market conditions for the baseline model (one read)."""
     return ForwardAccuracyMonitor(market).calibration(asset=asset, horizon=horizon)
 
 
@@ -1338,7 +1340,7 @@ def _exchange_score_lines(coin: str, horizon: int, reports: dict) -> list[str]:
         venues, settled = int(part.get("venues") or 0), int(part.get("settled") or 0)
         lines.append(
             f"-# {settled:,} of {int(part.get('issued') or 0):,} predictions checked · "
-            f"{venues or 'all'} exchange{'s' if venues != 1 else ''} · main model only")
+            f"{venues or 'all'} exchange{'s' if venues != 1 else ''} · baseline model only")
         overdue = int(part.get("overdue") or 0) if "due" in part else 0
         if overdue:
             lines.append(f"⚠️ **{overdue:,} should have a result by now but don't** "
@@ -1457,8 +1459,10 @@ def _trials_sections(reports: dict, *, full: bool = False) -> dict:
                "its own." if board.get("partial") else "")
     how_to_read = (f"-# Scored on {where} (the hourly check rotates exchanges). Day = days of "
                    f"results, Res = graded results, Right = its up/down calls that came true "
-                   f"(last {trial_board.HIT_DAYS} days), Edge vs main (error pts) = less "
-                   "error than the main model (+ is better; \"few\" under 20 results). To replace it: "
+                   f"(last {trial_board.HIT_DAYS} days), Edge vs market (error pts) = less "
+                   "error than the market price at issuance (+ is better; \"few\" under 20 "
+                   "results; on evidence from before the rework the edge is vs the "
+                   "baseline model and the table says so). To become champion here: "
                    f"{trial_board.MIN_DAYS} days, {trial_board.MIN_RESULTS} results and a win "
                    "after fees.\n-# Lab: vol = volatility; RSI/MACD includes Bollinger. "
                    "Slow/steady/fast/rapid = learning speed, not accuracy.\n"
@@ -2938,7 +2942,7 @@ class GuidedHome(discord.ui.View):
             specs["polymarket"] = (_cached_polymarket_status,
                 (self.polymarket_status, self.coin, self.horizon), refresh)
         if self.stream_shadow is not None:
-            # The main model's after-cost verdict for the Models
+            # The baseline model's after-cost verdict for the Models
             # scoreboard header (Phase 3): the strict ledger's own
             # report, read like every other panel source.
             specs["shadow"] = (self.stream_shadow.report, (),
@@ -3156,7 +3160,7 @@ class GuidedHome(discord.ui.View):
             embed = discord.Embed(
                 title="⏳ Market research still unavailable",
                 description=(
-                    "The main model and venue-matched book did not finish "
+                    "The baseline model and venue-matched book did not finish "
                     "checking in time. No new verified signal. "
                     "Press Refresh Prediction to try again."
                 ), color=discord.Color.orange(),

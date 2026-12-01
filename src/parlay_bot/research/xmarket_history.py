@@ -961,3 +961,28 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def export_market_probabilities(inputs: dict, *, asset: str | None = None) -> dict:
+    """Contract-v2 export of the xmarket input store (FACTORY-SPEC step 3).
+
+    Promotes the xmarket family's private input path to a general
+    feature-contract input: per source, the (at, observed_at, price)
+    implied Up/Yes probability points, oldest first. A point is only
+    knowable at decision time t when at <= t AND observed_at <= t; the
+    contract-v2 builder enforces both, this export only shapes the data.
+    """
+    out: dict[str, list[dict]] = {"polymarket": [], "kalshi": []}
+    for row in inputs.get("samples", ()):
+        source = row.get("source")
+        if source not in out:
+            continue
+        if asset is not None and row.get("asset") != asset:
+            continue
+        out[source].append({
+            "at": row["at"], "observed_at": row["observed_at"],
+            "price": float(row["price"]),
+        })
+    for points in out.values():
+        points.sort(key=lambda p: (p["at"], p["observed_at"]))
+    return out

@@ -1,0 +1,44 @@
+# RivaL challenger factory registry (FACTORY-SPEC.md §3.1).
+#
+# Declarative list of factory variants the weekly sweep fits. Adding a
+# method variant is a registry edit + review, not a new training module.
+# The loader (research/factory.py) rejects any entry whose method_id is
+# on the method library's KILLED list, and refuses a registry whose
+# active entries would exceed the per-lane sweep bound.
+#
+# Format is a restricted YAML subset parsed by research/factory.py (no
+# PyYAML dependency): flat entries, scalar values, flow lists only.
+version: 1
+entries:
+  - method_id: M3
+    family: factory_m3_btc_leads_alts_v1
+    feature_groups: [candle, cross_asset, cross_asset_ext]
+    model_shape: logistic
+    assets: [ETH, SOL, XRP]
+    horizons: [5, 15, 60]
+    label: directional
+    status: active
+  - method_id: M7
+    family: factory_m7_vol_compression_v1
+    feature_groups: [candle, multi_horizon, vol_compression]
+    model_shape: logistic
+    assets: [BTC, ETH, SOL, XRP]
+    horizons: [5, 15, 60]
+    label: directional
+    status: active
+  - method_id: M2A
+    family: factory_m2a_basis_daily_v1
+    feature_groups: [perp_context]
+    model_shape: logistic
+    assets: [BTC, ETH, SOL, XRP]
+    horizons: [1440]
+    label: daily_cross_section
+    status: active
+  - method_id: M6
+    family: factory_m6_funding_extremes_v1
+    feature_groups: [perp_context]
+    model_shape: logistic
+    assets: [BTC, ETH, SOL, XRP]
+    horizons: [1440]
+    label: daily_cross_section
+    status: active

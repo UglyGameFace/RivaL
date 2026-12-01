@@ -30,7 +30,7 @@ FAMILIES = ("gaussian_nb_v1", "knn21_v1")
 # their unquoted forecasts dragged the live quote_coverage check to ~55%.
 CHALLENGER_PREFIXES = ("boosted_", "historical_", "pooled_", "flow_", "calib_",
                        "archive_", "liq_", "gbm_", "regime_", "cross_", "lab_",
-                       "volcal_", "xmarket_")
+                       "volcal_", "xmarket_", "factory_")
 MIN_TRAIN = 80
 MAX_TRAIN = 480
 # Owner-approved challenger issuance prune (Bucket C audit P1/P2,
@@ -184,6 +184,7 @@ class ShadowModelCompetition:
                 settled_at TEXT, outcome_up INTEGER,
                 model_brier DOUBLE PRECISION, incumbent_brier DOUBLE PRECISION,
                 baseline_brier DOUBLE PRECISION,
+                market_up DOUBLE PRECISION, market_brier DOUBLE PRECISION,
                 PRIMARY KEY (venue,contract,quote,horizon_minutes,family,reference_opened_at)
             );
             CREATE TABLE IF NOT EXISTS rival_xmarket_diagnostics (
@@ -268,6 +269,17 @@ class ShadowModelCompetition:
                 ON rival_model_shadow_forecasts (issued_at)
                 WHERE settled_at IS NOT NULL;
             """)
+            # Step 4.5 (baseline rework): the market reference captured at
+            # issuance on NEW rows only. Existing installs gain the columns
+            # here; historical rows keep market_up NULL forever (no
+            # backfill — several recorders forbid retrospective proof).
+            existing = self.store.database.column_names(
+                conn, "rival_model_shadow_forecasts")
+            for column in ("market_up", "market_brier"):
+                if column not in existing:
+                    conn.execute(
+                        "ALTER TABLE rival_model_shadow_forecasts "
+                        f"ADD COLUMN {column} DOUBLE PRECISION")
             # Stops recorded by early_stop: issue() reads this on every
             # stream, so it must exist wherever the ledger does.
             conn.execute(early_stop.SCHEMA)
@@ -295,7 +307,8 @@ class ShadowModelCompetition:
                 result = conn.execute(
                     """UPDATE rival_model_shadow_forecasts
                        SET outcome_up=NULL, model_brier=NULL,
-                           incumbent_brier=NULL, baseline_brier=NULL
+                           incumbent_brier=NULL, baseline_brier=NULL,
+                           market_brier=NULL
                        WHERE outcome_up IS NOT NULL AND EXISTS (
                          SELECT 1 FROM perp_forward_audit f
                          WHERE f.venue=rival_model_shadow_forecasts.venue
@@ -348,14 +361,27 @@ class ShadowModelCompetition:
     def issue(self, conn, *, samples, features, now, venue, contract, quote,
               asset, horizon, reference_opened_at, target_opened_at, issued_at,
               incumbent_up, baseline_up, boosters=(), historical_candidates=(),
-              pooled=(), challengers=(), prepared=None, stopped=None):
+              pooled=(), challengers=(), prepared=None, stopped=None,
+              market_up=None):
         """Call only inside the incumbent forecast's *successful* transaction.
 
         Pass ``prepared`` (from prepare(), same samples/features/now) to keep
         the model fitting outside the transaction; results are identical.
         Pass ``stopped`` (this stream's early-stopped families, from one
         per-cycle read) to skip the per-call lookup.
+        Pass ``market_up`` (Step 4.5) when the caller holds a genuine
+        market probability at issuance; it is stored on the new rows only.
+        Perp lanes have no traded Up/Down probability at issuance, so the
+        default None (NULL) is the honest state there — never fabricate
+        one. An invalid value degrades to NULL, never to a lost row.
         """
+        try:
+            market_value = float(market_up) if market_up is not None else None
+            if market_value is not None and not (
+                    math.isfinite(market_value) and 0 <= market_value <= 1):
+                market_value = None
+        except (TypeError, ValueError, OverflowError):
+            market_value = None
         # Pruned cells (PRUNED_SHADOW_CELLS) issue no challenger rows.
         # This runs inside the incumbent's transaction; returning here
         # leaves the incumbent's own insert untouched.
@@ -483,16 +509,18 @@ class ShadowModelCompetition:
                  if family in eligible_pooled else
                  eligible_boosters[family]["model_sha256"]
                  if family in eligible_boosters else fingerprint),
+                market_value,
             ))
         # Keep shadow issuance in the incumbent's existing transaction, but
         # avoid an individual PostgreSQL network roundtrip per candidate.
-        # 50 x 14 fields = 700 parameters (safe for legacy SQLite's 999 limit).
+        # 50 x 15 fields = 750 parameters (safe for legacy SQLite's 999 limit).
         columns = (
             "venue,contract,quote,asset,horizon_minutes,family,"
             "reference_opened_at,issued_at,target_opened_at,"
-            "probability_up,incumbent_up,baseline_up,training_count,training_sha256"
+            "probability_up,incumbent_up,baseline_up,training_count,"
+            "training_sha256,market_up"
         )
-        value_group = "(" + ",".join("?" for _ in range(14)) + ")"
+        value_group = "(" + ",".join("?" for _ in range(15)) + ")"
         saved = 0
         for offset in range(0, len(pending), 50):
             batch = pending[offset:offset + 50]
@@ -620,10 +648,12 @@ class ShadowModelCompetition:
                             outcome_up=?,
                             model_brier=(probability_up-?)*(probability_up-?),
                             incumbent_brier=(incumbent_up-?)*(incumbent_up-?),
-                            baseline_brier=(baseline_up-?)*(baseline_up-?)
+                            baseline_brier=(baseline_up-?)*(baseline_up-?),
+                            market_brier=CASE WHEN market_up IS NULL THEN NULL
+                                ELSE (market_up-?)*(market_up-?) END
                            WHERE settled_at IS NULL AND ("""
                         + " OR ".join(match for _ in chunk) + ")",
-                        (settled_at, y, y, y, y, y, y, y,
+                        (settled_at, y, y, y, y, y, y, y, y, y,
                          *(value for key in chunk for value in key)),
                     )
                     total += update.rowcount
@@ -644,7 +674,7 @@ class ShadowModelCompetition:
                 """SELECT s.family,s.venue,s.contract,s.quote,s.issued_at,
                           s.target_opened_at,s.settled_at,s.outcome_up,
                           s.probability_up,s.model_brier,s.incumbent_brier,
-                          s.baseline_brier,r.regime
+                          s.baseline_brier,s.market_brier,r.regime
                    FROM rival_model_shadow_forecasts s
                    LEFT JOIN perp_forward_regimes r
                     ON r.venue=s.venue AND r.contract=s.contract
@@ -696,6 +726,7 @@ class ShadowModelCompetition:
             regime_failures = {}
             for key, targets in sorted(scoped.items()):
                 evaluated = []
+                market_evaluated = []
                 for target, group in sorted(targets.items()):
                     if len(group) != 1:
                         invalid += len(group)
@@ -706,6 +737,18 @@ class ShadowModelCompetition:
                         float(row["baseline_brier"]),
                     )
                     evaluated.append((target,m,i,b))
+                    # Step 4.5: the market pairing covers only rows that
+                    # carry a genuine issuance-time market reference; rows
+                    # without one (all historical rows, perp lanes today)
+                    # never enter it — no fabricated reference.
+                    try:
+                        market_brier = (None if row["market_brier"] is None
+                                        else float(row["market_brier"]))
+                    except (TypeError, ValueError, OverflowError):
+                        market_brier = None
+                    if (market_brier is not None and math.isfinite(market_brier)
+                            and 0 <= market_brier <= 1):
+                        market_evaluated.append((target, m, market_brier))
                     regime = str(row["regime"] or "unknown")
                     point = regime_failures.setdefault(regime, {
                         "forecasts": 0, "wrong_direction": 0,
@@ -723,6 +766,8 @@ class ShadowModelCompetition:
                 incumbent = score_paired_forward([(t,m,i) for t,m,i,_ in evaluated])
                 base = score_paired_forward([(t,m,b) for t,m,_,b in evaluated])
                 coin = score_paired_forward([(t,m,.25) for t,m,_,_ in evaluated])
+                market = (score_paired_forward(market_evaluated)
+                          if market_evaluated else None)
                 eligible = all(
                     x.status == "qualified_shadow" for x in (incumbent, base, coin)
                 )
@@ -731,6 +776,9 @@ class ShadowModelCompetition:
                     "model_brier": incumbent.model_brier,
                     "incumbent_brier": incumbent.baseline_brier,
                     "base_rate_brier": base.baseline_brier,
+                    "market_brier": market.baseline_brier if market else None,
+                    "market_targets": market.targets if market else 0,
+                    "market_gain": market.paired_gain if market else None,
                     "qualified_research": eligible,
                     "reason": "passed prospective research screen" if eligible
                               else incumbent.reason if incumbent.status != "qualified_shadow"
@@ -765,6 +813,9 @@ class ShadowModelCompetition:
                 "brier": headline.get("model_brier"),
                 "incumbent_brier": headline.get("incumbent_brier"),
                 "baseline_brier": headline.get("base_rate_brier"),
+                "market_brier": headline.get("market_brier"),
+                "market_targets": headline.get("market_targets", 0),
+                "market_gain": headline.get("market_gain"),
                 "selected_source": best_source,
                 "qualified_research": bool(source_winners),
                 "qualified_sources": source_winners,
@@ -777,3 +828,63 @@ class ShadowModelCompetition:
                 "live_approved": False,
             }
         return results
+
+
+def champion_board(store, *, now=None) -> dict:
+    """Champion / challenger / kill-reason roll-up (FACTORY-SPEC step 8, G8).
+
+    One page from live tables: the champion per slot (the current
+    rival_family_promotion selections), factory challengers in the
+    tournament with their accrual counts from the shadow ledger, and
+    every retired family with its kill reason. Read-only; missing
+    tables read as empty sections, never as an error.
+    """
+    stamp = now or datetime.now(UTC)
+    champions, challengers, retired = [], [], []
+    try:
+        with store.connect() as conn:
+            rows = conn.execute(
+                """SELECT asset,venue,contract,quote,horizon_minutes,
+                          selected_family,status,evaluated_at
+                   FROM rival_family_promotion ORDER BY asset,venue,horizon_minutes"""
+            ).fetchall()
+        champions = [
+            {"asset": r["asset"], "venue": r["venue"], "contract": r["contract"],
+             "quote": r["quote"], "horizon_minutes": int(r["horizon_minutes"]),
+             "family": r["selected_family"], "status": r["status"],
+             "evaluated_at": r["evaluated_at"]}
+            for r in rows if r["selected_family"]
+        ]
+    except Exception:  # noqa: BLE001 - a board section never breaks the board
+        champions = []
+    try:
+        with store.connect() as conn:
+            rows = conn.execute(
+                """SELECT family, COUNT(*) AS issued,
+                          SUM(CASE WHEN settled_at IS NOT NULL THEN 1 ELSE 0 END) AS settled
+                   FROM rival_model_shadow_forecasts
+                   WHERE family LIKE 'factory_%' GROUP BY family ORDER BY family"""
+            ).fetchall()
+        challengers = [
+            {"family": r["family"], "issued": int(r["issued"]),
+             "settled": int(r["settled"] or 0)}
+            for r in rows
+        ]
+    except Exception:  # noqa: BLE001
+        challengers = []
+    for family in sorted(RETIRED_SHADOW_FAMILIES):
+        retired.append({"family": family,
+                        "reason": "retired by the unchanged promotion gate FAIL "
+                                  "(owner-ordered, 2026-11-29)"})
+    try:
+        from parlay_bot.research.factory import load_registry
+
+        for entry in load_registry().entries:
+            if entry.status == "retired":
+                retired.append({"family": entry.family,
+                                "reason": "retired in the factory registry "
+                                          "(automatic retirement, FACTORY-SPEC step 8)"})
+    except Exception:  # noqa: BLE001 - registry unreadable: pooled list still reports
+        _LOG.warning("champion board: factory registry unreadable", exc_info=True)
+    return {"as_of": stamp.isoformat(), "champions": champions,
+            "challengers": challengers, "retired": retired}

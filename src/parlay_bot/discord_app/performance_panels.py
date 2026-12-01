@@ -54,7 +54,7 @@ def exchange_summary(reports, horizon):
     if model is None or baseline is None:
         return "Exchange baseline comparison unavailable", calls + "\nNo paired error score available."
     state = "ahead of" if model < baseline else "behind" if model > baseline else "level with"
-    return f"Main model (baseline — unqualified): {state} the base-rate forecast", (
+    return f"Baseline (unqualified): {state} the base-rate forecast", (
         calls + f"\nProbability error **{model:.3f}** vs **{baseline:.3f}** base-rate forecast; lower is better.")
 
 
@@ -94,7 +94,7 @@ def after_fee_line(reports):
 
 
 def main_after_cost_line(reports):
-    """The main model's after-cost verdict as one permanent line.
+    """The baseline model's after-cost verdict as one permanent line.
 
     The After-Cost Check button's replacement on the Models home: the
     strict stream-shadow ledger's own status and severe-cost mean, read
@@ -132,7 +132,7 @@ def xmarket_summary(record, *, horizon):
     if horizon not in available and available:
         lines.append("Qualified imports are on **" + "/".join(horizon_label(h, 'compact') for h in available)
                      + "**; this selected timeframe has no usable fit.")
-    lines.append("Last 24h. Test-model forecasts change the main model only after promotion checks pass.")
+    lines.append("Last 24h. Test-model forecasts change what serves only after promotion checks pass.")
     return "\n".join(lines)
 
 
@@ -206,7 +206,7 @@ def build(coin, horizon, reports, *, section, now, venues=()):
             rows = board.get("rows") or []
             ahead = sum(r.status in ("ahead", "PASSED") for r in rows)
             passed = sum(r.passed for r in rows)
-            text = (f"{len(rows)} test models scored · {ahead} ahead of the main model · {passed} passed.\n"
+            text = (f"{len(rows)} test models scored · {ahead} ahead of the market · {passed} passed.\n"
                     "Open Models for the comparisons and import status.")
             hidden = int(board.get("cut_here") or 0) + int(board.get("stopped_here") or 0)
             if hidden:
@@ -237,7 +237,7 @@ def build(coin, horizon, reports, *, section, now, venues=()):
                 f"{int(part.get('scored', part.get('settled') or 0)):,} scored → "
                 f"{int(part.get('decided') or 0):,} decided")
         main_text += f"\n{main_after_cost_line(reports)}"
-        field("Main model (baseline — unqualified) · last 7 days", main_text, "exchange", "shadow")
+        field("Baseline (unqualified) · last 7 days", main_text, "exchange", "shadow")
         field("XMarket activity · all timeframes", xmarket_summary(reports.get("xmarket"), horizon=horizon),
               "xmarket")
         rows = (reports.get("trials") or {}).get("rows", []) if isinstance(reports.get("trials"), dict) else []
@@ -278,7 +278,7 @@ def build(coin, horizon, reports, *, section, now, venues=()):
                   workbench_text(reports.get("workbench"), full=True),
                   "workbench")
     elif section == "accuracy":
-        embed.description = f"**{headline}.**\nMain model (baseline — unqualified) only · last 7 days."
+        embed.description = f"**{headline}.**\nBaseline (unqualified) only · last 7 days."
         field("Measured performance",
               "\n".join(_exchange_score_lines(coin, horizon, reports)) or main,
               "exchange")
@@ -303,7 +303,7 @@ def build(coin, horizon, reports, *, section, now, venues=()):
         if kalshi.get("contracts") and k_model is not None and k_market is not None:
             state = "ahead of" if k_model < k_market else "behind" if k_model > k_market else "level with"
             field("Kalshi · last 7 days",
-                  f"Main model (baseline — unqualified): {state} Kalshi's odds · error {k_model:.3f} vs "
+                  f"Baseline (unqualified): {state} Kalshi's odds · error {k_model:.3f} vs "
                   f"{k_market:.3f} · {int(kalshi['contracts']):,} contracts\n"
                   "Approval is per series — per-series gate progress is under "
                   "Markets → Kalshi.", "polymarket")

@@ -462,14 +462,16 @@ def _xmarket_paper_scopes(value: object) -> list[dict]:
 
 
 def _paper_proof(value: object) -> dict:
-    """Authoritative paper-evaluation gates; zero qualified is a real result."""
+    """Authoritative paper-evaluation gates; zero qualified is a real result.
+
+    The xmarket_v1 sub-block is no longer published (operator decision
+    2026-12-01: retired sections are removed from the board entirely).
+    The host still computes it; it simply never leaves the host.
+    """
     out = {
         "status": "unavailable", "evaluated_scopes": None,
         "fresh_scopes": None, "qualified_paper_scopes": None,
         "best_exact_source": None,
-        "xmarket_v1": {"status": "unavailable", "evaluated_scopes": None,
-                       "fresh_scopes": None, "qualified_paper_scopes": None,
-                       "scopes": [], "scope_handoff": None},
         "does_not_prove_real_fills": True,
     }
     if not isinstance(value, dict):
@@ -483,37 +485,22 @@ def _paper_proof(value: object) -> dict:
     best = _paper_scope_row(value.get("best_exact_source"))
     if best is not None:
         out["best_exact_source"] = best
-    xm = value.get("xmarket_v1")
-    if isinstance(xm, dict):
-        x = out["xmarket_v1"]
-        if xm.get("status") in ("recorded", "no_evaluations", "unavailable"):
-            x["status"] = xm["status"]
-        x["evaluated_scopes"] = _nonnegative(xm.get("evaluated_scopes"))
-        x["fresh_scopes"] = _nonnegative(xm.get("fresh_scopes"))
-        x["qualified_paper_scopes"] = _nonnegative(
-            xm.get("qualified_paper_scopes"))
-        x["scopes"] = _xmarket_paper_scopes(xm.get("scopes"))
-        handoff = xm.get("scope_handoff")
-        if isinstance(handoff, dict) and handoff.get("status") == "recorded":
-            # Counts only: per-scope handoff rows would repeat the scope
-            # table above inside the 80KB signed receipt.
-            x["scope_handoff"] = {
-                "fitted_scopes": _nonnegative(handoff.get("fitted_scopes")),
-                "issuing_scopes": _nonnegative(handoff.get("issuing_scopes")),
-                "issuing_scopes_with_fresh_source_evaluation": _nonnegative(
-                    handoff.get("issuing_scopes_with_fresh_source_evaluation")),
-                "issuing_scopes_missing_supported_source_evaluation": _nonnegative(
-                    handoff.get(
-                        "issuing_scopes_missing_supported_source_evaluation")),
-                "does_not_prove_edge": True,
-            }
     return out
 
 
 def _model_artifacts(report: object, forecast_status: object,
                      scope_rows: object) -> dict:
-    """Exact serving-artifact identities: version plus truncated digests."""
-    out = {"status": "unavailable", "incumbent": None, "xmarket": []}
+    """Exact serving-artifact identities: version plus truncated digests.
+
+    Three-layer baseline architecture (2026-12-01): the v3 artifact is
+    the frozen historical comparator, published under
+    ``baseline_comparator``. The old ``incumbent`` key stays as a
+    deprecated alias (the same object) for one release so a deployed
+    worker on the previous build never breaks. The xmarket artifact
+    list is no longer published (retired sections removed entirely).
+    """
+    out = {"status": "unavailable", "baseline_comparator": None,
+           "incumbent": None}
     if not isinstance(report, dict):
         return out
     lineage = report.get("actual_learning")
@@ -529,8 +516,9 @@ def _model_artifacts(report: object, forecast_status: object,
         lab = lineage.get("lab") if isinstance(lineage.get("lab"), dict) else {}
         lab_status = lab.get("status")
         out["status"] = "recorded"
-        out["incumbent"] = {
-            "family": "prospective-logistic",
+        artifact = {
+            "family": "prospective-logistic-persistent-v3 — baseline "
+                      "(unqualified)",
             "model_version": version,
             "serving_status": ("serving" if forecast_status == "fresh"
                                else "unverified"),
@@ -558,21 +546,10 @@ def _model_artifacts(report: object, forecast_status: object,
             },
             "proves_improvement": False,
         }
-    for row in scope_rows if isinstance(scope_rows, list) else []:
-        if (isinstance(row, dict) and type(row.get("stored_artifacts")) is int
-                and row["stored_artifacts"] > 0):
-            out["xmarket"].append({
-                "asset": row["asset"], "horizon": row["horizon"],
-                "artifact_sha256_prefix": _sha_prefix(
-                    row.get("latest_artifact_sha256_prefix")),
-                "trained_through": _iso_timestamp(
-                    row.get("latest_trained_through")),
-                "latest_imported_at": _iso_timestamp(
-                    row.get("latest_imported_at")),
-                "stored_artifacts": row["stored_artifacts"],
-            })
-    out["xmarket"] = sorted(out["xmarket"],
-                            key=lambda r: (r["asset"], r["horizon"]))
+        out["baseline_comparator"] = artifact
+        # Deprecated alias for one release (worker version skew): the
+        # same object under the old key, removed in the next release.
+        out["incumbent"] = artifact
     return out
 
 
@@ -705,21 +682,77 @@ def _xmarket_watchdog(value: object) -> dict:
     return out
 
 
+def _perp_contexts_summary(value: object) -> dict:
+    """Bounded per-venue perp-context census; counts and stamps only."""
+    out = {"status": "unavailable", "venues": []}
+    if not isinstance(value, dict):
+        return out
+    if value.get("status") in ("recorded", "no_records",
+                               "not_initialized", "read_unavailable"):
+        out["status"] = value["status"]
+    rows = value.get("venues")
+    if isinstance(rows, list):
+        for row in rows[:12]:
+            if not isinstance(row, dict):
+                continue
+            venue = row.get("venue")
+            if (not isinstance(venue, str)
+                    or re.fullmatch(r"[a-z0-9_-]{2,28}", venue) is None):
+                continue
+            out["venues"].append({
+                "venue": venue,
+                "rows_24h": _nonnegative(row.get("rows_24h")),
+                "contracts": _nonnegative(row.get("contracts")),
+                "latest_observed_at": _iso_timestamp(
+                    row.get("latest_observed_at")),
+            })
+    return out
+
+
+def _venue_streams_summary(value: object) -> dict:
+    """Bounded per-venue candle-stream census.
+
+    Deliberately NO venue allowlist (board spec B4b): any venue the
+    host reports is published, so a venue added bot-side — binance and
+    bybit arrived via the geo relays — can never be silently dropped
+    publisher-side again.
+    """
+    out = {"status": "unavailable", "venues": []}
+    if not isinstance(value, dict):
+        return out
+    if value.get("status") in ("recorded", "no_records",
+                               "not_initialized", "read_unavailable"):
+        out["status"] = value["status"]
+    rows = value.get("venues")
+    if isinstance(rows, list):
+        for row in rows[:24]:
+            if not isinstance(row, dict):
+                continue
+            venue = row.get("venue")
+            if (not isinstance(venue, str)
+                    or re.fullmatch(r"[a-z0-9_-]{2,28}", venue) is None):
+                continue
+            out["venues"].append({
+                "venue": venue,
+                "streams": _nonnegative(row.get("streams")),
+                "candles_24h": _nonnegative(row.get("candles_24h")),
+                "latest_observed_at": _iso_timestamp(
+                    row.get("latest_observed_at")),
+            })
+    return out
+
+
 def summarize_host(report: dict | None) -> tuple[dict, dict]:
     """Only persisted, bounded host aggregates, with unknown distinct from 0."""
     host = {
         "status": "unavailable", "forecast_status": "read_unavailable",
         "learning_status": "read_unavailable", "forecast_issued": None,
-        "learning_settled": None, "xmarket_fresh_inputs": None,
-        "xmarket_expected_inputs": None, "xmarket_shadow_rows": None,
-        "xmarket_imported_scopes": None,
-        "xmarket_stage": "read_unavailable", "xmarket_exports": None,
-        "xmarket_scope_progress": None,
+        "learning_settled": None,
         "model_artifacts": _model_artifacts(None, None, None),
         "research_loop": _research_loop(None),
         "paper_proof": _paper_proof(None),
-        "xmarket_quotes": _xmarket_quotes(None),
-        "xmarket_watchdog": _xmarket_watchdog(None),
+        "perp_contexts": _perp_contexts_summary(None),
+        "venue_streams": _venue_streams_summary(None),
         "kucoin_gap_recovery": {
             "status": "unavailable", "assets_observed": None,
             "queued_exact_gaps_14d": None, "due_exact_gaps_14d": None,
@@ -778,20 +811,9 @@ def summarize_host(report: dict | None) -> tuple[dict, dict]:
     host["forecast_issued"] = _nonnegative(forecast.get("issued"))
     host["learning_settled"] = _nonnegative(learning.get("settled"))
 
-    xmarket = report.get("xmarket")
-    if isinstance(xmarket, dict) and xmarket.get("status") in XMARKET_STAGES:
-        host["xmarket_stage"] = xmarket["status"]
-        host["xmarket_exports"] = _export_summary(xmarket.get("export_coverage"))
-        host["xmarket_scope_progress"] = _xmarket_scope_progress(
-            xmarket.get("scope_progress"))
-    if isinstance(xmarket, dict) and xmarket.get("status") != "read_unavailable":
-        cov = xmarket.get("source_coverage")
-        if isinstance(cov, dict):
-            host["xmarket_fresh_inputs"] = _nonnegative(cov.get("fresh_scopes"))
-            host["xmarket_expected_inputs"] = _nonnegative(cov.get("expected_scopes"))
-        host["xmarket_shadow_rows"] = _nonnegative(xmarket.get("shadow_rows_24h"))
-        if isinstance(xmarket.get("imported_scopes"), list):
-            host["xmarket_imported_scopes"] = len(xmarket["imported_scopes"])
+    # The host report still carries its xmarket section; it is no
+    # longer published (operator decision 2026-12-01: retired sections
+    # are removed from the board entirely, display-only).
 
     # Only safe, bounded aggregate recovery counts leave the private host.
     # A gap queued or attempted is not proof that KuCoin returned the candle.
@@ -917,13 +939,13 @@ def summarize_host(report: dict | None) -> tuple[dict, dict]:
         report.get("recent_forward_calls")
     )
     host["model_artifacts"] = _model_artifacts(
-        report, host["forecast_status"], host["xmarket_scope_progress"])
+        report, host["forecast_status"], None)
     host["research_loop"] = _research_loop(report.get("research_loop"))
     host["paper_proof"] = _paper_proof(report.get("forward_proof"))
-    host["xmarket_quotes"] = _xmarket_quotes(
-        report.get("xmarket_quote_progress"))
-    host["xmarket_watchdog"] = _xmarket_watchdog(
-        report.get("xmarket_watchdog"))
+    host["perp_contexts"] = _perp_contexts_summary(
+        report.get("perp_contexts"))
+    host["venue_streams"] = _venue_streams_summary(
+        report.get("venue_streams"))
     lineage = report.get("actual_learning")
     if isinstance(lineage, dict) and lineage.get("status") not in (
         "read_unavailable", "unavailable", None

@@ -82,6 +82,14 @@ def _candidate_summary(name: str, row: dict, *, selected: bool) -> dict:
         "name": name, "valid": True, "targets": targets, "days": days,
         "eligible_quotes": eligible, "closed_quotes": closed,
         "quote_coverage": coverage, "trades": trades, "gain": gain,
+        # Step 4.5: the market/champion headline gains ride alongside the
+        # legacy gain (which the checks above still read — the gate's own
+        # saved verdicts are never reinterpreted here). Absent on evidence
+        # written before Step 4.5, and None where the reference does not
+        # exist for the slot.
+        "market_gain": _finite(row.get("market_gain")),
+        "champion_gain": _finite(row.get("champion_gain")),
+        "champion_family": row.get("champion_family"),
         "calibrated": calibrated, "invalid_rows": invalid,
         "severe_ok": severe_ok, "conservative_ok": conservative_ok,
         "missing_quote_windows": missing,

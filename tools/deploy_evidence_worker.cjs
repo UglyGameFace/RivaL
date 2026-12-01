@@ -35,7 +35,16 @@ const EXPECTED = Object.freeze({
     // dashboard secret deploy (2026-11-18) until uploadBindings() below
     // translated it to an inherit directive.
     optionalBindings: [
-      { type: 'secret_text', name: 'ALERT_WEBHOOK_URL' }
+      { type: 'secret_text', name: 'ALERT_WEBHOOK_URL' },
+      // Live stream relay (LIVE-RELAY-SPEC.md): a cross-script Durable
+      // Object binding to the collector's BoardLiveDO so the board can
+      // subscribe browsers and serve /live-state. Optional: the board
+      // renders exactly as today until the binding exists, and the
+      // upload itself creates it (planUpload appends it like the
+      // collector's own DO binding; script_name names the owning
+      // script, which is what makes the binding cross-script).
+      { type: 'durable_object_namespace', name: 'BOARD_LIVE',
+        class_name: 'BoardLiveDO', script_name: 'rival-evidence-collector' }
     ]
   },
   collector: {
@@ -55,6 +64,17 @@ const EXPECTED = Object.freeze({
     optionalBindings: [
       { type: 'durable_object_namespace', name: 'ALERT_THROTTLE',
         class_name: 'AlertThrottleDO' },
+      // Live stream relay (LIVE-RELAY-SPEC.md): the BoardLiveDO holding
+      // (receipt base + streamed deltas), plus the HMAC secret the bot
+      // signs stream batches with. The secret is provisioned once by
+      // the operator as a Worker Secret; deploys preserve it once set
+      // and never require it — without it /stream/ingest answers 503
+      // and the stream stays dark. The previous-secret twin exists only
+      // for the 24 h rotation window and is equally optional.
+      { type: 'durable_object_namespace', name: 'BOARD_LIVE',
+        class_name: 'BoardLiveDO' },
+      { type: 'secret_text', name: 'RIVAL_STREAM_HMAC_SECRET' },
+      { type: 'secret_text', name: 'RIVAL_STREAM_HMAC_SECRET_PREVIOUS' },
       // The D1 database for the KV migration (2026-11-22): created by
       // the account owner in the dashboard and bound as EVIDENCE_DB.
       // Optional in this contract because the collector works with or
@@ -143,7 +163,16 @@ function planUpload(settingsBindings, target) {
   // did. Every other binding passes through uploadBindings unchanged.
   const bindings = uploadBindings(settingsBindings).map(binding => {
     if (binding && binding.type === 'durable_object_namespace') {
-      return { type: binding.type, name: binding.name, class_name: binding.class_name };
+      // script_name is preserved when present: it is the one assigned
+      // field that is load-bearing, because it names the script that
+      // owns the class. Dropping it from a cross-script binding (the
+      // board's BOARD_LIVE) would silently rebind the name to a class
+      // in the uploading script itself.
+      const declared = { type: binding.type, name: binding.name, class_name: binding.class_name };
+      if (typeof binding.script_name === 'string' && binding.script_name) {
+        declared.script_name = binding.script_name;
+      }
+      return declared;
     }
     if (binding && binding.type === 'd1') {
       // Same treatment as the Durable Object above: the settings API
@@ -158,8 +187,14 @@ function planUpload(settingsBindings, target) {
   for (const spec of target.optionalBindings || []) {
     if (spec.type !== 'durable_object_namespace') continue;
     if (!bindings.some(binding => bindingKey(binding) === bindingKey(spec))) {
-      bindings.push({ type: spec.type, name: spec.name, class_name: spec.class_name });
-      newClasses.push(spec.class_name);
+      const appended = { type: spec.type, name: spec.name, class_name: spec.class_name };
+      if (typeof spec.script_name === 'string' && spec.script_name) {
+        appended.script_name = spec.script_name;
+      }
+      bindings.push(appended);
+      // A cross-script binding creates no class in the uploading
+      // script, so it must not join this script's class migration.
+      if (!appended.script_name) newClasses.push(spec.class_name);
     }
   }
   return {
@@ -174,6 +209,8 @@ function checkSource(source, target) {
     assert.ok(source.includes('export default {'), 'Collector module entrypoint missing');
     assert.ok(source.includes('export class AlertThrottleDO'),
       'Collector alert-throttle Durable Object class missing');
+    assert.ok(source.includes('export class BoardLiveDO'),
+      'Collector board-live Durable Object class missing');
     assert.ok(source.includes("'schedule','workflow_dispatch','push','workflow_run'"),
       'Collector would reject trusted release-triggered signed receipts');
   } else {

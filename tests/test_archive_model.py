@@ -431,20 +431,23 @@ def test_dry_run_cli_writes_model_and_report(tmp_path):
     assert validate(doc)["family"] == "archive_v1"
 
 
-def test_workflow_yaml_is_weekly_manual_and_date_locked_fallback_only():
+def test_workflow_yaml_is_weekly_manual_and_plain_guard_only():
     # No PyYAML in the research venv: check the workflow text directly.
     text = (
         Path(__file__).resolve().parents[1] / ".github/workflows/archive-model-training.yml"
     ).read_text()
     assert 'schedule:\n    - cron: "30 7 * * 0"' in text
     assert "workflow_dispatch:" in text
-    # Only the first main transition out of #585 can train from the four
-    # exact restored-source receipts; arbitrary pushes must remain inert.
+    # Pushes never train (FACTORY-SPEC step 4): the push trigger exists
+    # only so the guard can inertly observe workflow/source edits.
     assert ('  push:\n    branches: [main]\n    paths:\n'
             '      - ".github/workflows/archive-model-training.yml"') in text
     assert '17 15 13 11 *' not in text
-    assert '"$EVENT_NAME" == "push" && ( "$PUSH_BEFORE" != "b76731e787fe1a7dad5f222b7a934bca82a20121"' in text
-    assert 'python tools/verify_xmarket_training_gate.py' in text
+    # The expired Nov-2026 one-time transition gates are gone: no pinned
+    # source run, no exact-base push SHA, no source-proof step.
+    assert "b76731e787fe1a7dad5f222b7a934bca82a20121" not in text
+    assert 'python tools/verify_xmarket_training_gate.py' not in text
+    assert 'SOURCE_RUN: "43641543527"' not in text
     assert "runs-on: ubuntu-latest" in text
     assert "timeout-minutes: 240" in text
     assert "cancel-in-progress: false" in text

@@ -177,13 +177,189 @@ async def train_weekly_archive(frames: dict, *, training: dict, census: dict,
                                     for f in traceback.extract_tb(exc.__traceback__)[-8:]]}
             report = {**report, "census": census, "training_status": status,
                       "asset": asset, "horizon_minutes": horizon, "family": module.FAMILY}
+            # Trial ledger (FACTORY-SPEC §3.6): every fit outcome --
+            # passed, rejected, blocked, or error -- appends one row so
+            # a winner's denominator is always on the record.
+            try:
+                from parlay_bot.research.factory_trials import record_trial
+
+                record_trial(
+                    out / "factory-trials.jsonl",
+                    method_id=module.FAMILY, family=module.FAMILY,
+                    asset=asset, horizon=horizon,
+                    run_id=str(training.get("run_id")
+                               or f"weekly-{asset}-{horizon}-{through}"),
+                    outcome=status if status in ("passed", "rejected", "blocked") else "error",
+                    gate_failures=report.get("gate_failures", ()))
+            except Exception:  # noqa: BLE001 - a ledger failure fails the run, not silently
+                errors = True
+                print(f"trial ledger write failed for {module.FAMILY} {asset} {horizon}m")
             await _save(drive if model is None else None,
                         out / f"{prefix}-{asset}-{horizon}m-report.json", report, kind="report")
             if model is not None:
                 await _save(drive, out / f"{prefix}-{asset}-{horizon}m-model.json", model,
                             kind="model")
             print(f"{prefix} {asset} {horizon}m: {status}")
+        # Factory sweep (FACTORY-SPEC step 4): fit every active
+        # registry variant for this (asset, horizon) lane with the same
+        # per-variant failure isolation as the ordinary families.
+        try:
+            from parlay_bot.research.factory import load_registry
+
+            registry = load_registry()
+        except Exception:  # noqa: BLE001 - a broken registry fails the run loudly
+            errors = True
+            registry = None
+            print("factory registry failed to load; sweep skipped")
+        if registry is not None:
+            await _sweep_factory(
+                registry, common=common, training=training, census=census,
+                out=out, drive=drive, asset=asset, horizon=horizon,
+                run_id=str(training.get("run_id")
+                           or f"weekly-{asset}-{horizon}-{through}"))
+            # Automatic retirement pass (step 8) runs on the same
+            # ledger this run just wrote.
+            try:
+                run_retirement_pass(out)
+            except Exception:  # noqa: BLE001 - retirement never gates training
+                print("factory retirement pass failed; see run record")
     finally:
         if drive is not None:
             await drive.aclose()
     return 1 if errors else 0
+
+
+def run_retirement_pass(out: Path, *, registry_path: Path | None = None) -> dict:
+    """Automatic retirement pass (FACTORY-SPEC step 8).
+
+    Reads this run's trial ledger plus the shadow stats file the import
+    side drops beside it (``factory-shadow-stats.json``: family ->
+    {shadow_days, settled_windows, paired_gain}), decides retirements
+    under factory.retirement_decision, and writes the record:
+    ``factory-retirements.json`` (family -> reason) plus a proposed
+    registry with the statuses flipped. The proposed registry lands by
+    PR like every registry change; a retired family stops being fit as
+    soon as the registry on main carries the status, and the bot-side
+    enrollment refuses retired families immediately.
+    """
+    import json as _json
+
+    from parlay_bot.research.factory import (
+        apply_retirement,
+        load_registry,
+        retirement_decision,
+    )
+    from parlay_bot.research.factory_trials import read_trials
+
+    registry = load_registry(registry_path)
+    trials = read_trials(out / "factory-trials.jsonl")
+    outcomes: dict[str, list[str]] = {}
+    for row in trials:
+        outcomes.setdefault(str(row["family"]), []).append(str(row["outcome"]))
+    stats_path = out / "factory-shadow-stats.json"
+    shadow = _json.loads(stats_path.read_text()) if stats_path.exists() else {}
+    decisions: dict[str, str] = {}
+    for entry in registry.entries:
+        if not entry.active:
+            continue
+        family_stats = shadow.get(entry.family, {})
+        reason = retirement_decision(
+            outcomes.get(entry.family, ()),
+            shadow_days=int(family_stats.get("shadow_days", 0)),
+            settled_windows=int(family_stats.get("settled_windows", 0)),
+            paired_gain=family_stats.get("paired_gain"))
+        if reason is not None:
+            decisions[entry.family] = reason
+    (out / "factory-retirements.json").write_text(
+        _json.dumps(decisions, indent=2, sort_keys=True) + "\n")
+    if decisions:
+        text = (registry_path or Path(__file__).with_name("factory_registry.yaml")).read_text()
+        for family, reason in decisions.items():
+            text = apply_retirement(text, family, reason)
+        (out / "factory_registry.proposed.yaml").write_text(text)
+    return decisions
+
+
+def _exclude_holdout(frames: dict) -> dict:
+    """Drop every sequestered holdout row from variant training frames.
+
+    Factory variants never train or validate on the locked holdout
+    (FACTORY-SPEC §3.6): the rows are removed before fitting and the
+    artifact provenance is stamped ``holdout_excluded`` so enrollment
+    can verify the discipline was applied.
+    """
+    from parlay_bot.research.factory_holdout import load_manifest
+
+    manifest = load_manifest()
+    bounded = {}
+    for key, (candles, features) in frames.items():
+        keep_c, keep_f = candles, features
+        for window in manifest.windows:
+            mask_c = (keep_c.index >= window.start) & (keep_c.index <= window.end)
+            keep_c = keep_c.loc[~mask_c]
+            mask_f = (keep_f.index >= window.start) & (keep_f.index <= window.end)
+            keep_f = keep_f.loc[~mask_f]
+        bounded[key] = (keep_c, keep_f)
+    return bounded
+
+
+async def _sweep_factory(registry, *, common: dict, training: dict, census: dict,
+                         out: Path, drive, asset: str, horizon: int,
+                         run_id: str) -> None:
+    """Fit the registry variants for one (asset, horizon) lane."""
+    from parlay_bot.research.factory_trials import record_trial
+
+    variant_frames = None
+    for entry in registry.active_entries():
+        def _record(outcome: str, gate_failures=(), _entry=entry) -> None:
+            record_trial(out / "factory-trials.jsonl",
+                         method_id=_entry.method_id, family=_entry.family,
+                         asset=asset, horizon=horizon, run_id=run_id,
+                         outcome=outcome, gate_failures=gate_failures)
+
+        if entry.label == "daily_cross_section":
+            # Data-readiness gate (§3.4): until the census section
+            # reports >= 28 context days on >= 3 venues, the daily
+            # track logs its skip reason and fits nothing.
+            section = (census or {}).get("perp_context") or {}
+            if section.get("daily_track_ready") is not True:
+                _record("blocked", ["daily_track: insufficient_context_history"])
+                print(f"{entry.family} {asset}: blocked "
+                      "(daily_track: insufficient_context_history)")
+            else:
+                _record("blocked", ["daily_track: cross-sectional fit requires the all-asset daily job"])
+                print(f"{entry.family} {asset}: blocked "
+                      "(daily_track: awaiting all-asset daily job)")
+            continue
+        if asset not in entry.assets or horizon not in entry.horizons:
+            continue
+        try:
+            if variant_frames is None:
+                variant_frames = _exclude_holdout(common)
+            report, model, status = _fit(
+                archive_training, variant_frames, training,
+                groups_off=entry.v1_groups_off())
+        except Exception as exc:  # noqa: BLE001 - isolate the variant, keep peers
+            status, model = "error", None
+            report = {"gates_passed": False,
+                      "gate_failures": [f"training_exception:{type(exc).__name__}"]}
+        stamp = {"method_id": entry.method_id, "family": entry.family}
+        report = {**report, "training_status": status, "asset": asset,
+                  "horizon_minutes": horizon, "family": entry.family,
+                  "factory": stamp}
+        if model is not None:
+            provenance = dict(model.get("provenance") or {})
+            provenance["holdout_excluded"] = True
+            provenance["training_window"] = {
+                "start": str(training.get("train_start") or training.get("train_end")),
+                "end": str(training.get("train_end")),
+            }
+            model = {**model, "provenance": provenance, "factory": stamp}
+            await _save(drive, out / f"{entry.family}-{asset}-{horizon}m-model.json",
+                        model, kind="model")
+        await _save(drive if model is None else None,
+                    out / f"{entry.family}-{asset}-{horizon}m-report.json",
+                    report, kind="report")
+        _record(status if status in ("passed", "rejected", "blocked") else "error",
+                report.get("gate_failures", ()))
+        print(f"{entry.family} {asset} {horizon}m: {status}")

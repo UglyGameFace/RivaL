@@ -375,7 +375,13 @@ class StockLearner:
     # tables with explicit retention, and read at issuance.
 
     async def capture_reference(self, client, *, day: date) -> dict:
-        """Fetch + store daily bars (3mo) and 30d earnings dates."""
+        """Fetch daily bars (3mo), 30d earnings dates, and iv30.
+
+        Network-only in this coroutine; every store write happens
+        in ``_store_reference`` on a worker thread (the repo's
+        no-sync-DB-in-coroutines rule).
+        """
+        import asyncio
         from datetime import timedelta
         from urllib.parse import quote
 
@@ -387,7 +393,7 @@ class StockLearner:
         )
 
         self.initialize()
-        receipt: dict = {"bars": 0, "earnings": 0}
+        bars_by_symbol: dict[str, list] = {}
         symbols = [symbol for _label, symbol in YAHOO_UNDERLYINGS]
         for symbol in symbols:
             bars: list[tuple[date, float]] = []
@@ -425,15 +431,7 @@ class StockLearner:
                 if bars:
                     break
             if bars:
-                with self._lock, self.store.connect() as conn:
-                    for bar_day, close in bars:
-                        conn.execute(
-                            "INSERT INTO rival_stock_daily_bars"
-                            " (underlying, day, close, source) VALUES"
-                            " (?, ?, ?, 'yahoo_chart') ON CONFLICT"
-                            " DO NOTHING",
-                            (symbol, bar_day.isoformat(), close))
-                receipt["bars"] += len(bars)
+                bars_by_symbol[symbol] = bars
         names: set[str] = set()
         for offset in range(31):
             target = day + timedelta(days=offset)
@@ -457,22 +455,13 @@ class StockLearner:
                     symbol = str(row.get("symbol") or "").upper()
                     if symbol in SINGLE_NAMES:
                         names.add((symbol, target.isoformat()))
-        if names:
-            stamp = _iso(datetime.now(UTC))
-            with self._lock, self.store.connect() as conn:
-                for symbol, when in names:
-                    conn.execute(
-                        "INSERT INTO rival_stock_earnings_dates"
-                        " (underlying, earnings_date, fetched_at)"
-                        " VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-                        (symbol, when, stamp))
-            receipt["earnings"] = len(names)
+        # (names are stored by _store_reference below)
         # Implied vol: Cboe delayed quotes iv30, one tiny request
         # per underlying (probe-verified keyless 2026-12-01; the
         # direct cdn-api host + Referer header is the working
         # pattern). A failure leaves no row and the feature stays
         # neutral -- never fabricated.
-        receipt["iv"] = 0
+        iv_rows: dict[str, float] = {}
         for underlying, cboe_symbol in CBOE_IV_SYMBOL.items():
             try:
                 response = await client.get(
@@ -491,22 +480,50 @@ class StockLearner:
                 payload, dict) else None
             iv30 = data.get("iv30") if isinstance(data, dict) else None
             if isinstance(iv30, (int, float)) and iv30 > 0:
-                with self._lock, self.store.connect() as conn:
-                    conn.execute(
-                        "INSERT INTO rival_stock_iv_snapshots"
-                        " (underlying, day, captured_at, iv30, source)"
-                        " VALUES (?, ?, ?, ?, 'cboe_delayed_quotes')"
-                        " ON CONFLICT DO NOTHING",
-                        (underlying, day.isoformat(),
-                         _iso(datetime.now(UTC)), float(iv30)))
-                receipt["iv"] += 1
-        # Retention: daily bars are the vol history -- 400 days is
-        # ~14 symbols x 400 rows, trivially small, and bounds the
-        # table. Earnings dates only matter near-term; IV rows are
-        # one per underlying per day, kept on the same 400d bound.
-        cutoff_bars = (day - timedelta(days=400)).isoformat()
-        cutoff_earn = (day - timedelta(days=7)).isoformat()
+                iv_rows[underlying] = float(iv30)
+        return await asyncio.to_thread(
+            self._store_reference, day, bars_by_symbol, names, iv_rows)
+
+    def _store_reference(self, day: date, bars_by_symbol: dict,
+                         earnings: set, iv_rows: dict) -> dict:
+        """All capture writes + retention, on a worker thread."""
+        from datetime import timedelta
+
+        self.initialize()
+        receipt = {"bars": 0, "earnings": 0, "iv": 0}
+        stamp = _iso(datetime.now(UTC))
         with self._lock, self.store.connect() as conn:
+            for symbol, bars in bars_by_symbol.items():
+                for bar_day, close in bars:
+                    conn.execute(
+                        "INSERT INTO rival_stock_daily_bars"
+                        " (underlying, day, close, source) VALUES"
+                        " (?, ?, ?, 'yahoo_chart') ON CONFLICT"
+                        " DO NOTHING",
+                        (symbol, bar_day.isoformat(), close))
+                receipt["bars"] += len(bars)
+            for symbol, when in earnings:
+                conn.execute(
+                    "INSERT INTO rival_stock_earnings_dates"
+                    " (underlying, earnings_date, fetched_at)"
+                    " VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+                    (symbol, when, stamp))
+            receipt["earnings"] = len(earnings)
+            for underlying, iv30 in iv_rows.items():
+                conn.execute(
+                    "INSERT INTO rival_stock_iv_snapshots"
+                    " (underlying, day, captured_at, iv30, source)"
+                    " VALUES (?, ?, ?, ?, 'cboe_delayed_quotes')"
+                    " ON CONFLICT DO NOTHING",
+                    (underlying, day.isoformat(), stamp, iv30))
+            receipt["iv"] = len(iv_rows)
+            # Retention: daily bars are the vol history -- 400 days
+            # is ~14 symbols x 400 rows, trivially small, and
+            # bounds the table. Earnings dates only matter
+            # near-term; IV rows are one per underlying per day,
+            # kept on the same 400d bound.
+            cutoff_bars = (day - timedelta(days=400)).isoformat()
+            cutoff_earn = (day - timedelta(days=7)).isoformat()
             conn.execute(
                 "DELETE FROM rival_stock_daily_bars WHERE day<?",
                 (cutoff_bars,))
@@ -575,9 +592,15 @@ class StockLearner:
 
     async def issue_shadow(self, *, now: datetime,
                            window_label: str) -> dict:
-        """Issue learner shadow calls mirroring one baseline window."""
+        """Async entry: all store work runs on a worker thread."""
         import asyncio
 
+        return await asyncio.to_thread(
+            self._issue_shadow_sync, now, window_label)
+
+    def _issue_shadow_sync(self, now: datetime,
+                           window_label: str) -> dict:
+        """Issue learner shadow calls mirroring one baseline window."""
         self.initialize()
         receipt: dict = {"issued": 0, "skipped": {}}
         with self.store.connect() as conn:
@@ -585,10 +608,9 @@ class StockLearner:
                 receipt["disabled"] = True
                 return receipt
         day = now.astimezone(ET).date()
-        baselines = await asyncio.to_thread(self._baseline_calls,
-                                            window_label)
-        vix_path = await asyncio.to_thread(self._day_path, "^VIX", day)
-        spy_path = await asyncio.to_thread(self._day_path, "SPY", day)
+        baselines = self._baseline_calls(window_label)
+        vix_path = self._day_path("^VIX", day)
+        spy_path = self._day_path("SPY", day)
         spy_intraday = None
         if spy_path["first"]:
             spy_level = spy_path["last"] or spy_path["first"]
@@ -608,15 +630,12 @@ class StockLearner:
                 skip("fallback_reference_excluded")
                 continue
             symbol = base_features.get("yahoo_symbol") or base["underlying"]
-            path = await asyncio.to_thread(self._day_path, symbol, day)
-            yes_bid, yes_ask = await asyncio.to_thread(
-                self._book_at, market_key, now)
-            vol_ratio = await asyncio.to_thread(
-                self._vol_ratio, symbol, day)
-            earnings_days = await asyncio.to_thread(
-                self._earnings_days, base["underlying"], day)
-            iv_premium = await asyncio.to_thread(
-                self._iv_premium, base["underlying"], day,
+            path = self._day_path(symbol, day)
+            yes_bid, yes_ask = self._book_at(market_key, now)
+            vol_ratio = self._vol_ratio(symbol, day)
+            earnings_days = self._earnings_days(base["underlying"], day)
+            iv_premium = self._iv_premium(
+                base["underlying"], day,
                 float(base_features["sigma_daily"]))
             features = build_features(
                 market_yes=float(base["market_yes_at_issue"]),

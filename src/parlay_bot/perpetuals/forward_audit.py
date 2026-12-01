@@ -34,6 +34,7 @@ from parlay_bot.perpetuals.flow_challenger_v3 import FlowChallengerV3
 from parlay_bot.perpetuals.fusion import utc
 from parlay_bot.perpetuals.gbm_model import GbmModelSet, gbm_calls
 from parlay_bot.perpetuals.historical_challengers import HistoricalChallengers
+from parlay_bot.perpetuals.issuance_context import issuance_context
 from parlay_bot.perpetuals.liquidity_challenger_v1 import LiquidityChallengerV1
 from parlay_bot.perpetuals.market_store import PerpetualMarketStore
 from parlay_bot.perpetuals.markets import ASSETS, asset_for_contract
@@ -1804,12 +1805,22 @@ class ForwardAccuracyMonitor:
                     # fixed at issuance: do it before the transaction opens.
                     # Skipped entirely while competition issuance is off.
                     shadow_prepared = None
+                    shadow_context = None
                     if ISSUE_COMPETITION_CHALLENGERS:
                         try:
                             shadow_prepared = ShadowModelCompetition.prepare(
                                 samples, features, now=stamp, stopped=stream_stops or frozenset())
                         except Exception:  # noqa: BLE001 - optional challenger
                             shadow_prepared = None  # issue() recomputes and isolates it
+                        try:
+                            # Market-state snapshot for this issuance,
+                            # computed from the candles already read for
+                            # the cycle (perp gap fill A1-A6). Pure CPU on
+                            # fixed inputs, before the transaction opens.
+                            shadow_context = issuance_context(
+                                candles, horizon_minutes=horizon)
+                        except Exception:  # noqa: BLE001 - optional context
+                            shadow_context = None
                     # Path priors likewise: CPU work, before the transaction,
                     # with each reference bar's samples carried across cycles.
                     path_options = None
@@ -1911,6 +1922,7 @@ class ForwardAccuracyMonitor:
                                                 if ISSUE_POOLED_CHALLENGERS else ()),
                                         challengers=(*flow_calls, *archive_items, *factory_items, *gbm_items, *volcal_items, *xmarket_items, *regime_items, *wild_items, *regime2_items, *regime_live_items, *regime_live_fast_items, *lab_items),
                                         prepared=shadow_prepared, stopped=stream_stops,
+                                        context=shadow_context,
                                     )
                             except Exception:  # noqa: BLE001 - optional challenger
                                 conn.execute("ROLLBACK TO SAVEPOINT rival_shadow_prediction")

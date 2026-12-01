@@ -192,6 +192,18 @@ class ShadowModelCompetition:
                 horizon_minutes INTEGER NOT NULL, reference_opened_at TEXT NOT NULL,
                 model_sha256 TEXT NOT NULL, diagnostics_json TEXT NOT NULL,
                 PRIMARY KEY(venue,contract,quote,horizon_minutes,reference_opened_at));
+            -- Issuance context snapshot (perp gap fill A1-A6): the market
+            -- state that produced one issuance -- vol state, swings, DC
+            -- leg state, trend slopes, regime -- computed by the caller
+            -- from candles in hand at issuance and stored once per
+            -- stream/horizon/reference (the diagnostics-table shape).
+            -- New rows only: issuances before this table existed have no
+            -- context row, forever -- no retrospective reconstruction.
+            CREATE TABLE IF NOT EXISTS rival_shadow_issuance_context (
+                venue TEXT NOT NULL, contract TEXT NOT NULL, quote TEXT NOT NULL,
+                horizon_minutes INTEGER NOT NULL, reference_opened_at TEXT NOT NULL,
+                context_json TEXT NOT NULL,
+                PRIMARY KEY(venue,contract,quote,horizon_minutes,reference_opened_at));
             CREATE INDEX IF NOT EXISTS idx_rival_model_shadow_unsettled
                 ON rival_model_shadow_forecasts (settled_at,target_opened_at);
             CREATE INDEX IF NOT EXISTS idx_rival_model_shadow_score
@@ -362,7 +374,7 @@ class ShadowModelCompetition:
               asset, horizon, reference_opened_at, target_opened_at, issued_at,
               incumbent_up, baseline_up, boosters=(), historical_candidates=(),
               pooled=(), challengers=(), prepared=None, stopped=None,
-              market_up=None):
+              market_up=None, context=None):
         """Call only inside the incumbent forecast's *successful* transaction.
 
         Pass ``prepared`` (from prepare(), same samples/features/now) to keep
@@ -374,6 +386,12 @@ class ShadowModelCompetition:
         Perp lanes have no traded Up/Down probability at issuance, so the
         default None (NULL) is the honest state there — never fabricate
         one. An invalid value degrades to NULL, never to a lost row.
+        Pass ``context`` (issuance_context.issuance_context) when the
+        caller computed the market-state snapshot for this issuance; it
+        lands once per stream/horizon/reference in
+        rival_shadow_issuance_context, inside its own savepoint, so a
+        malformed snapshot degrades to no context row — never to a lost
+        forecast row.
         """
         try:
             market_value = float(market_up) if market_up is not None else None
@@ -531,6 +549,27 @@ class ShadowModelCompetition:
                 tuple(value for row in batch for value in row),
             )
             saved += result.rowcount
+        if context is not None and saved:
+            # Fail-open, mirroring the early-stop lookup's savepoint
+            # discipline: the snapshot is descriptive state, so any
+            # failure here (bad payload, missing table on an old store)
+            # costs the context row only, never the forecasts above.
+            conn.execute("SAVEPOINT rival_issuance_context")
+            try:
+                payload = json.dumps(context, sort_keys=True, allow_nan=False)
+                conn.execute(
+                    """INSERT INTO rival_shadow_issuance_context
+                       (venue,contract,quote,horizon_minutes,reference_opened_at,context_json)
+                       VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+                    (venue, contract, quote, horizon,
+                     utc(reference_opened_at).isoformat(), payload),
+                )
+            except Exception:  # noqa: BLE001 - optional context capture
+                conn.execute("ROLLBACK TO SAVEPOINT rival_issuance_context")
+                _LOG.warning("RivaL issuance context unavailable; forecasts preserved",
+                             exc_info=True)
+            finally:
+                conn.execute("RELEASE SAVEPOINT rival_issuance_context")
         item = eligible_pooled.get("xmarket_v1")
         if item is not None and "xmarket_v1" in predictions:
             diag = json.dumps(item.get("diagnostics", {}), sort_keys=True, allow_nan=False)

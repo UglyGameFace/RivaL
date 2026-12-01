@@ -11,8 +11,7 @@ import json
 import pandas as pd
 import pytest
 
-from parlay_bot.research import factory_trials, training_outcomes, weekly_archive
-from parlay_bot.research import gbm_training
+from parlay_bot.research import factory_trials, gbm_training, training_outcomes, weekly_archive
 
 
 def _frames():
@@ -39,14 +38,18 @@ async def test_weekly_run_records_one_trial_per_fit_including_failures(tmp_path,
     assert result == 1  # the failing family fails the run, peers still finish
 
     rows = factory_trials.read_trials(out / "factory-trials.jsonl")
-    assert len(rows) == 4
-    by_family = {r["family"]: r for r in rows}
+    # One row per ordinary-family fit (the factory sweep adds its own
+    # variant rows in the same ledger since step 4).
+    ordinary = [r for r in rows if r["family"] in
+                ("archive_v1", "gbm_v1", "volcal_v1", "xmarket_v1")]
+    assert len(ordinary) == 4
+    by_family = {r["family"]: r for r in ordinary}
     assert by_family["gbm_v1"]["outcome"] == "error"
     assert by_family["archive_v1"]["outcome"] == "blocked"
-    assert all(r["asset"] == "BTC" and r["horizon_minutes"] == 5 for r in rows)
+    assert all(r["asset"] == "BTC" and r["horizon_minutes"] == 5 for r in ordinary)
 
     summary = training_outcomes.summarize(out, asset="BTC")
-    assert summary["factory_trials_total"] == 4
+    assert summary["factory_trials_total"] == len(rows)
     assert summary["factory_trials"]["gbm_v1"]["error"] == 1
     assert summary["factory_trials"]["archive_v1"]["blocked"] == 1
 

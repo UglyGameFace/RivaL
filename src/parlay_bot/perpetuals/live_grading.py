@@ -304,16 +304,23 @@ def _live_model_block(store, now: datetime) -> dict:
     }
 
 
-def _late_window_block(store, now: datetime) -> dict:
+def _late_window_block(store, now: datetime,
+                       windows: list[dict] | None = None) -> dict:
     """Interim state of the frozen late-window mechanics test.
 
     Shaped like the convergence block: floors as have/need pairs and
     the frozen legs as interim states. While accrual is open the
     block labels its numbers standing, not a verdict — the frozen
     evaluator (``late_window_evaluation``) is the only verdict source.
+
+    ``windows`` lets the caller share the fair-value loader's output:
+    the late-window test judges the identical window set, so a second
+    load is pure cost. When it is None (or the shared load failed),
+    the block loads for itself, exactly as before.
     """
-    report = late_window_evaluation.evaluate_late_window(
-        fair_value_evaluation.load_windows(store), now=now)
+    if windows is None:
+        windows = fair_value_evaluation.load_windows(store)
+    report = late_window_evaluation.evaluate_late_window(windows, now=now)
     standing = report["standing"]
     floors = report["floors"]
     mean_net = standing.get("mean_net")
@@ -380,9 +387,15 @@ def read_live_grading(store, now: datetime | None = None) -> dict:
     out: dict = {"schema": "rival-live-grading-v1",
                  "computed_at": clock.isoformat(), "tests": [],
                  "completed_tests": []}
+    # The fair-value windows are loaded once and shared with the
+    # late-window block below: both frozen evaluators judge the same
+    # window set, and the load is the receipt's dominant cost. A failed
+    # load leaves fv_windows None, so the late-window block still
+    # attempts its own load and degrades independently, as before.
+    fv_windows: list[dict] | None = None
     try:
-        fv = fair_value_evaluation.evaluate_fair_value(
-            fair_value_evaluation.load_windows(store), now=clock)
+        fv_windows = fair_value_evaluation.load_windows(store)
+        fv = fair_value_evaluation.evaluate_fair_value(fv_windows, now=clock)
         for venue in fair_value_evaluation.VENUES:
             block = _fair_value_block(venue, fv)
             # A test whose frozen evaluator has issued its verdict is
@@ -404,7 +417,7 @@ def read_live_grading(store, now: datetime | None = None) -> dict:
         out["tests"].append({"id": "convergence", "kind": "convergence",
                              "status": "read_unavailable"})
     try:
-        late = _late_window_block(store, clock)
+        late = _late_window_block(store, clock, windows=fv_windows)
         # Same rule as fair-value: a test whose frozen evaluator has
         # issued its verdict is finished, not in flight.
         if late["status"] == "EVALUATED" and late["verdict"] is not None:

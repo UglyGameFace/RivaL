@@ -237,3 +237,47 @@ def test_candidates_block_names_blockers(store):
     stopped = {c["id"]: c for c in block["stopped_candidates"]}
     assert stopped["gen-book-all"]["blocker"] is None
     assert stopped["gen-book-all"]["verdict"] == "KILL"
+
+
+def test_read_live_grading_loads_fair_value_windows_once(store, monkeypatch):
+    """The receipt reads live grading inside a 110s console budget:
+    the fair-value and late-window blocks judge the same window set,
+    so the fair-value loader must run once, not once per block."""
+    from parlay_bot.perpetuals import fair_value_evaluation
+
+    calls = []
+
+    def counting_load(store_):
+        calls.append(1)
+        return []
+
+    monkeypatch.setattr(
+        fair_value_evaluation, "load_windows", counting_load)
+    section = live_grading.read_live_grading(store, NOW)
+    assert len(calls) == 1
+    degraded = {(t.get("kind"), t.get("status")) for t in section["tests"]}
+    assert ("fair_value", "read_unavailable") not in degraded
+    assert ("late_window", "read_unavailable") not in degraded
+
+
+def test_read_live_grading_late_block_retries_a_failed_shared_load(
+        store, monkeypatch):
+    """Independent degradation is preserved: when the shared load
+    fails, the fair-value block degrades and the late-window block
+    still attempts its own load rather than inheriting the failure."""
+    from parlay_bot.perpetuals import fair_value_evaluation
+
+    calls = []
+
+    def flaky_load(store_):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("transient load failure")
+        return []
+
+    monkeypatch.setattr(fair_value_evaluation, "load_windows", flaky_load)
+    section = live_grading.read_live_grading(store, NOW)
+    assert len(calls) == 2
+    degraded = {(t.get("kind"), t.get("status")) for t in section["tests"]}
+    assert ("fair_value", "read_unavailable") in degraded
+    assert ("late_window", "read_unavailable") not in degraded

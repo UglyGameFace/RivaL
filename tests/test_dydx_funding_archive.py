@@ -51,7 +51,11 @@ def test_reject_forged_wrong_price_time_or_duplicate(rows):
 
 
 def test_chain_launch_and_future_restrictions():
-    for month in ("2021-01", "2023-10", "2026-11", "2023-13", "202311"):
+    # The future case is computed, not hardcoded: a literal future month
+    # becomes a valid completed month the day the calendar passes it
+    # (the previous literal broke on 2026-12-01).
+    future = (datetime.now(UTC).replace(day=1) + timedelta(days=32)).strftime("%Y-%m")
+    for month in ("2021-01", "2023-10", future, "2023-13", "202311"):
         with pytest.raises(HistoryImportError):
             month_bounds(month)
 

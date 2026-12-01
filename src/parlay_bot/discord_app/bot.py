@@ -92,6 +92,7 @@ from parlay_bot.perpetuals.okx_history_recovery import OkxHistoryRecovery
 from parlay_bot.perpetuals.options_surface import OptionsSurfaceRecorder
 from parlay_bot.perpetuals.paper_ledger import PaperLedger
 from parlay_bot.perpetuals.phemex_history_recovery import PhemexHistoryRecovery
+from parlay_bot.perpetuals.pmus_updown import PmusUpDownRecorder
 from parlay_bot.perpetuals.polybolt_twap import PolyBoltTWAP
 from parlay_bot.perpetuals.polymarket_research import PolymarketResearch
 from parlay_bot.perpetuals.pooled_model import PooledModelSet
@@ -110,7 +111,6 @@ from parlay_bot.perpetuals.stock_gate import StockGate
 from parlay_bot.perpetuals.stock_learner import StockLearner
 from parlay_bot.perpetuals.stock_outcomes import StockOutcomeSettler
 from parlay_bot.perpetuals.stock_thresholds import StockThresholdsRecorder
-from parlay_bot.perpetuals.pmus_updown import PmusUpDownRecorder
 from parlay_bot.perpetuals.stream_quotes import StreamingBookHub
 from parlay_bot.perpetuals.stream_shadow import SUPPORTED_VENUES, StreamShadowLedger
 from parlay_bot.perpetuals.threshold_markets import ThresholdMarketsRecorder

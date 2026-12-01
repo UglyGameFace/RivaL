@@ -212,5 +212,5 @@ def test_config_flags():
     settings = Settings()
     assert settings.rival_pmus_lane_enabled is True
     assert settings.rival_pmus_collection_seconds == 30
-    with pytest.raises(Exception):
+    with pytest.raises(ValueError):
         Settings(rival_pmus_collection_seconds=5)

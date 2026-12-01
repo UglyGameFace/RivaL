@@ -525,17 +525,70 @@ def _late_window_block(store, now: datetime,
     return block
 
 
+def _release_memory() -> None:
+    """Best-effort: hand freed heap pages back to the OS (never raises).
+
+    The receipt runs as a guest process inside the bot's container,
+    under the bot's one memory cap (measured 2026-12-01: the receipt
+    peaked at ~1,060 MB RSS while the bot sat near ~490 MB, and the
+    container total peaked at ~1,480 MB of the 1,794 MB cap). Freed
+    Python objects stay mapped in the C allocator until a trim, so
+    without an explicit release each phase of this section starts from
+    the previous phase's high-water floor and the phases' peaks stack
+    instead of taking turns. Same mechanism as the bot's
+    release_job_memory (PR #882): gc.collect plus glibc malloc_trim,
+    kept local so this module's import graph — and therefore the
+    receipt process's — is unchanged.
+    """
+    try:
+        import gc
+
+        gc.collect()
+    except Exception:  # noqa: BLE001 - a failed release changes nothing
+        _LOG.debug("live grading memory release: gc failed", exc_info=True)
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:  # noqa: BLE001 - non-glibc platforms simply skip it
+        _LOG.debug("live grading memory release: trim unavailable",
+                   exc_info=True)
+
+
 def read_live_grading(store, now: datetime | None = None) -> dict:
     """The full live-grading section; each block fails independently."""
     clock = (now or datetime.now(UTC)).astimezone(UTC)
     out: dict = {"schema": "rival-live-grading-v1",
                  "computed_at": clock.isoformat(), "tests": [],
                  "completed_tests": []}
+    # Container memory (measured 2026-12-01): this section is the
+    # receipt process's peak, and the receipt shares the bot's
+    # container cap. The convergence window set is therefore loaded,
+    # judged and RELEASED before the fair-value set exists, so the two
+    # window sets never coexist; the blocks are assembled into ``out``
+    # afterwards in the original order, so the published section is
+    # unchanged. Each block still fails independently to
+    # read_unavailable, exactly as before.
+    conv_block: dict
+    try:
+        conv_windows = convergence_evaluation.load_windows(store)
+        try:
+            conv = convergence_evaluation.evaluate_windows(
+                conv_windows, now=clock)
+            conv_block = _convergence_block(conv, clock)
+        finally:
+            del conv_windows
+            _release_memory()
+    except Exception:  # noqa: BLE001
+        conv_block = {"id": "convergence", "kind": "convergence",
+                      "status": "read_unavailable"}
     # The fair-value windows are loaded once and shared with the
     # late-window block below: both frozen evaluators judge the same
     # window set, and the load is the receipt's dominant cost. A failed
     # load leaves fv_windows None, so the late-window block still
     # attempts its own load and degrades independently, as before.
+    fv_tests: list[dict] = []
+    fv_completed: list[dict] = []
     fv_windows: list[dict] | None = None
     try:
         fv_windows = fair_value_evaluation.load_windows(store)
@@ -547,30 +600,34 @@ def read_live_grading(store, now: datetime | None = None) -> dict:
             # for the completed record, verdict intact (cleanup audit
             # B1 — fair-value reached EVALUATED/KILL on both venues).
             if block["status"] == "EVALUATED" and block["verdict"] is not None:
-                out["completed_tests"].append(block)
+                fv_completed.append(block)
             else:
-                out["tests"].append(block)
+                fv_tests.append(block)
     except Exception:  # noqa: BLE001 - one block must not sink the receipt
-        out["tests"].append({"id": "fair_value", "kind": "fair_value",
-                             "status": "read_unavailable"})
-    try:
-        conv = convergence_evaluation.evaluate_windows(
-            convergence_evaluation.load_windows(store), now=clock)
-        out["tests"].append(_convergence_block(conv, clock))
-    except Exception:  # noqa: BLE001
-        out["tests"].append({"id": "convergence", "kind": "convergence",
-                             "status": "read_unavailable"})
+        fv_tests.append({"id": "fair_value", "kind": "fair_value",
+                         "status": "read_unavailable"})
+    late_block: dict
+    late_completed = False
     try:
         late = _late_window_block(store, clock, windows=fv_windows)
         # Same rule as fair-value: a test whose frozen evaluator has
         # issued its verdict is finished, not in flight.
         if late["status"] == "EVALUATED" and late["verdict"] is not None:
-            out["completed_tests"].append(late)
-        else:
-            out["tests"].append(late)
+            late_completed = True
+        late_block = late
     except Exception:  # noqa: BLE001
-        out["tests"].append({"id": "late_window", "kind": "late_window",
-                             "status": "read_unavailable"})
+        late_block = {"id": "late_window", "kind": "late_window",
+                      "status": "read_unavailable"}
+    if fv_windows is not None:
+        del fv_windows
+        _release_memory()
+    out["tests"].extend(fv_tests)
+    out["completed_tests"].extend(fv_completed)
+    out["tests"].append(conv_block)
+    if late_completed:
+        out["completed_tests"].append(late_block)
+    else:
+        out["tests"].append(late_block)
     out["tests"].append({
         "id": "n3", "title": "N3 — post-determination band (PM crypto)",
         "kind": "n3", "venue": "polymarket", "status": "external_recorder",

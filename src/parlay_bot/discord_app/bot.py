@@ -276,6 +276,7 @@ class RivalDiscordClient(discord.Client):
         self._benefit_task: asyncio.Task[None] | None = None
         self._loop_watch_task: asyncio.Task[None] | None = None
         self._memory_task: asyncio.Task[None] | None = None
+        self._container_census_task: asyncio.Task[None] | None = None
         self._context_task: asyncio.Task[None] | None = None
         self._records_task: asyncio.Task[None] | None = None
         self._kalshi_updown_task: asyncio.Task[None] | None = None
@@ -1654,6 +1655,10 @@ class RivalDiscordClient(discord.Client):
         if self._memory_task is None:
             self._memory_task = self._spawn_worker(
                 self._memory_receipt_loop(), name="rival-memory-receipt",
+            )
+        if self._container_census_task is None:
+            self._container_census_task = self._spawn_worker(
+                self._container_census_loop(), name="rival-container-census",
             )
         if self._loop_watch_task is None:
             # First, so a stall during startup is attributed too.
@@ -4354,6 +4359,29 @@ class RivalDiscordClient(discord.Client):
                 _LOG.warning("RivaL memory receipt unavailable", exc_info=True)
             await asyncio.sleep(30 * 60)
 
+    async def _container_census_loop(self) -> None:
+        """Every minute, persist the whole container's memory picture.
+
+        The per-job census sees only this process; the evidence-board
+        receipt is a second heavyweight process under the same cap
+        (measured ~1,060 MB peak on 2026-12-01, against the bot's
+        ~490 MB at the same moment), so the cgroup sum — the number
+        the kernel actually kills on — is recorded here from the
+        first minute of the boot: even a boot-phase death leaves at
+        least one row behind.
+        """
+        from parlay_bot.discord_app.container_census import ContainerCensus
+
+        census = ContainerCensus(self.store)
+        while not self.is_closed():
+            try:
+                await asyncio.to_thread(census.sample)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - diagnostic only
+                _LOG.warning("RivaL container census unavailable", exc_info=True)
+            await asyncio.sleep(60)
+
     async def _after_startup_burst(self) -> None:
         """Hold optional bulk work until the post-restart burst has passed.
 
@@ -4459,7 +4487,7 @@ class RivalDiscordClient(discord.Client):
         "_archive_task", "_context_task",
         "_records_task", "_kalshi_updown_task",
         "_heartbeat_task", "_status_task", "_benefit_task",
-        "_loop_watch_task", "_memory_task",
+        "_loop_watch_task", "_memory_task", "_container_census_task",
     )
     _AUXILIARY_TASK_ATTRS = (
         '_database_diagnostic_task', '_regression_task', '_acceptance_log_task',

@@ -1012,14 +1012,30 @@ export class BoardLiveDO{
     const d=this.data;
     switch(event.type){
       case 'snapshot':{
+        // A snapshot is authoritative for every block it actually
+        // carries — but emitters are partial by design (the bot's
+        // streamer leads with counts and calls; the host-report reader
+        // carries only grading blocks, and a just-booted streamer has
+        // empty caches). An absent or empty block therefore means "no
+        // data from this emitter", never "the board's block is now
+        // empty": wiping receipt-seeded state on a partial snapshot
+        // would blank sections the base layer already proved.
         const s=event.state&&typeof event.state==='object'?event.state:{};
-        if('counts' in s)d.counts=s.counts;
-        if(Array.isArray(s.recent_calls))d.recent_calls=s.recent_calls.slice(0,STREAM_RECENT_MAX);
-        if(s.scopes&&typeof s.scopes==='object')d.scopes=Array.isArray(s.scopes)
-          ?Object.fromEntries(s.scopes.filter(x=>x&&(x.id||x.scope)).map(x=>[x.id||x.scope,x])):s.scopes;
-        if(s.live_grading&&typeof s.live_grading==='object')d.live_grading=s.live_grading;
-        if(s.promotions&&typeof s.promotions==='object')d.promotions=s.promotions;
-        if('contexts' in s)d.contexts=s.contexts;
+        if(s.counts&&typeof s.counts==='object')d.counts=s.counts;
+        if(Array.isArray(s.recent_calls)&&s.recent_calls.length)
+          d.recent_calls=s.recent_calls.slice(0,STREAM_RECENT_MAX);
+        if(s.scopes&&typeof s.scopes==='object'){
+          const list=Array.isArray(s.scopes)?s.scopes:Object.values(s.scopes);
+          if(list.length)d.scopes=Object.fromEntries(
+            list.filter(x=>x&&(x.id||x.scope)).map(x=>[x.id||x.scope,x]));
+        }
+        if(s.live_grading&&typeof s.live_grading==='object'
+            &&Object.keys(s.live_grading).length)
+          d.live_grading=s.live_grading;
+        if(s.promotions&&typeof s.promotions==='object'
+            &&Object.keys(s.promotions).length)
+          d.promotions=s.promotions;
+        if(s.contexts&&typeof s.contexts==='object')d.contexts=s.contexts;
         this.meta.need_resync=false;
         break;}
       case 'counts':

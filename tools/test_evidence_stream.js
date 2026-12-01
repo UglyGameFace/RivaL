@@ -178,6 +178,23 @@ async function main(){
   view=await state();
   assert.equal(view.counts.issued_total,200,'the newer epoch state is untouched');
 
+  // Partial snapshots never wipe blocks they do not carry: boot-2's
+  // snapshot above arrived with empty recent_calls/scopes (a just-booted
+  // emitter), and the graded call and scope from boot-1 must survive —
+  // the receipt base + earlier deltas are the floor, not a blank.
+  assert.ok(view.recent_calls.some(r=>r.call_id==='call-1'),
+    'a partial snapshot does not wipe earlier recent calls');
+  assert.ok(view.scopes.some(s=>s.id==='scope-a'),
+    'a partial snapshot does not wipe earlier scopes');
+  const partial=batch('boot-2',2,[
+    {id:'boot-2:2',type:'snapshot',state:{counts:{issued_total:201,settled_total:151,issued_24h:61,settled_24h:46}}},
+  ]);
+  await cx.worker.fetch(batchRequest(partial),env);
+  view=await state();
+  assert.equal(view.counts.issued_total,201,'a partial snapshot still applies its counts');
+  assert.ok(view.recent_calls.some(r=>r.call_id==='call-1'),
+    'a counts-only snapshot leaves recent calls intact');
+
   console.log('Evidence live stream apply, replay, gap, kill-threshold and restart regressions passed');
 }
 main().catch(error=>{console.error(error);process.exitCode=1});

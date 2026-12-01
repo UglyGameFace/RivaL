@@ -8,7 +8,11 @@ reports folder by the existing ``_save`` path) and are imported into
 the ``factory_trials`` table by the bot-side import helper below.
 
 A trial row is keyed by (method_id, family, asset, horizon, run_id,
-outcome, gate_failures). Recording never raises into the training loop:
+outcome, gate_failures). Rows also carry ``feature_digest`` when the
+fit's contract is known: a migrated run is a new variant, not a
+continuation, so a v1 trial and a v3 trial for the same family must
+never read as the same experiment. Rows written before the field
+existed simply lack it. Recording never raises into the training loop:
 a ledger write failure is reported in the row stream's place by the
 caller, never allowed to fail a fit.
 """
@@ -25,10 +29,11 @@ OUTCOMES = ("passed", "rejected", "blocked", "error")
 
 def trial_row(*, method_id: str, family: str, asset: str, horizon: int,
               run_id: str, outcome: str, gate_failures=(),
+              feature_digest: str | None = None,
               recorded_at: datetime | None = None) -> dict:
     if outcome not in OUTCOMES:
         raise ValueError(f"invalid trial outcome: {outcome!r}")
-    return {
+    row = {
         "method_id": str(method_id),
         "family": str(family),
         "asset": str(asset),
@@ -38,6 +43,9 @@ def trial_row(*, method_id: str, family: str, asset: str, horizon: int,
         "gate_failures": [str(g) for g in gate_failures],
         "recorded_at": (recorded_at or datetime.now(UTC)).isoformat(),
     }
+    if feature_digest is not None:
+        row["feature_digest"] = str(feature_digest)
+    return row
 
 
 def record_trial(path: Path, **fields) -> dict:

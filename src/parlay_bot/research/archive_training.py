@@ -43,15 +43,21 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from parlay_bot.perpetuals.pooled_features import ASSETS
+from parlay_bot.research import archive_features as _features_v1
 from parlay_bot.research.archive_features import (
-    FEATURE_CONTRACT,
-    FEATURE_DIGEST,
     FEATURE_SOURCES,
     FEATURES,
-    GROUPS,
-    MODEL_VERSION,
     frame_features,
 )
+
+# The v1 contract constants stay readable through this module
+# (sibling trainers and tests import them from here, e.g.
+# archive_training.MODEL_VERSION); a fit's own contract is resolved
+# per call by the contract helpers below.
+FEATURE_CONTRACT = _features_v1.FEATURE_CONTRACT
+FEATURE_DIGEST = _features_v1.FEATURE_DIGEST
+GROUPS = _features_v1.GROUPS
+MODEL_VERSION = _features_v1.MODEL_VERSION
 
 SCHEMA = "rival-archive-model-v1"
 FAMILY = "archive_v1"
@@ -72,6 +78,63 @@ LEARNING_RATE = 0.5
 L2 = 1e-4
 EPOCHS = 300
 _SHA64 = __import__("re").compile(r"[0-9a-f]{64}")
+
+# --- feature-contract plumbing -----------------------------------------
+# The trainer is contract-parameterized so factory variants can train
+# on a newer feature contract (v2/v3) while the archive_v1 serving
+# family stays pinned to the v1 contract (D14). A "contract" is a
+# feature module (archive_features / archive_features_v2 /
+# archive_features_v3) exposing FEATURES, GROUPS, FEATURE_CONTRACT and
+# FEATURE_DIGEST. MODEL_VERSION and FEATURE_SOURCES exist only on v1;
+# they fall back as below. ``contract=None`` always means the v1
+# module, and every default path below is bit-identical to the
+# pre-parameterization trainer.
+_CANDLE_SOURCE = ("archive 5m candles", "live Postgres perp_market_candles")
+_GROUP_SOURCES = {
+    "perp_context": (
+        "archive perp market contexts",
+        "live Postgres perp_market_contexts",
+    ),
+    "prediction_market": (
+        "archive prediction-market probabilities",
+        "live prediction-market probabilities",
+    ),
+}
+
+
+def _contract(contract):
+    return _features_v1 if contract is None else contract
+
+
+def _contract_model_version(contract) -> str:
+    version = getattr(contract, "MODEL_VERSION", None)
+    if version:
+        return str(version)
+    return "archive-offline-" + contract.FEATURE_CONTRACT.rsplit("-", 1)[-1]
+
+
+def _contract_sources(contract) -> dict:
+    """Feature name -> (archive source, live source) for a contract.
+
+    v1 carries its own FEATURE_SOURCES. Newer contracts fall back to
+    the v1 sources for inherited features, a group-specific source for
+    the perp-context / prediction-market groups, and the candle source
+    for every other (candle-derived) feature.
+    """
+    sources = getattr(contract, "FEATURE_SOURCES", None)
+    if sources is not None:
+        return {name: tuple(sources[name]) for name in contract.FEATURES}
+    group_of = {}
+    for group, indices in contract.GROUPS.items():
+        for i in indices:
+            group_of[contract.FEATURES[i]] = group
+    out = {}
+    for name in contract.FEATURES:
+        if name in FEATURE_SOURCES:
+            out[name] = FEATURE_SOURCES[name]
+        else:
+            out[name] = _GROUP_SOURCES.get(group_of.get(name), _CANDLE_SOURCE)
+    return out
 
 
 def build_labels(k, horizon: int):
@@ -231,6 +294,8 @@ def train_run(
     months_requested=None,
     groups_off: tuple[str, ...] = (),
     label_kind: str = "directional",
+    contract=None,
+    allow_all_groups: bool = False,
 ) -> dict:
     """Train one (asset, horizon) artifact and gate it.
 
@@ -240,6 +305,10 @@ def train_run(
     ``label_kind`` selects the label builder: "directional" (strict-UP,
     the default for every existing caller) or "leg_end_timing" (the
     factory's hazard-timing variant; see build_leg_end_labels).
+    ``contract`` selects the feature contract module the frames were
+    built with (default: the v1 contract, unchanged); the factory sweep
+    passes contract v3 together with ``allow_all_groups=True`` so
+    registry masks over any contract group resolve natively.
     """
     import pandas as pd
 
@@ -253,15 +322,20 @@ def train_run(
         raise ValueError(f"unsupported asset: {asset!r}")
     if horizon not in HORIZONS:
         raise ValueError(f"unsupported horizon: {horizon!r}")
-    masked_features = _masked_features(groups_off)
+    module = _contract(contract)
+    c_features = module.FEATURES
+    c_groups = module.GROUPS
+    masked_features = _masked_features(
+        groups_off, module, allow_all_groups=allow_all_groups)
     anchor = tuple(
-        GROUPS["candle"] + GROUPS["multi_horizon"] + GROUPS["calendar"] + GROUPS["cross_asset"]
+        c_groups["candle"] + c_groups["multi_horizon"]
+        + c_groups["calendar"] + c_groups["cross_asset"]
     )
     if asset == "BTC":
         # A BTC stream is not its own BTC lead: btc_ret_1/12 and
         # rel_ret_12 are NaN by pooled design; only "coin" anchors.
         anchor = tuple(
-            i for i in anchor if FEATURES[i] not in ("btc_ret_1", "btc_ret_12", "rel_ret_12")
+            i for i in anchor if c_features[i] not in ("btc_ret_1", "btc_ret_12", "rel_ret_12")
         )
     if label_kind not in ("directional", "leg_end_timing"):
         raise ValueError(f"unsupported label kind: {label_kind!r}")
@@ -280,7 +354,14 @@ def train_run(
         raise TrainingDataUnavailable("no frames to train on")
     data = pd.concat(parts).sort_index()
     # Anchor groups must be present; context groups may be missing.
-    data = data.dropna(subset=["y", *[FEATURES[i] for i in anchor]])
+    # An anchor feature the variant deliberately masks off is exempt:
+    # under the legacy ablation pair the mask never touches an anchor
+    # group (bit-identical there), but a registry variant may ablate
+    # calendar/cross_asset, and requiring those present would drop
+    # every row before the fit starts.
+    masked = set(masked_features)
+    required = [c_features[i] for i in anchor if c_features[i] not in masked]
+    data = data.dropna(subset=["y", *required])
     if len(data) < 300:
         raise TrainingDataUnavailable(f"not enough labelled rows: {len(data)}")
     train_mask, val_mask, test_mask = chronological_splits(
@@ -291,7 +372,7 @@ def train_run(
         raise TrainingDataUnavailable(
             f"split too small: train={len(train)} val={len(val)} test={len(test)}"
         )
-    cols = list(FEATURES)
+    cols = list(c_features)
     mean, std = _standardize_fit(train[cols].to_numpy(dtype=float))
     x_train = _standardize_apply(train[cols].to_numpy(dtype=float), mean, std)
     x_val = _standardize_apply(val[cols].to_numpy(dtype=float), mean, std)
@@ -324,7 +405,7 @@ def train_run(
     # Must pass the same 0.005 bar, or the artifact is not serving-capable
     # on the production host.
     x_test_absent = x_test.copy()
-    x_test_absent[:, list(GROUPS["binance_tape"])] = 0.0
+    x_test_absent[:, list(c_groups["binance_tape"])] = 0.0
     p_absent_raw = _raw_probabilities(weights, x_test_absent)
     p_absent = (
         _platt_apply(float(platt["a"]), float(platt["b"]), p_absent_raw)
@@ -334,7 +415,9 @@ def train_run(
     absent_metrics = _metrics(p_absent, test["y"].to_numpy(dtype=float), base, test.index)
     context_absent_ok = absent_metrics["brier_gain"] > MIN_CONTEXT_ABSENT_GAIN
     # 28-day venue holdout, per stream, on the test slice.
-    holdout = venue_holdout(data, test, weights, mean, std, base, platt if calibration_ok else None)
+    holdout = venue_holdout(
+        data, test, weights, mean, std, base, platt if calibration_ok else None,
+        features=c_features)
     coverage = frame_coverage(coverage_frames, months_requested=months_requested)
     coverage["months_in_train"] = sorted(set(train.index.strftime("%Y-%m")))
     coverage["days_in_train"] = len(set(train.index.normalize()))
@@ -374,7 +457,7 @@ def train_run(
         "asset": asset,
         "horizon_minutes": horizon,
         "label_kind": label_kind,
-        "feature_contract": FEATURE_CONTRACT,
+        "feature_contract": module.FEATURE_CONTRACT,
         "gates": GATES,
         "gates_passed": gates_passed,
         "gate_failures": reasons,
@@ -390,12 +473,13 @@ def train_run(
         report["feature_groups_off"] = list(groups_off)
     if not gates_passed:
         return {"publish_kind": "report", "artifact": None, "report": report}
+    sources = _contract_sources(module)
     doc = {
         **report,
-        "model_version": MODEL_VERSION,
+        "model_version": _contract_model_version(module),
         "features": cols,
-        "feature_sources": {name: list(FEATURE_SOURCES[name]) for name in FEATURES},
-        "feature_digest": FEATURE_DIGEST,
+        "feature_sources": {name: list(sources[name]) for name in c_features},
+        "feature_digest": module.FEATURE_DIGEST,
         "weights": [float(w) for w in weights],
         "standardizer": {"mean": [float(v) for v in mean], "std": [float(v) for v in std]},
         "calibration": {
@@ -426,12 +510,13 @@ def train_run(
     return {"publish_kind": "model", "artifact": doc, "report": report}
 
 
-def venue_holdout(data, test, weights, mean, std, base: float, platt: dict | None) -> dict:
+def venue_holdout(data, test, weights, mean, std, base: float, platt: dict | None,
+                  *, features=None) -> dict:
     """Per-stream Brier gain on the last 28 days of the test slice."""
     import numpy as np
     import pandas as pd
 
-    cols = list(FEATURES)
+    cols = list(FEATURES) if features is None else list(features)
     out = {}
     if test.empty:
         return out
@@ -456,29 +541,48 @@ def venue_holdout(data, test, weights, mean, std, base: float, platt: dict | Non
     return out
 
 
-def _masked_features(groups) -> tuple[str, ...]:
+def _masked_features(groups, contract=None, *, allow_all_groups: bool = False) -> tuple[str, ...]:
+    """Feature names masked out by an ablation's ``groups_off``.
+
+    Default (the archive_v1 path, unchanged): only the legacy ablation
+    pair ("premium", "binance_tape") may be masked, resolved against
+    the v1 contract. The factory sweep passes its contract with
+    ``allow_all_groups=True``: any group the contract defines may be
+    masked, and a group the contract does not define still raises.
+    """
+    module = _contract(contract)
+    allowed = set(module.GROUPS) if allow_all_groups else {"premium", "binance_tape"}
     if not isinstance(groups, (list, tuple)) or any(
-        group not in ("premium", "binance_tape") for group in groups
+        group not in allowed for group in groups
     ):
         raise ValueError("unsupported archive feature ablation")
-    return tuple(FEATURES[i] for group in groups for i in GROUPS[group])
+    return tuple(module.FEATURES[i] for group in groups for i in module.GROUPS[group])
 
 
-def validate(doc: dict) -> dict:
-    """Fail closed on any artifact that must not enter the import path."""
+def validate(doc: dict, contract=None) -> dict:
+    """Fail closed on any artifact that must not enter the import path.
+
+    ``contract=None`` validates against the v1 contract exactly as
+    before (the archive import path). The factory sweep passes the
+    contract a variant trained on, so a v3 artifact validates against
+    v3 features/digest and its registry ``feature_groups_off`` names.
+    """
+    module = _contract(contract)
     if not isinstance(doc, dict) or doc.get("schema") != SCHEMA:
         raise ValueError("not an archive model document")
-    if doc.get("family") != FAMILY or doc.get("model_version") != MODEL_VERSION:
+    if doc.get("family") != FAMILY or doc.get("model_version") != _contract_model_version(module):
         raise ValueError("archive model identity mismatch")
-    if doc.get("feature_contract") != FEATURE_CONTRACT:
+    if doc.get("feature_contract") != module.FEATURE_CONTRACT:
         raise ValueError("archive model feature contract mismatch")
-    if tuple(doc.get("features", ())) != FEATURES:
+    if tuple(doc.get("features", ())) != module.FEATURES:
         raise ValueError("archive model built for different inputs")
-    if doc.get("feature_digest") != FEATURE_DIGEST:
+    if doc.get("feature_digest") != module.FEATURE_DIGEST:
         raise ValueError("archive model feature digest mismatch")
-    _masked_features(doc.get("feature_groups_off", ()))
+    _masked_features(
+        doc.get("feature_groups_off", ()), module,
+        allow_all_groups=contract is not None)
     weights = doc.get("weights")
-    if not isinstance(weights, list) or len(weights) != len(FEATURES) + 1:
+    if not isinstance(weights, list) or len(weights) != len(module.FEATURES) + 1:
         raise ValueError("archive model weights have the wrong width")
     if not all(isinstance(w, (int, float)) and math.isfinite(w) for w in weights):
         raise ValueError("archive model weights are not finite")
@@ -512,7 +616,7 @@ def validate(doc: dict) -> dict:
     return doc
 
 
-def usable(doc: dict, *, now: datetime | None = None) -> bool:
+def usable(doc: dict, *, now: datetime | None = None, contract=None) -> bool:
     """Only held-out-evaluated, gate-passing, calibrated artifacts.
 
     A document labelled "backtest-only, shipped model unevaluated" is
@@ -522,7 +626,7 @@ def usable(doc: dict, *, now: datetime | None = None) -> bool:
     if doc.get("evaluation_status") == "backtest-only, shipped model unevaluated":
         return False
     try:
-        validate(doc)
+        validate(doc, contract=contract)
         trained = datetime.fromisoformat(str(doc["trained_through"]))
         trained = trained if trained.utcoffset() else trained.replace(tzinfo=UTC)
         return trained < (now or datetime.now(UTC))
@@ -530,29 +634,34 @@ def usable(doc: dict, *, now: datetime | None = None) -> bool:
         return False
 
 
-def probability(doc: dict, vector) -> float:
-    """Serve-time probability for a 32-value vector (NaN = group absent).
+def probability(doc: dict, vector, contract=None) -> float:
+    """Serve-time probability for a contract-width vector (NaN = group absent).
 
     Standardised with the artifact's train-only standardiser (missing
     groups contribute the group mean, i.e. standardised 0), Platt
-    calibrated, clamped to [0.02, 0.98]."""
+    calibrated, clamped to [0.02, 0.98]. ``contract=None`` is the v1
+    32-value path, unchanged.
+    """
     from parlay_bot.research.logistic_runtime import calibrated_probability
 
-    validate(doc)
-    if len(vector) != len(FEATURES):
+    module = _contract(contract)
+    validate(doc, contract=contract)
+    if len(vector) != len(module.FEATURES):
         raise ValueError("wrong archive feature count")
     values = list(vector)
-    for name in _masked_features(doc.get("feature_groups_off", ())):
-        values[FEATURES.index(name)] = float("nan")
+    for name in _masked_features(
+            doc.get("feature_groups_off", ()), module,
+            allow_all_groups=contract is not None):
+        values[module.FEATURES.index(name)] = float("nan")
     return calibrated_probability(doc, values, serve_clamp=SERVE_CLAMP)
 
 
-def artifact_identity(doc: dict) -> dict:
+def artifact_identity(doc: dict, contract=None) -> dict:
     """Continuity identity for the Phase 2 selected() branch (spec §2.2):
     feature digest equal, trained_through / graded_count monotone.
     Weights SHA is recomputed from the stored weights, never trusted
     from a stored column."""
-    validate(doc)
+    validate(doc, contract=contract)
     return {
         "feature_digest": doc["feature_digest"],
         "weights_sha256": hashlib.sha256(

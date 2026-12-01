@@ -99,6 +99,25 @@ class FactoryEntry:
 
         return tuple(name for name in GROUPS if name not in keep)
 
+    def groups_off_for(self, contract) -> tuple[str, ...]:
+        """``contract`` groups this variant masks OUT for the trainer.
+
+        Registry feature-group names are the contract group names
+        (the v2/v3 contracts carry them natively), so the mask is
+        every group in the contract the entry does not keep. Unlike
+        the v1 mapping -- which silently ignores groups the v1
+        contract cannot express -- a registry group the contract
+        lacks raises: under a native contract nothing is dropped
+        on the floor.
+        """
+        unknown = [g for g in self.feature_groups if g not in contract.GROUPS]
+        if unknown:
+            raise RegistryError(
+                f"entry {self.method_id}: feature groups {unknown} are not "
+                f"in contract {contract.FEATURE_CONTRACT}")
+        keep = set(self.feature_groups)
+        return tuple(name for name in contract.GROUPS if name not in keep)
+
 
 @dataclass(frozen=True)
 class Registry:

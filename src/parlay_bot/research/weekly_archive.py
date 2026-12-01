@@ -32,7 +32,33 @@ def _window(frames: dict, *, through, first: str | None) -> dict:
     return bounded
 
 
+def _fit_digest(module, report: dict, model: dict | None, variant: dict) -> str | None:
+    """Feature-contract digest a fit trained under, for the trial ledger.
+
+    Resolution order: the artifact's own digest, the report's, the
+    variant's contract module, then the training module's contract.
+    A migrated run is a new variant, so the ledger must be able to
+    tell a v1 trial from a v3 trial of the same family.
+    """
+    for doc in (model, report):
+        if isinstance(doc, dict) and doc.get("feature_digest"):
+            return str(doc["feature_digest"])
+    contract = variant.get("contract")
+    if contract is not None and getattr(contract, "FEATURE_DIGEST", None):
+        return str(contract.FEATURE_DIGEST)
+    digest = getattr(module, "FEATURE_DIGEST", None)
+    return str(digest) if digest else None
+
+
 def _fit(module, frames: dict, training: dict, **variant) -> tuple[dict, dict | None, str]:
+    report, model, status = _fit_run(module, frames, training, **variant)
+    digest = _fit_digest(module, report, model, variant)
+    if digest and not report.get("feature_digest"):
+        report = {**report, "feature_digest": digest}
+    return report, model, status
+
+
+def _fit_run(module, frames: dict, training: dict, **variant) -> tuple[dict, dict | None, str]:
     try:
         if not training["provenance"].get("provider_sha256_by_month"):
             raise archive_training.TrainingDataUnavailable("missing verified provider hashes")
@@ -190,7 +216,8 @@ async def train_weekly_archive(frames: dict, *, training: dict, census: dict,
                     run_id=str(training.get("run_id")
                                or f"weekly-{asset}-{horizon}-{through}"),
                     outcome=status if status in ("passed", "rejected", "blocked") else "error",
-                    gate_failures=report.get("gate_failures", ()))
+                    gate_failures=report.get("gate_failures", ()),
+                    feature_digest=report.get("feature_digest"))
             except Exception:  # noqa: BLE001 - a ledger failure fails the run, not silently
                 errors = True
                 print(f"trial ledger write failed for {module.FAMILY} {asset} {horizon}m")
@@ -311,11 +338,13 @@ async def _sweep_factory(registry, *, common: dict, training: dict, census: dict
 
     variant_frames = None
     for entry in registry.active_entries():
-        def _record(outcome: str, gate_failures=(), _entry=entry) -> None:
+        def _record(outcome: str, gate_failures=(), feature_digest=None,
+                    _entry=entry) -> None:
             record_trial(out / "factory-trials.jsonl",
                          method_id=_entry.method_id, family=_entry.family,
                          asset=asset, horizon=horizon, run_id=run_id,
-                         outcome=outcome, gate_failures=gate_failures)
+                         outcome=outcome, gate_failures=gate_failures,
+                         feature_digest=feature_digest)
 
         if entry.label == "daily_cross_section":
             # Data-readiness gate (§3.4): until the census section
@@ -366,5 +395,6 @@ async def _sweep_factory(registry, *, common: dict, training: dict, census: dict
                     out / f"{entry.family}-{asset}-{horizon}m-report.json",
                     report, kind="report")
         _record(status if status in ("passed", "rejected", "blocked") else "error",
-                report.get("gate_failures", ()))
+                report.get("gate_failures", ()),
+                feature_digest=report.get("feature_digest"))
         print(f"{entry.family} {asset} {horizon}m: {status}")

@@ -13,6 +13,8 @@ import hashlib
 import json
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from parlay_bot.perpetuals.evidence_score_receipt import attach_champions
 from parlay_bot.perpetuals.family_governance import FamilyPromotion
 from parlay_bot.perpetuals.family_quotes import FamilyQuoteShadow
@@ -348,7 +350,12 @@ def test_evidence_market_and_champion_gains(learning_store):
     weaker = second["families"][FAMILIES[1]]
     assert weaker["champion_family"] == family
     assert weaker["champion_targets"] == 168
-    assert weaker["champion_gain"] == (.95 - 1.) ** 2 - (.6 - 1.) ** 2
+    # The champion pairing aggregates per-target Briers loaded back from
+    # the ledger, so the mean carries float accumulation noise (~1e-16)
+    # that a single-expression computation does not; compare with a tight
+    # tolerance instead of exact equality.
+    assert weaker["champion_gain"] == pytest.approx(
+        (.95 - 1.) ** 2 - (.6 - 1.) ** 2, abs=1e-12)
     # The champion is never paired against itself.
     assert second["families"][family]["champion_gain"] is None
     # Evidence stays JSON-serializable exactly as stored.

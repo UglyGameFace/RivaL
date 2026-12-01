@@ -17,7 +17,11 @@ from parlay_bot.research.lighter_auxiliary_archive import (
 
 
 def test_lighter_2025_launch_and_cycle():
-    for month in ("2021-01", "2024-12", "2026-11", "2025-13"):
+    # The unavailable-month case is the in-progress month, computed:
+    # a hardcoded "future" month becomes valid when the calendar
+    # passes it (the previous literal broke on 2026-12-01).
+    current = datetime.now(UTC).strftime("%Y-%m")
+    for month in ("2021-01", "2024-12", current, "2025-13"):
         with pytest.raises(HistoryImportError):
             month_bounds(month)
     first, last = month_bounds("2025-01")

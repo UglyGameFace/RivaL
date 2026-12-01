@@ -323,8 +323,11 @@ def test_advanced_history_family_eras_precede_five_minute_candles():
         prior = (first - timedelta(days=1)).strftime("%Y-%m")
         with pytest.raises(HistoryImportError, match="predates"):
             advanced_month_bounds(prior, module)
+    # The not-completed case is the in-progress month, computed: a
+    # hardcoded month becomes completed when the calendar passes it
+    # (the previous literal broke on 2026-12-01).
     with pytest.raises(HistoryImportError, match="not completed"):
-        advanced_month_bounds("2026-11", 1)
+        advanced_month_bounds(datetime.now(UTC).strftime("%Y-%m"), 1)
 
     # Official archive URL can be authenticated without moving the separate
     # strict five-minute candle bootstrap floor from July 2023.

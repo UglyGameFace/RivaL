@@ -19,6 +19,7 @@ async function main(){
  vm.createContext(cx);
  vm.runInContext(source
   .replace('export class AlertThrottleDO','globalThis.AlertThrottleDO = class AlertThrottleDO')
+  .replace('export class BoardLiveDO','globalThis.BoardLiveDO = class BoardLiveDO')
   .replace('export default {','globalThis.worker = {'),cx);
  const now=new Date().toISOString(),epoch=Math.floor(Date.now()/1000);
  const claims={iss:'https://token.actions.githubusercontent.com',

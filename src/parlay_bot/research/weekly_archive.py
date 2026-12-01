@@ -151,7 +151,8 @@ async def _train_variant(drive, request: dict, *, common: dict, full: dict,
 
 async def train_weekly_archive(frames: dict, *, training: dict, census: dict,
                                out: Path, publish: bool,
-                               reference_frames: dict | None = None) -> int:
+                               reference_frames: dict | None = None,
+                               perp_contexts: list | None = None) -> int:
     """Train the four ordinary families and at most one requested variant per scope.
 
     regime_v2 is retired (spec rival-regime-live-learning-spec-20261108,
@@ -160,6 +161,9 @@ async def train_weekly_archive(frames: dict, *, training: dict, census: dict,
     ``reference_frames`` carries BTC reference candles per venue for
     the factory sweep's v3 frame build (cross-asset groups); the lane
     frames themselves carry only the target asset.
+    ``perp_contexts`` carries the raw perp_market_contexts rows
+    restored from the records-backup export for the sweep's v3 frame
+    build (perp_context group); None leaves that group NaN.
     """
     asset, horizon = training["asset"], training["horizon"]
     through = training["trained_through"]
@@ -270,7 +274,8 @@ async def train_weekly_archive(frames: dict, *, training: dict, census: dict,
                 out=out, drive=drive, asset=asset, horizon=horizon,
                 run_id=str(training.get("run_id")
                            or f"weekly-{asset}-{horizon}-{through}"),
-                market_data=sweep_market, reference_frames=reference_frames)
+                market_data=sweep_market, reference_frames=reference_frames,
+                perp_contexts=perp_contexts)
             # Automatic retirement pass (step 8) runs on the same
             # ledger this run just wrote.
             try:
@@ -358,7 +363,8 @@ def _exclude_holdout(frames: dict) -> dict:
 
 
 def _build_v3_frames(frames: dict, *, asset: str, market_data: dict | None,
-                     reference_frames: dict | None) -> dict:
+                     reference_frames: dict | None,
+                     contexts: list | None = None) -> dict:
     """Build contract-v3 feature frames for one lane, once per run.
 
     The v3 builder's per-row loops are the sweep's hot spot (~1.2 min
@@ -368,11 +374,15 @@ def _build_v3_frames(frames: dict, *, asset: str, market_data: dict | None,
     group) comes from the lane frames' own closes; ``market``
     (prediction-market group) from the xmarket weekly inputs the same
     run already restored -- absent inputs leave the group NaN, never
-    imputed. ``contexts`` stays None: the perp-context table lives in
-    the bot's Postgres with no export path to this job yet, so that
-    group is defined-but-unfed (NaN) until the export slice lands.
+    imputed. ``contexts`` (perp_context group) is the raw
+    perp_market_contexts rows restored from the records-backup export
+    (perp_context_export.restore_contexts), filtered to this asset;
+    when the restore is absent the group stays NaN exactly as before.
+    The v2/v3 builder's backward asof join enforces the point-in-time
+    rule: a bar only ever sees contexts observed at or before it.
     """
     from parlay_bot.research import archive_features_v3 as features_v3
+    from parlay_bot.research.perp_context_export import contexts_for_asset
     from parlay_bot.research.xmarket_history import export_market_probabilities
 
     market = None
@@ -382,6 +392,7 @@ def _build_v3_frames(frames: dict, *, asset: str, market_data: dict | None,
             market = points
     venues = {key.split("|", 1)[0]: candles
               for key, (candles, _) in frames.items()}
+    asset_contexts = contexts_for_asset(contexts, asset) if contexts else None
     built = {}
     for key, (candles, _) in frames.items():
         btc = None
@@ -390,7 +401,8 @@ def _build_v3_frames(frames: dict, *, asset: str, market_data: dict | None,
             if reference is not None:
                 btc = reference[["close"]] if hasattr(reference, "columns") else reference
         built[key] = (candles, features_v3.frame_features(
-            candles, btc, asset, contexts=None, market=market, venues=venues))
+            candles, btc, asset, contexts=asset_contexts, market=market,
+            venues=venues))
     return built
 
 
@@ -419,7 +431,8 @@ def _variant_training(training: dict, v3_frames: dict) -> dict:
 async def _sweep_factory(registry, *, common: dict, training: dict, census: dict,
                          out: Path, drive, asset: str, horizon: int,
                          run_id: str, market_data: dict | None = None,
-                         reference_frames: dict | None = None) -> None:
+                         reference_frames: dict | None = None,
+                         perp_contexts: list | None = None) -> None:
     """Fit the registry variants for one (asset, horizon) lane.
 
     Variants train on contract-v3 frames with native v3 masks
@@ -465,7 +478,8 @@ async def _sweep_factory(registry, *, common: dict, training: dict, census: dict
             if variant_frames is None:
                 variant_frames = _build_v3_frames(
                     _exclude_holdout(common), asset=asset,
-                    market_data=market_data, reference_frames=reference_frames)
+                    market_data=market_data, reference_frames=reference_frames,
+                    contexts=perp_contexts)
                 variant_training = _variant_training(training, variant_frames)
                 print(f"factory sweep {asset} {horizon}m: variant splits "
                       f"derived from holdout-excluded frames "

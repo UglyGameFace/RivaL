@@ -432,6 +432,12 @@ async def run(output: Path, *, now: datetime | None = None,
         "appProperties.rival_sha256 and tied to the listed name; normalized "
         "data files and provider originals are NOT re-read by this census"
     )
+    # The daily track's readiness gate reads census["perp_context"].
+    # Contexts live in the bot's store, not the Drive warehouse this
+    # census lists, so the section is present but unmeasured here; the
+    # weekly training path replaces it with the section measured from
+    # the restored records-backup export (perp_context_export).
+    report["perp_context"] = perp_context_history_section(None)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report, sort_keys=True, indent=2) + "\n",
                       encoding="utf-8")

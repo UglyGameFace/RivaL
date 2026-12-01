@@ -695,7 +695,7 @@ def census_summary(census_path: Path) -> dict:
                 "duplicate_name_months": row.get("duplicate_name_months"),
             }
         )
-    return {
+    summary = {
         "census_file": str(census_path),
         "duplicate_manifest_names": data.get("duplicate_manifest_names"),
         "scopes": scopes,
@@ -704,6 +704,13 @@ def census_summary(census_path: Path) -> dict:
             "restore re-proves bytes per month."
         ),
     }
+    # The perp_context section is the daily track's readiness input.
+    # Carry it through verbatim when the census file has one (older
+    # census files predate the section and simply lack the key); the
+    # weekly path overwrites it with the export-measured section.
+    if isinstance(data.get("perp_context"), dict):
+        summary["perp_context"] = data["perp_context"]
+    return summary
 
 
 def load_frames_csv(frames_dir: Path) -> dict:
@@ -1022,6 +1029,40 @@ def _reference_candles(args) -> dict | None:
     return reference or None
 
 
+def _restore_perp_contexts(args) -> tuple[list | None, dict | None]:
+    """Restore the perp-context export for the sweep's v3 frame build.
+
+    The rows come from the bot's nightly records-backup day files in
+    Drive (perp_context_export.restore_contexts), integrity-verified.
+    Best-effort by the same discipline as ``_reference_candles``: any
+    failure (Drive unconfigured, export absent, integrity mismatch)
+    degrades to (None, None) and the sweep builds its frames with
+    contexts=None, leaving the perp_context group NaN -- the pre-export
+    behavior -- instead of failing the run.
+    """
+    try:
+        from parlay_bot.config import Settings
+        from parlay_bot.research.perp_context_export import restore_contexts
+        from parlay_bot.research.publish import _drive
+
+        async def _restore():
+            drive = _drive(Settings())
+            try:
+                return await restore_contexts(
+                    drive, cache=args.out.parent / "data" / "perp-context-cache")
+            finally:
+                await drive.aclose()
+
+        rows, coverage = asyncio.run(_restore())
+        print(f"perp context export restored: {len(rows)} rows, "
+              f"{coverage.get('days_restored')} day files "
+              f"({coverage.get('first_day')}..{coverage.get('last_day')})")
+        return rows, coverage
+    except Exception as exc:  # noqa: BLE001 - auxiliary context, never fatal
+        print(f"perp context export unavailable: {type(exc).__name__}: {exc}")
+        return None, None
+
+
 def _git_sha() -> str:
     try:
         return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -1167,9 +1208,18 @@ def main(argv: list[str] | None = None, *, weekly: bool = False) -> int:
 
         reference_frames = (
             _reference_candles(args) if args.asset != "BTC" else None)
+        perp_contexts, context_coverage = _restore_perp_contexts(args)
+        if perp_contexts is not None and census is not None:
+            # Replace the census file's unmeasured perp_context section
+            # with the one measured from the restored export, so the
+            # daily track's readiness gate reads real day counts.
+            from parlay_bot.research.perp_context_export import census_section
+
+            census["perp_context"] = census_section(
+                perp_contexts, coverage=context_coverage)
         return asyncio.run(train_weekly_archive(
             frames, training=training, census=census, out=args.out, publish=args.publish,
-            reference_frames=reference_frames,
+            reference_frames=reference_frames, perp_contexts=perp_contexts,
         ))
     result = train_run(frames, **training)
     report = dict(result["report"])

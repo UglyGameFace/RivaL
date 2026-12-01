@@ -7,12 +7,14 @@ coverage. No live orders or claims of authenticated fills are introduced.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
 import statistics
 from datetime import UTC, datetime, timedelta
 
+from parlay_bot.perpetuals import live_stream
 from parlay_bot.perpetuals.calibration_validation import unique_window_calibration
 from parlay_bot.perpetuals.fusion import utc
 from parlay_bot.perpetuals.governance import score_paired_forward
@@ -667,6 +669,24 @@ class FamilyPromotion:
                    reason=excluded.reason,evidence_json=excluded.evidence_json""",
                 (venue,contract,quote,asset,horizon,stamp.isoformat(),selected,
                  status,reason,json.dumps(scored,sort_keys=True,allow_nan=False)),
+            )
+        # Live stream relay (LIVE-RELAY-SPEC.md): champion transitions
+        # only — a selection appearing, changing, or being demoted —
+        # never a per-cycle re-emit. The governance write above has
+        # committed; this hook is emit-only.
+        _previous_family = previous["selected_family"] if previous else None
+        _previous_status = previous["status"] if previous else None
+        if (selected, status) != (_previous_family, _previous_status) and (
+                status == "promoted_paper"
+                or _previous_status == "promoted_paper"):
+            live_stream.emit(
+                "promotion",
+                slot=f"{asset}|{venue}|{contract}|{quote}|{horizon}",
+                champion_family=selected if status == "promoted_paper" else None,
+                promoted_at=stamp.isoformat() if status == "promoted_paper" else None,
+                evidence_ref=hashlib.sha256(json.dumps(
+                    scored, sort_keys=True, allow_nan=False,
+                ).encode()).hexdigest(),
             )
         # First promoted_paper write for flow_v3: emit a Discord receipt
         # (spec §2.7). The receipt is persisted and surfaced through the

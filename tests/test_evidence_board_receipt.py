@@ -1408,6 +1408,27 @@ class LiveGradingBlockTests(unittest.TestCase):
         cand = block["candidates"]["candidates"][0]
         self.assertEqual(cand["floors"]["rows"], {"have": 120, "need": 500})
 
+    def test_recent_calls_survive_the_bounded_copy(self) -> None:
+        # The late-window Calls feed rides the grading section: a row
+        # sits at depth 5 under the section root, inside the bound.
+        section = {"tests": [{
+            "id": "late_window", "kind": "late_window",
+            "recent_calls": [{
+                "call_id": "btc-updown-15m-1796128200", "asset": "BTC",
+                "venue": "polymarket",
+                "window_open": "2026-12-01T12:30:00+00:00",
+                "window_close": "2026-12-01T12:45:00+00:00",
+                "call_at": "2026-12-01T12:44:00+00:00",
+                "direction": "up", "entry_price": 0.92,
+                "target_line": 61154.52, "status": "graded",
+                "outcome": "up", "won": True, "net_per_call": 0.0763}]}]}
+        block = _live_grading_block({"live_grading": section})
+        row = block["tests"][0]["recent_calls"][0]
+        self.assertEqual(row["target_line"], 61154.52)
+        self.assertEqual(row["entry_price"], 0.92)
+        self.assertIs(row["won"], True)
+        self.assertEqual(row["net_per_call"], 0.0763)
+
     def test_bound_still_applies_beyond_schema_depth(self) -> None:
         deep = {"a": {"b": {"c": {"d": {"e": {"f": {"g": 1}}}}}}}
         block = _live_grading_block({"live_grading": {"tests": [],

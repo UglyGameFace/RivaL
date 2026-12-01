@@ -61,8 +61,8 @@ def test_models_home_opens_with_the_main_model_scoreboard_header():
               "costs": {"severe": {"mean_net_bps": -81.0},
                         "conservative": {"mean_net_bps": -20.0}}}
     fields = _fields(_build("models", shadow=shadow))
-    header = fields["Main model (baseline — unqualified) · last 7 days"]
-    assert "Main model (baseline — unqualified): behind the base-rate forecast" in header
+    header = fields["Baseline (unqualified) · last 7 days"]
+    assert "Baseline (unqualified): behind the base-rate forecast" in header
     assert "Counts: 16,921 issued → 16,912 settled → 16,912 scored → 16,646 decided" in header
     assert "After-cost: NOT_PROVEN · severe-cost mean -81.0 bps per trade" in header
     assert "8,100/8,800 windows with quoted exits" in header

@@ -27,7 +27,8 @@ def _entry(registry, method_id):
 
 def test_registry_registers_m8_and_m9_with_exact_specs():
     registry = load_registry()
-    assert len(registry.active_entries()) == 6
+    # 6 through the perp gap fill; M5 (book-depth features) joined after.
+    assert len(registry.active_entries()) == 7
     m8 = _entry(registry, "M8")
     assert m8.family == "factory_m8_swing_state_v1"
     assert m8.label == "directional"
@@ -117,8 +118,8 @@ async def test_sweep_threads_label_kind_only_to_m9(tmp_path, monkeypatch):
     result = await weekly_archive.train_weekly_archive(
         _frames(), training=training, census={}, out=out, publish=False)
     assert result == 0
-    # BTC/5m lane variants: M7, M8, M9 (M3 excludes BTC; M2A/M6 are daily).
-    assert len(calls) == 3
+    # BTC/5m lane variants: M7, M8, M9, M5 (M3 excludes BTC; M2A/M6 daily).
+    assert len(calls) == 4
     timed = [c for c in calls if c.get("label_kind") == "leg_end_timing"]
     assert len(timed) == 1
     assert all("label_kind" not in c for c in calls if c is not timed[0])

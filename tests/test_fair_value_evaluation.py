@@ -406,3 +406,45 @@ def test_loader_reads_only_the_collection_epoch(tmp_path):
         })
     windows = load_windows(store)
     assert [w["contract_id"] for w in windows] == ["btc-in-epoch"]
+
+
+def test_loader_shares_series_stamps_across_windows(tmp_path):
+    """Two windows on one (venue, asset) series each receive exactly
+    their own [open - vol lookback, close] tick slice. The loader
+    builds each series' stamp list once and shares it across that
+    series' windows; the slices must stay the per-window bisect
+    results, with ticks outside a window's span never leaking in."""
+    store = SQLiteHotStore(tmp_path / "fv.sqlite")
+    quotes = ConvergenceQuotes(store)
+    day = datetime(2026, 11, 19, tzinfo=UTC)
+    opens = [day.replace(hour=12), day.replace(hour=14)]
+    for i, opened in enumerate(opens):
+        assert quotes.record({
+            "venue": "polymarket", "asset": "BTC",
+            "contract_id": f"btc-updown-15m-{i}",
+            "window_open": opened,
+            "window_close": opened + timedelta(minutes=15),
+            "source_at": opened + timedelta(seconds=300),
+            "received_at": opened + timedelta(seconds=300),
+            "best_bid": 0.59, "best_ask": 0.61, "bid_size": 50.0,
+            "ask_size": 50.0, "avg_bid": 0.595, "avg_ask": 0.615,
+            "fee_rate": 0.07, "reference_level": 67234.5,
+            "book_sha256": "cd" * 32,
+        })
+    recorder = SettlementIndexRecorder(store, throttle_seconds=1)
+    at = day.replace(hour=10, minute=30)
+    end = day.replace(hour=14, minute=15)
+    while at <= end:
+        recorder.note(IndexTick(
+            venue="polymarket", asset="BTC", source_at=at, received_at=at,
+            value=67200.0, avg_60s=None, receipt_sha256="ab" * 32))
+        recorder.flush()
+        at += timedelta(seconds=60)
+
+    windows = {w["contract_id"]: w for w in load_windows(store)}
+    assert set(windows) == {"btc-updown-15m-0", "btc-updown-15m-1"}
+    for i, opened in enumerate(opens):
+        ticks = windows[f"btc-updown-15m-{i}"]["index_ticks"]
+        assert len(ticks) == 76
+        assert ticks[0][0] == opened - timedelta(seconds=3600)
+        assert ticks[-1][0] == opened + timedelta(minutes=15)

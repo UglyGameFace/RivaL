@@ -787,6 +787,11 @@ def load_windows(store) -> list[dict]:
 
     grouped: dict[tuple[str, str], dict] = {}
     carried: dict[tuple[str, str], float] = {}
+    # Each series' stamp list is built at most once and shared by every
+    # window on that series: rebuilding it per window made the load
+    # O(windows x series length) — ~100M element copies on production
+    # data, the dominant cost of the evidence-board receipt's read.
+    series_stamps: dict[tuple[str, str], list[datetime]] = {}
     for row in snapshots:
         record = dict(row)
         key = (str(record["venue"]), str(record["contract_id"]))
@@ -819,7 +824,10 @@ def load_windows(store) -> list[dict]:
                 window["settlement"] = kalshi_results.get(str(record["contract_id"]))
             ticks = series.get((venue, asset)) or []
             if ticks:
-                stamps = [stamp for stamp, _ in ticks]
+                stamps = series_stamps.get((venue, asset))
+                if stamps is None:
+                    stamps = series_stamps[(venue, asset)] = [
+                        stamp for stamp, _ in ticks]
                 lo = bisect.bisect_left(
                     stamps, opened - timedelta(seconds=VOL_LOOKBACK_SECONDS))
                 hi = bisect.bisect_right(stamps, close)

@@ -61,32 +61,15 @@ cx.state.evidence={
   baseline_brier:0.235,after_cost_qualified:false}]}
 };
 assert.match(cx.sourcePanel(),/KuCoin exact source gaps/);
-assert.match(cx.opsXMarket(),/No fitted model/);
-assert.match(cx.opsXMarketHostScopes(),/Host per-scope evidence not published/);
-cx.state.evidence.host.xmarket_scope_progress=[
- {asset:'BTC',horizon:15,status:'shadow_issuing',stored_artifacts:2,
-  shadow_rows_24h:77,fresh_native_sources:2,expected_native_sources:2,
-  latest_shadow_at:at,missing_native_sources:[],stale_native_sources:[]},
- {asset:'ETH',horizon:5,status:'waiting_for_fit',stored_artifacts:0,
-  shadow_rows_24h:0,fresh_native_sources:1,expected_native_sources:2,
-  latest_shadow_at:null,missing_native_sources:['kalshi'],stale_native_sources:[]}
-];
-assert.match(cx.opsXMarket(),/Host issuance by asset and timeframe/);
-assert.match(cx.opsXMarket(),/BTC · 15m/);
-assert.match(cx.opsXMarket(),/Research shadows issuing/);
-assert.match(cx.opsXMarket(),/Research shadows issued · 24h: 77/);
-assert.match(cx.opsXMarket(),/ETH · 5m/);
-assert.match(cx.opsXMarket(),/Waiting for eligible fit/);
-assert.match(cx.opsXMarket(),/Missing: kalshi/);
-assert.doesNotMatch(cx.opsXMarketHostScopes(),/model_weights|PRIVATE/);
-delete cx.state.evidence.host.xmarket_scope_progress;
+assert.equal(cx.opsXMarket,undefined,'The XMarket page must not exist');
+assert.equal(cx.opsXMarketHostScopes,undefined,'The XMarket host-scope renderer must not exist');
+assert.equal(cx.opsWatchdogPanel,undefined,'The XMarket issuance watchdog renderer must not exist');
 cx.v2scope('BTC',5);
 assert.match(document.drawer,/Report model identity/);
 assert.match(document.drawer,/No fitted model in chosen report/);
 cx.state.evidence.drive.reports[0].status='fitted';
 cx.state.evidence.drive.reports[0].model_version='xmarket-offline-v1';
 assert.equal(cx.v2rows()[0].model_version,'xmarket-offline-v1');
-assert.match(cx.opsXMarket(),/xmarket_v1 \/ xmarket-offline-v1/);
 cx.v2scope('BTC',5);
 assert.match(document.drawer,/xmarket_v1 \/ xmarket-offline-v1/);
 cx.state.evidence.drive.reports[0].status='blocked';
@@ -209,7 +192,7 @@ assert.match(source,/if\(url.pathname==='\/api\/status'\)/);
 assert.doesNotMatch(source,/signed auto-updates/);
 
 // The primary product UI must be an operations dashboard, not a PR index.
-assert.deepEqual(Array.from(cx.NAV),['Command','Markets','Signals','Models','Grading','XMarket','Diagnostics']);
+assert.deepEqual(Array.from(cx.NAV),['Command','Markets','Signals','Models','Grading','Diagnostics']);
 // Live grading page: interim grades render from the receipt section, and
 // a missing section degrades to an honest unavailable message.
 cx.state.evidence.live_grading={schema:'rival-live-grading-v1',computed_at:at,tests:[
@@ -224,7 +207,7 @@ cx.state.evidence.live_grading={schema:'rival-live-grading-v1',computed_at:at,te
 assert.match(cx.opsGrading(),/graded as settlements land/);
 assert.match(cx.opsGrading(),/90 \/ 2,500/);
 assert.match(cx.opsGrading(),/passing so far/);
-assert.match(cx.opsGrading(),/Live model — rolling grade/);
+assert.match(cx.opsGrading(),/Baseline \(unqualified\) — rolling grade/);
 assert.match(cx.opsGrading(),/Baseline: Historical UP frequency/);
 assert.match(cx.opsGrading(),/1,334/);
 assert.match(cx.opsGrading(),/50.3% vs 51.2%/);
@@ -345,18 +328,12 @@ assert.match(cx.opsModels(),/Weight digest prefix/);
 assert.match(cx.opsModels(),/abcdef012345/);
 assert.match(cx.opsModels(),/Model Lab/);
 assert.match(cx.opsModels(),/screened · 3/);
-assert.match(cx.opsModels(),/deadbeef1234/);
+assert.doesNotMatch(cx.opsModels(),/deadbeef1234/,'Host challenger artifact prefixes must not render on Models');
 assert.match(cx.opsSignals(),/Paper-evaluation evidence/);
 assert.match(cx.opsSignals(),/0 of 71/);
 assert.match(cx.opsSignals(),/Why no scope qualified/);
 assert.match(cx.opsSignals(),/Promotion record: held/);
 assert.match(cx.opsSignals(),/observed fees, spread, slippage, funding/);
-assert.match(cx.opsXMarket(),/Digest prefixes linked per scope below/);
-assert.match(cx.opsXMarket(),/Paper evaluation by scope/);
-assert.match(cx.opsXMarket(),/Issuance watchdog/);
-assert.match(cx.opsXMarket(),/degraded/);
-assert.match(cx.opsXMarket(),/4 entries/);
-assert.match(cx.opsXMarket(),/deadbeef1234/);
 cx.state.evidence.host.recent_forward_calls={
  status:'observed',captured_at:at,window_hours:6,rows_per_scope:3,not_trading_calls:true,
  rows:[
@@ -388,8 +365,6 @@ assert.match(document.drawer,/Gate failures/);
 
 assert.match(cx.opsSignals(),/Coverage is not an 80% prediction-accuracy rule/);
 assert.match(cx.opsModels(),/Are RivaL predictions improving/);
-assert.match(cx.opsXMarket(),/From market inputs to usable shadow predictions/);
-assert.match(cx.opsXMarket(),/7 rejected by offline gates/);
 assert.equal(cx.opsIntelligenceView,undefined,
   'The Intelligence view must not exist');
 assert.match(cx.opsDiagnostics(),/Diagnostics and source evidence/);
@@ -475,14 +450,14 @@ assert.match(source,/\/api\/market\/predictions/);
 cx.state.evidence.performance.status='observed';
 cx.state.evidence.performance.model='prospective-logistic-persistent-v3';
 assert.equal(cx.opsModelId(),'prospective-logistic-persistent-v3');
-assert.match(cx.opsModels(),/Scored incumbent model/);
+assert.match(cx.opsModels(),/Scored baseline model/);
 assert.match(cx.opsModels(),/prospective-logistic-persistent-v3/);
 assert.match(cx.opsModelCard(cx.state.evidence.performance.scopes[0]),/prospective-logistic-persistent-v3/);
 assert.match(cx.opsCommand(),/Which actual model is scored/);
-assert.match(cx.opsCommand(),/XMarket challengers are separate/);
+assert.match(cx.opsCommand(),/Challengers are separate/);
 // Without a published artifact identity the board must say so plainly.
 delete cx.state.evidence.host.model_artifacts;
-assert.match(cx.opsXMarket(),/no signed import-artifact-to-served-model identity/);
+assert.match(cx.opsModels(),/Exact model artifact identity not published by host/);
 cx.opsOpenScore('BTC',15);
 assert.match(document.drawer,/Scored model version/);
 assert.match(document.drawer,/prospective-logistic-persistent-v3/);
@@ -517,8 +492,8 @@ const oldHost=cx.opsHomeObservation();
 assert.equal(oldHost.historical,true);
 assert.equal(oldHost.run_id,'43801752054');
 assert.equal(oldHost.host.forecast_issued,102);
-assert.match(cx.opsCommand(),/xmarket_v1/,
- 'Only verified host-sampled XMarket family shadows should have a family label');
+assert.doesNotMatch(cx.opsCommand(),/xmarket/i,
+ 'Removed host challenger sections must not render anywhere on Command');
 assert.equal(oldHost.database.qualified_paper_scopes,0);
 assert.match(cx.opsCommand(),/Latest signed host read failed/);
 assert.match(cx.opsCommand(),/Previous verified call snapshot, not current/);
@@ -623,6 +598,48 @@ cx.ops.trend.asset='ETH';
 assert.match(cx.opsDiagnostics(),/No retained history matches these filters/);
 cx.ops.trend.asset='';
 assert.match(cx.opsDiagnostics(),/History across signed receipts/);
+
+
+// B7/B5/B3/B2: freshness states, perp no-market-reference, champion lines.
+cx.state.evidence.host={status:'verified',forecast_issued:10,learning_settled:9};
+cx.state.evidence.performance={status:'observed',model:'prospective-logistic-persistent-v3',
+ scopes:[{asset:'BTC',horizon:5,paired_outcomes:120,unique_target_windows:100,
+  model_brier:0.24,baseline_brier:0.25,market_gain:null,champion_family:null,
+  champion_promoted_at:null,champion_market_gain:null}]};
+cx.state.evidence.captured_at=new Date(Date.now()-40*60000).toISOString();
+const staleSignals=cx.opsSignals();
+assert.match(staleSignals,/STALE/,'A 40-minute-old snapshot must render the STALE strip');
+assert.match(staleSignals,/as of/,'Stale tiles must append the as-of suffix');
+cx.state.evidence.captured_at=new Date(Date.now()-5*60000).toISOString();
+const freshSignals=cx.opsSignals();
+assert.doesNotMatch(freshSignals,/STALE/,'A 5-minute-old snapshot must not render a STALE strip');
+assert.match(freshSignals,/Snapshot captured/);
+assert.match(freshSignals,/cycle: 10 min/);
+assert.match(freshSignals,/no market reference/,'A perp scope with market_gain null must say so verbatim');
+assert.match(freshSignals,/Champion: none — market only/);
+assert.doesNotMatch(freshSignals,/Edge vs market/,'No numeric edge-vs-market figure may be invented for a perp scope');
+assert.match(freshSignals,/Slots with a champion/);
+assert.match(freshSignals,/0 \/ 1/);
+assert.doesNotMatch(freshSignals,/Incumbent/,'Signals must not render the old incumbent label');
+assert.doesNotMatch(freshSignals,/XMarket/,'Signals must not render the removed challenger page data');
+assert.doesNotMatch(staleSignals,/Incumbent/);
+assert.doesNotMatch(staleSignals,/XMarket/);
+cx.state.evidence.performance.scopes[0].market_gain=0.0123;
+cx.state.evidence.performance.scopes[0].champion_family='market-edge-family';
+cx.state.evidence.performance.scopes[0].champion_promoted_at=at;
+const marketSignals=cx.opsSignals();
+assert.match(marketSignals,/Edge vs market/);
+assert.match(marketSignals,/\+1\.23 error pts/);
+assert.match(marketSignals,/Champion: market-edge-family/);
+assert.match(marketSignals,/Base-rate comparison/,'The base-rate pair drops to a secondary line when a market headline exists');
+assert.match(cx.opsSignals(),/Perp contexts: unavailable/,'Missing estate data must render as unavailable, never fabricated');
+cx.state.evidence.host.perp_contexts={status:'recorded',venues:[{venue:'bitget',rows_24h:10,contracts:3,latest_observed_at:at}]};
+cx.state.evidence.host.venue_streams={status:'recorded',venues:[{venue:'binance',streams:4,candles_24h:100,latest_observed_at:at}]};
+assert.match(cx.opsSignals(),/Perp contexts: bitget/);
+assert.match(cx.opsSignals(),/Venue streams: binance 4/);
+assert.match(cx.opsSignals(),/Market price first/);
+assert.match(cx.opsSignals(),/Champion per slot/);
+assert.match(cx.opsSignals(),/betting stays off/);
 
 console.log('RivaL operations dashboard UI regressions passed');
 

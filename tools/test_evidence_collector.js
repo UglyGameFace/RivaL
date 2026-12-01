@@ -209,17 +209,12 @@ async function main(){
  assert.equal(receipt.host.recent_forward_calls.rows[0].outcome_up,null);
  assert.ok(!Object.hasOwn(receipt.host.recent_forward_calls.rows[0],'raw_contract'));
 
- assert.equal(receipt.host.xmarket_exports.recent_completed_days_pending,4);
- assert.equal(receipt.host.xmarket_stage,'waiting_for_completed_day_export');
- assert.equal(receipt.host.xmarket_scope_progress.length,2);
- assert.equal(receipt.host.xmarket_scope_progress[0].asset,'BTC');
- assert.equal(receipt.host.xmarket_scope_progress[0].horizon,15);
- assert.equal(receipt.host.xmarket_scope_progress[0].shadow_rows_24h,99);
- assert.equal(receipt.host.xmarket_scope_progress[0].proves_live_edge,false);
- assert.equal(receipt.host.xmarket_scope_progress[1].asset,'ETH');
- assert.equal(receipt.host.xmarket_scope_progress[1].stored_artifacts,0);
- assert.deepEqual(Array.from(receipt.host.xmarket_scope_progress[1].missing_native_sources),['kalshi']);
- assert.ok(!JSON.stringify(receipt.host.xmarket_scope_progress).includes('PRIVATE'),
+ // Retired sections removed (2026-12-01): the payload may still carry
+ // xmarket host data during version skew, but the stored receipt must
+ // contain none of it — and no private IDs from it.
+ for(const key of Object.keys(receipt.host))
+  assert.ok(!key.startsWith('xmarket'),key);
+ assert.ok(!JSON.stringify(receipt.host).includes('PRIVATE'),
   'Host-only model details and private IDs must never leave the signed receiver');
  assert.equal(receipt.host.live_call_delivery.active_channels,0);
  assert.equal(receipt.host.live_call_delivery.recent_accepted_delivery_rows,0);
@@ -243,7 +238,6 @@ async function main(){
  assert.equal(receipt.host.cycle_diagnostics.latest_insufficient_training,3);
  assert.equal(receipt.host.cycle_diagnostics.latest_issued_forecasts,96);
  assert.ok(!Object.hasOwn(receipt.host.cycle_diagnostics,'contract'));
- assert.equal(receipt.host.xmarket_exports.published[0].latest_exported_day,'2026-11-12');
  assert.equal(receipt.drive.reports[0].reason,'insufficient_exact_pairs');
  assert.equal(receipt.drive.reports[0].model_version,null,
   'A blocked scope cannot claim a fitted artifact');
@@ -459,21 +453,26 @@ async function main(){
    gate_failures:['split too small: train=0 val=0 test=12']}]}},
   {runId:'123456789'});
  assert.equal(extended.host.model_artifacts.status,'recorded');
+ // The fixture sends the OLD shape (incumbent only): the receiver
+ // cleans it into baseline_comparator with the incumbent alias kept,
+ // and the retired xmarket artifact list is dropped entirely.
+ assert.equal(extended.host.model_artifacts.baseline_comparator.model_version,
+  'prospective-logistic-persistent-v3');
+ assert.equal(extended.host.model_artifacts.baseline_comparator.family,
+  'prospective-logistic-persistent-v3 — baseline (unqualified)');
  assert.equal(extended.host.model_artifacts.incumbent.model_version,
   'prospective-logistic-persistent-v3');
- assert.equal(extended.host.model_artifacts.incumbent.weights_sha256_prefix,
+ assert.equal(extended.host.model_artifacts.baseline_comparator.weights_sha256_prefix,
   'abcdef012345');
- assert.equal(extended.host.model_artifacts.xmarket[0].artifact_sha256_prefix,
-  'deadbeef1234');
+ assert.ok(!Object.hasOwn(extended.host.model_artifacts,'xmarket'));
+ assert.ok(!JSON.stringify(extended.host.model_artifacts).includes('deadbeef1234'));
  assert.equal(extended.host.research_loop.recent_by_status.screened,3);
  assert.equal(extended.host.paper_proof.qualified_paper_scopes,0);
  assert.equal(extended.host.paper_proof.best_exact_source.promotion_status,'held');
  assert.equal(extended.host.paper_proof.best_exact_source.severe_lower_bps,-3.5);
- assert.equal(extended.host.paper_proof.xmarket_v1.scopes[0].sources_evaluated,1);
- assert.equal(extended.host.paper_proof.xmarket_v1.scopes[0].failing_checks.quote_coverage,1);
- assert.equal(extended.host.paper_proof.xmarket_v1.scope_handoff.issuing_scopes,5);
- assert.equal(extended.host.xmarket_quotes.scopes[0].entry_rows,3);
- assert.equal(extended.host.xmarket_watchdog.operational_status,'degraded');
+ assert.ok(!Object.hasOwn(extended.host.paper_proof,'xmarket_v1'));
+ assert.ok(!Object.hasOwn(extended.host,'xmarket_quotes'));
+ assert.ok(!Object.hasOwn(extended.host,'xmarket_watchdog'));
  assert.equal(extended.drive.reports[0].artifact_sha256_prefix,'abcdef012345');
  assert.deepEqual(extended.drive.reports[0].gate_failures,
   ['split too small: train=0 val=0 test=12']);
@@ -497,9 +496,9 @@ async function main(){
  assert.equal(diag2.sources.drive.last_reason,'drop_table');
  assert.equal(diag2.sources.drive.consecutive_failures,1);
  assert.equal(diag2.counters.sources_failing,3);
- // D4: paper trade counts are bounded like every other count (10M), and
- // full 12-scope XMarket coverage survives the receiver -- the old cap of
- // 8 nulled a legitimate 12 fresh / 12 expected.
+ // D4: paper trade counts are bounded like every other count (10M).
+ // The xmarket input counters the fixture still sends are retired
+ // sections now (2026-12-01): the receiver drops them, never stores.
  const bounded=cx.build({schema_version:1,captured_at:now,host:{
   xmarket_fresh_inputs:12,xmarket_expected_inputs:12,
   paper_proof:{status:'recorded',evaluated_scopes:71,fresh_scopes:12,
@@ -511,13 +510,13 @@ async function main(){
      after_cost_paper:false,valid_records:true},
     trades:10000001,gain:0.001,severe_lower_bps:1,
     promotion_status:'held'}}}},{runId:'123456789'});
- assert.equal(bounded.host.xmarket_fresh_inputs,12);
- assert.equal(bounded.host.xmarket_expected_inputs,12);
+ assert.ok(!Object.hasOwn(bounded.host,'xmarket_fresh_inputs'));
+ assert.ok(!Object.hasOwn(bounded.host,'xmarket_expected_inputs'));
  assert.ok(!Object.hasOwn(bounded.host.paper_proof.best_exact_source,'trades'));
  const unavailable=cx.build({schema_version:1,captured_at:now},{runId:'123456789'});
- assert.equal(unavailable.host.xmarket_exports,null);
+ assert.ok(!Object.hasOwn(unavailable.host,'xmarket_exports'));
  assert.equal(unavailable.host.recent_forward_calls.status,'read_unavailable');
- assert.equal(unavailable.host.xmarket_imported_scopes,null);
+ assert.ok(!Object.hasOwn(unavailable.host,'xmarket_imported_scopes'));
  assert.equal(unavailable.performance.status,'unavailable');
  assert.equal(unavailable.performance.scopes.length,0,
   'A model ID must not be mistaken for an observed scored outcome');

@@ -2602,9 +2602,8 @@ class RivalDiscordClient(discord.Client):
         """
         from parlay_bot.perpetuals.stock_thresholds import (
             ET,
-            is_snapshot_stamp,
+            current_stamp,
             is_trading_day,
-            next_snapshot_delay,
         )
 
         await self.wait_until_ready()
@@ -2612,18 +2611,27 @@ class RivalDiscordClient(discord.Client):
         async with httpx.AsyncClient(
                 timeout=httpx.Timeout(30.0)) as client:
             checked_day = None
+            last_stamp = None
             while not self.is_closed():
                 now = datetime.now(UTC)
                 day = now.astimezone(ET).date()
                 if checked_day != day:
                     checked_day = day
                     if is_trading_day(day):
-                        await self.stock_thresholds.cross_check_trading_day(
-                            client, day)
-                if is_snapshot_stamp(now):
+                        try:
+                            await self.stock_thresholds.cross_check_trading_day(
+                                client, day)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:  # noqa: BLE001 - advisory only
+                            _LOG.exception(
+                                "RivaL stock trading-day cross-check failed")
+                stamp = current_stamp(now)
+                if stamp is not None and stamp != last_stamp:
+                    last_stamp = stamp
                     try:
                         receipt = await self.stock_thresholds.capture(
-                            client, now=now)
+                            client, now=stamp)
                     except asyncio.CancelledError:
                         raise
                     except Exception:  # noqa: BLE001 - collection only
@@ -2633,12 +2641,8 @@ class RivalDiscordClient(discord.Client):
                             _LOG.info(
                                 "RivaL stock snapshot cycle receipt=%s",
                                 receipt)
-                    await asyncio.sleep(
-                        self.settings.rival_stock_collection_seconds)
-                else:
-                    await asyncio.sleep(min(
-                        next_snapshot_delay(now),
-                        self.settings.rival_stock_collection_seconds * 10))
+                await asyncio.sleep(
+                    self.settings.rival_stock_collection_seconds)
 
     async def _convergence_quote_loop(self) -> None:
         """Read-only executable book snapshots for the PM-lag re-measurement.

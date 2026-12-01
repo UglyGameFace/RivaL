@@ -80,6 +80,30 @@ def test_slug_builder_for_2026_12_01():
         "nvda-close-above-on-december-1-2026"
 
 
+def test_current_stamp_floors_to_the_grid():
+    from zoneinfo import ZoneInfo
+
+    from parlay_bot.perpetuals.stock_thresholds import current_stamp
+
+    et = ZoneInfo("America/New_York")
+
+    def at(hour, minute, second=0, day=DAY):
+        return datetime(day.year, day.month, day.day, hour, minute, second,
+                        tzinfo=et)
+
+    assert current_stamp(at(9, 29)) is None
+    assert current_stamp(at(9, 30)) == at(9, 30)
+    assert current_stamp(at(10, 7, 41)) == at(10, 0)
+    assert current_stamp(at(12, 30, 3)) == at(12, 30)
+    assert current_stamp(at(15, 0)) == at(15, 0)
+    assert current_stamp(at(15, 7, 59)) == at(15, 5)
+    assert current_stamp(at(16, 0)) == at(16, 0)
+    assert current_stamp(at(16, 20)) == at(16, 0)  # close stamp, once
+    assert current_stamp(at(10, 0, day=date(2026, 12, 25))) is None
+    assert current_stamp(at(13, 20, day=date(2026, 12, 24))) == \
+        at(13, 0, day=date(2026, 12, 24))
+
+
 def test_config_flags_default_on_for_silent_collection():
     settings = Settings()
     assert settings.rival_stock_lane_enabled is True

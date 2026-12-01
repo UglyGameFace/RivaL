@@ -11,8 +11,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import pytest
 
@@ -251,6 +253,87 @@ def test_seed_counts_from_store_reads_absolute_totals(tmp_path):
     assert streamer.counts_snapshot() == {
         "issued_total": 14468, "settled_total": 9988,
         "issued_24h": 1, "settled_24h": 1}
+
+
+@pytest.fixture(params=["sqlite", "postgres"])
+def seed_engine_store(request, tmp_path):
+    """A real hot store on each engine the bot runs, holding a minimal
+    perp_forward_audit table (the seed reads only issued_at/settled_at).
+
+    The fake store above pattern-matches SQL text and returns canned
+    rows, so it cannot catch dialect-invalid SQL. This fixture runs the
+    seed's exact SQL through the real translation layer on real
+    engines: SQLite locally, PostgreSQL in CI (RIVAL_TEST_DATABASE_URL).
+    """
+    from parlay_bot.storage.hot import PostgresHotStore, SQLiteHotStore
+
+    if request.param == "sqlite":
+        store = SQLiteHotStore(tmp_path / "seed.sqlite")
+        try:
+            yield store
+        finally:
+            store.close()
+        return
+    dsn = os.getenv("RIVAL_TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("PostgreSQL CI service required")
+    import psycopg
+    from psycopg import sql
+
+    schema = "seed_test_" + uuid.uuid4().hex
+    with psycopg.connect(dsn, autocommit=True) as connection:
+        connection.execute(
+            sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        parts = urlsplit(dsn)
+        query = dict(parse_qsl(parts.query))
+        query["options"] = (
+            query.get("options", "") + f" -c search_path={schema}").strip()
+        scoped_url = urlunsplit(
+            parts._replace(query=urlencode(query, quote_via=quote)))
+        store = PostgresHotStore(scoped_url)
+        try:
+            yield store
+        finally:
+            store.close()
+            connection.execute(
+                sql.SQL("DROP SCHEMA {} CASCADE").format(
+                    sql.Identifier(schema)))
+
+
+def test_seed_counts_from_store_on_real_engines(tmp_path, seed_engine_store):
+    """Regression (2026-12-01): the seed's settled-total aggregate was
+    SUM(settled_at IS NOT NULL) — a bare boolean inside SUM. SQLite
+    accepts that (booleans are 0/1 there); PostgreSQL has no
+    sum(boolean) and raised UndefinedFunction, so the production seed
+    failed at every bot start, the streamer's counts stayed unseeded,
+    and the board's live counts stayed null. Pin the seed's SQL against
+    both real engines so a dialect-only form cannot come back."""
+    now = datetime.now(UTC)
+    rows = [
+        (now - timedelta(hours=3), now - timedelta(hours=2)),
+        (now - timedelta(hours=5), now - timedelta(hours=4)),
+        (now - timedelta(hours=1), None),
+        (now - timedelta(hours=30), now - timedelta(hours=29)),
+        (now - timedelta(hours=40), None),
+    ]
+    with seed_engine_store.connect() as conn:
+        conn.execute(
+            "CREATE TABLE perp_forward_audit "
+            "(issued_at TEXT, settled_at TEXT)")
+        for issued, settled in rows:
+            conn.execute(
+                "INSERT INTO perp_forward_audit (issued_at, settled_at) "
+                "VALUES (?, ?)",
+                (issued.isoformat(),
+                 settled.isoformat() if settled is not None else None))
+    streamer = make_streamer(tmp_path, Capture())
+    live_stream.seed_counts_from_store(streamer, seed_engine_store)
+    assert streamer.counts_snapshot() == {
+        "issued_total": 5, "settled_total": 3,
+        "issued_24h": 3, "settled_24h": 2}
+    streamer.note_issued(at=now)
+    assert streamer.counts_snapshot()["issued_total"] == 6
+    assert streamer.counts_snapshot()["issued_24h"] == 4
 
 
 def test_snapshot_state_carries_cached_blocks(tmp_path):

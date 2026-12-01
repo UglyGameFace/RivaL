@@ -560,3 +560,56 @@ class PerpetualMarketStore:
                    FROM perp_feed_health ORDER BY venue,asset"""
             ).fetchall()
         return [dict(row) for row in rows]
+
+
+# --- Factory read APIs over perp_market_contexts (FACTORY-SPEC step 3) --
+# Point-in-time discipline: every reader filters observed_at <= the
+# caller's decision bound; nothing here ever returns a future row.
+
+def read_contexts(store, *, since=None, until=None, venue=None) -> list[dict]:
+    """Stored perp market contexts (mark/oracle/funding/OI), oldest first.
+
+    ``store`` is the relational hot store (the object PerpetualMarketStore
+    wraps). ``since``/``until`` are datetimes or ISO strings; ``until`` is
+    the decision-time bound -- rows observed after it are never returned.
+    """
+    clauses, params = [], []
+    if since is not None:
+        clauses.append("observed_at>=?")
+        params.append(since.isoformat() if hasattr(since, "isoformat") else str(since))
+    if until is not None:
+        clauses.append("observed_at<=?")
+        params.append(until.isoformat() if hasattr(until, "isoformat") else str(until))
+    if venue is not None:
+        clauses.append("venue=?")
+        params.append(str(venue))
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    with store.connect() as conn:
+        rows = conn.execute(
+            """SELECT venue,contract,quote,observed_at,mark_price,oracle_price,
+                      funding_rate,open_interest_base
+               FROM perp_market_contexts""" + where + " ORDER BY observed_at",
+            params,
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def context_history(store) -> dict:
+    """Depth of the context estate: distinct days and venues covered.
+
+    The daily track's data-readiness gate (FACTORY-SPEC §3.4) consumes
+    this: >= 28 distinct days for >= 3 venues before M2/M6 may fit.
+    """
+    with store.connect() as conn:
+        rows = conn.execute(
+            """SELECT venue, COUNT(DISTINCT substr(observed_at,1,10)) AS days,
+                      MIN(observed_at) AS first_at, MAX(observed_at) AS last_at,
+                      COUNT(*) AS rows_count
+               FROM perp_market_contexts GROUP BY venue ORDER BY venue"""
+        ).fetchall()
+    venues = {str(r["venue"]): {"days": int(r["days"]), "first_at": r["first_at"],
+                                "last_at": r["last_at"], "rows": int(r["rows_count"])}
+              for r in rows}
+    return {"venues": venues,
+            "venues_with_28_days": sum(1 for v in venues.values() if v["days"] >= 28),
+            "max_days": max((v["days"] for v in venues.values()), default=0)}

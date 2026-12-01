@@ -54,7 +54,11 @@ async def test_sweep_trains_variants_with_failure_isolation(tmp_path, monkeypatc
     assert model["factory"] == {"method_id": "M7",
                                 "family": "factory_m7_vol_compression_v1"}
     assert model["provenance"]["holdout_excluded"] is True
-    assert model["provenance"]["training_window"]["end"] == "2026-10-05T00:00:00+00:00"
+    # The variant's training window records the DERIVED boundary it
+    # actually trained under (sweep fix after the 2026-12-01 proof
+    # run): the fixture's latest permitted bar is 2026-12-01 00:00
+    # (the manifest locks Nov 3-30), so train_end = latest - 28d.
+    assert model["provenance"]["training_window"]["end"] == "2026-11-03 00:00:00+00:00"
 
     # Holdout rows (2026-11-03..2026-11-30) were excluded from the fit frames.
     variant_candles = seen_frames["variant"]["binance|BTC"][0]

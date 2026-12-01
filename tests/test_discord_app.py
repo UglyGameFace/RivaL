@@ -128,7 +128,7 @@ async def test_discord_client_registers_rival_and_data_status_without_message_in
         # Beginner-facing command discovery stays small. Previous niche
         # commands remain as functional advanced subcommands.
         assert {c.name for c in client.tree.get_commands()} == {
-            "rival", "rival-signal", "rival-stop", "rival-tools",
+            "rival", "rival-signal", "rival-stop", "rival-tools", "stocks",
         }
         tools = client.tree.get_command("rival-tools")
         assert {c.name for c in tools.commands} == {

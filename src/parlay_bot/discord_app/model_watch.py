@@ -2,7 +2,7 @@
 
 The compare card puts up to five models on trial next to each other, one
 small table per timeframe (its trial day, results, how often its calls came
-true, its edge over the main model, and where it stands). The live watch
+true, its edge over the market, and where it stands). The live watch
 post is that card posted in a channel; RivaL edits it every
 ``REFRESH_SECONDS`` and it survives restarts (``rival_model_watch``). Its
 Stop button works only for the person who started it.
@@ -75,9 +75,10 @@ def compare_embed(reports: dict[str, dict | None], *, asset: str,
               for name, report in reports.items()}
     embed = discord.Embed(
         title=f"{'📡 Live watch' if live else '🧪 Compare'} · {asset} · {len(names)} models",
-        description=("Each model next to the others, scored like the main model on the "
-                     "same candles. Edge vs main (Brier pts) = less error than the "
-                     "main model (+ is better)."),
+        description=("Each model next to the others, scored against the market price "
+                     "at issuance on the same candles. Edge vs market (Brier pts) = "
+                     "less error than the market price at issuance (+ is better; on "
+                     "evidence from before the rework, vs the baseline model)."),
         color=discord.Color.blurple(),
     )
     missing = [labels[name] for name, report in reports.items() if not report or not report["horizons"]]
@@ -108,7 +109,7 @@ def compare_embed(reports: dict[str, dict | None], *, asset: str,
             name, h = max(judged, key=lambda r: r[1]["gain"])
             lead = (f"Best here: **{name}** ({_pts(h['gain'])} points, day "
                     f"{h['days']}/{MIN_DAYS})." if h["gain"] > LEVEL_WITHIN
-                    else "None of these is beating the main model here yet.")
+                    else "None of these is beating the market here yet.")
         embed.add_field(name=f"📏 {horizon}-min",
                         value=table + lead, inline=False)
     if missing:

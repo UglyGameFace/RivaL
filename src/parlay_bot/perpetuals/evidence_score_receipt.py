@@ -95,6 +95,70 @@ def summarize_rows(asset: str, rows: list[dict]) -> list[dict]:
     return results
 
 
+def attach_champions(scopes: list[dict], champions: list[dict]) -> list[dict]:
+    """Add Step 4.5 champion fields to receipt scopes (additive only).
+
+    ``champions`` are champion-registry records shaped {asset,
+    horizon_minutes, venue, contract, quote, family, promoted_at} for
+    slots currently holding a promoted champion. A receipt scope is
+    (asset, horizon) and spans venues, so the scope carries the full
+    per-slot list, plus a single ``champion_family`` /
+    ``champion_promoted_at`` only when the championed slots agree on one
+    family (promoted_at is then the earliest of theirs) — otherwise both
+    are null. No existing scope field is changed; a scope with no
+    champion states it with nulls, which the board renders as
+    "Champion: none — market only". The v3 section this receipt publishes
+    is the frozen historical comparator under the three-layer baseline;
+    it is not the bar any challenger must clear.
+    """
+    by_scope: dict[tuple, list[dict]] = defaultdict(list)
+    for record in champions:
+        by_scope[(record["asset"], record["horizon_minutes"])].append(record)
+    for scope in scopes:
+        slots = by_scope.get((scope["asset"], scope["horizon"]), [])
+        scope["champion_slots"] = slots
+        families = {slot["family"] for slot in slots}
+        if len(families) == 1:
+            scope["champion_family"] = families.pop()
+            scope["champion_promoted_at"] = min(
+                slot["promoted_at"] for slot in slots)
+        else:
+            scope["champion_family"] = None
+            scope["champion_promoted_at"] = None
+    return scopes
+
+
+def _champion_records(store, now: datetime) -> list[dict]:
+    """Read the champion registry for the receipt; fail soft to none.
+
+    The registry table (and its Step 4.5 columns) may not exist yet on a
+    database the reworked bot has not initialized; a receipt must still
+    publish, with every scope honestly champion-less.
+    """
+    try:
+        with store.connect() as conn:
+            exists = conn.execute(
+                "SELECT to_regclass(?) AS tab", ("rival_family_promotion",)
+            ).fetchone()["tab"]
+            if not exists:
+                return []
+            rows = conn.execute(
+                """SELECT asset,horizon_minutes,venue,contract,quote,
+                          selected_family,promoted_at
+                   FROM rival_family_promotion
+                   WHERE status='promoted_paper'
+                     AND selected_family IS NOT NULL"""
+            ).fetchall()
+        return [{
+            "asset": row["asset"], "horizon_minutes": row["horizon_minutes"],
+            "venue": row["venue"], "contract": row["contract"],
+            "quote": row["quote"], "family": row["selected_family"],
+            "promoted_at": row["promoted_at"],
+        } for row in rows]
+    except Exception:  # noqa: BLE001 - the receipt degrades, never dies
+        return []
+
+
 def _scope_rows(conn, asset: str, horizon: int, now: datetime) -> list[dict]:
     """Bound each asset/horizon separately; busy horizons cannot hide others.
 
@@ -151,6 +215,7 @@ def read_scores() -> dict:
                     scopes.extend(summarize_rows(asset, rows))
                 except Exception:  # noqa: BLE001 - isolate each asset/horizon read
                     failures += 1
+        attach_champions(scopes, _champion_records(store, now))
         return {
             "status": "observed" if scopes and not failures else
                       "partial" if scopes else "unavailable" if failures else "no_pairs",

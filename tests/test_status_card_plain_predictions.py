@@ -46,9 +46,9 @@ def test_the_field_leads_with_a_count_and_the_closest_three_in_plain_words():
                        "Examples below are ordered by observation time, not accuracy.")
     assert lines[1:1 + SHOWN_CLOSEST] == [
         ("• pattern test A [scope unspecified]: day 12 of 21, 2731 results (minimum met), "
-        "behind the main model on raw score; full gates unverified"),
+        "behind the market reference on raw score; full gates unverified"),
         ("• pattern test B [scope unspecified]: day 12 of 21, 2731 results (minimum met), "
-        "behind the main model on raw score; full gates unverified"),
+        "behind the market reference on raw score; full gates unverified"),
         ("• 6-year model (5-min) [scope unspecified]: day 8 of 21, "
          "1920 results (minimum met), ahead on raw score; qualification pending; full gates unverified"),
     ]
@@ -84,7 +84,7 @@ def test_versions_of_one_model_are_one_line_led_by_the_furthest():
          "📊 pooled_15m_bbbbbbbbbbbb: day 8/21 · 649/150 targets · gain +0.0001"),
     ])
     assert lines[1] == ("• 6-year model (15-min) (2 versions) [scope unspecified]: "
-                        "day 8 of 21, 649 results (minimum met), level with the main model; "
+                        "day 8 of 21, 649 results (minimum met), level with the market reference; "
                         "full gates unverified")
 
 
@@ -95,7 +95,7 @@ def test_lines_it_cannot_read_are_kept_as_they_were():
 
 
 def test_family_names():
-    assert family_words("calib_incumbent_v1") == "calibrated main model"
+    assert family_words("calib_incumbent_v1") == "calibrated baseline"
     assert family_words("flow_v1_venue") == "order-flow test 1, per exchange"
     assert family_words("pooled_5m_1273de73aa15_venue") == (
         "6-year model (5-min), per exchange")

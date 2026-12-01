@@ -766,18 +766,36 @@ async def signal_embed(
         incumbent_brier = evidence.get("incumbent_brier")
         if challenger_brier is not None and incumbent_brier is not None:
             track_lines.append(
-                f"Vs the main model on the same candles: error score "
-                f"{incumbent_brier:.4f} (current) vs {challenger_brier:.4f} (combined); "
+                f"Vs the baseline model on the same candles: error score "
+                f"{incumbent_brier:.4f} (baseline) vs {challenger_brier:.4f} (combined); "
                 "lower is better."
             )
         else:
-            track_lines.append("Couldn't compare with the main model.")
+            track_lines.append("Couldn't compare with the baseline model.")
     else:
         track_lines.append(
             f"All exchanges: {global_count:,} finished"
         + (f" • right {global_hit:.1%}"
            if global_hit is not None else " • not enough scored yet")
     )
+        # Step 4.5: name the slot's champion where the registry has one;
+        # where none exists the slot's model-baseline is the market only,
+        # stated plainly. One primary-key registry read; a failure here
+        # never blocks the signal.
+        try:
+            record = FamilyPromotion(market.store).champion(
+                asset=asset, venue=chosen["venue"],
+                contract=chosen.get("contract"), quote=chosen.get("quote"),
+                horizon=horizon_minutes)
+        except Exception:  # noqa: BLE001 - disclosure only
+            record = None
+        if record and record.get("family"):
+            since = (record["promoted_at"] or "")[:10]
+            track_lines.append(
+                f"Champion here: {record['family']}"
+                + (f" (champion since {since})" if since else ""))
+        else:
+            track_lines.append("Champion: none — market only")
     track_lines.append(
         "Exchanges tend to move together, so these aren't fully separate "
         "results. It hasn't been shown to make money after fees."

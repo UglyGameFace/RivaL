@@ -986,6 +986,42 @@ async def load_binance_frame(asset: str, cache: Path, last_month: str, *,
     return k, frame_features(k, btc, asset), coverage
 
 
+def _reference_candles(args) -> dict | None:
+    """BTC reference candles per venue for the sweep's v3 frame build.
+
+    The lane frames carry only the target asset; the v3 builder needs
+    the same venue's BTC closes for the cross-asset groups (the v1
+    manifest loader consumed them internally when it built the lane's
+    v1 frames). Best-effort by design: a source that cannot be
+    restored leaves its venue out, and that stream's cross-asset
+    features stay NaN (group-mean under the standardiser) instead of
+    failing the run.
+    """
+    reference: dict = {}
+    if args.manifests_dir is not None:
+        try:
+            ref_frames, _ = load_frames_manifests(
+                args.manifests_dir, target_asset="BTC")
+            for key, (candles, _) in ref_frames.items():
+                reference[key.split("|", 1)[0]] = candles
+        except Exception as exc:  # noqa: BLE001 - auxiliary context, never fatal
+            print(f"BTC reference manifests unavailable: {type(exc).__name__}")
+    if args.binance_cache is not None and args.binance_last_month:
+        try:
+            from datetime import date as _date
+
+            through = (
+                _date.fromisoformat(args.binance_through_day)
+                if args.binance_through_day else None)
+            candles, _, _ = asyncio.run(load_binance_frame(
+                "BTC", args.binance_cache, args.binance_last_month,
+                through_day=through))
+            reference["binance"] = candles
+        except Exception as exc:  # noqa: BLE001 - auxiliary context, never fatal
+            print(f"BTC reference Binance frame unavailable: {type(exc).__name__}")
+    return reference or None
+
+
 def _git_sha() -> str:
     try:
         return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -1129,8 +1165,11 @@ def main(argv: list[str] | None = None, *, weekly: bool = False) -> int:
     if shared_run:
         from parlay_bot.research.weekly_archive import train_weekly_archive
 
+        reference_frames = (
+            _reference_candles(args) if args.asset != "BTC" else None)
         return asyncio.run(train_weekly_archive(
             frames, training=training, census=census, out=args.out, publish=args.publish,
+            reference_frames=reference_frames,
         ))
     result = train_run(frames, **training)
     report = dict(result["report"])

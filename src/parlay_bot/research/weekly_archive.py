@@ -77,7 +77,14 @@ def _fit_run(module, frames: dict, training: dict, **variant) -> tuple[dict, dic
         return report, None, "blocked"
     if result["artifact"] is None:
         return report, None, "rejected"
-    model = module.validate(result["artifact"])
+    # A fit that trained under a non-default feature contract (the
+    # factory sweep's v3 variants) validates against that contract;
+    # every other fit keeps the module's default validation.
+    contract = variant.get("contract")
+    if contract is not None:
+        model = module.validate(result["artifact"], contract=contract)
+    else:
+        model = module.validate(result["artifact"])
     if len(_encode(model)) > MAX_RESEARCH_DOCUMENT_BYTES:
         return {**report, "gates_passed": False,
                 "gate_failures": ["portable artifact exceeds the Drive import limit"]}, None, "rejected"
@@ -143,12 +150,16 @@ async def _train_variant(drive, request: dict, *, common: dict, full: dict,
 
 
 async def train_weekly_archive(frames: dict, *, training: dict, census: dict,
-                               out: Path, publish: bool) -> int:
+                               out: Path, publish: bool,
+                               reference_frames: dict | None = None) -> int:
     """Train the four ordinary families and at most one requested variant per scope.
 
     regime_v2 is retired (spec rival-regime-live-learning-spec-20261108,
     D10): it no longer trains here; the live-learning families replace
     it and train themselves in the bot.
+    ``reference_frames`` carries BTC reference candles per venue for
+    the factory sweep's v3 frame build (cross-asset groups); the lane
+    frames themselves carry only the target asset.
     """
     asset, horizon = training["asset"], training["horizon"]
     through = training["trained_through"]
@@ -156,6 +167,23 @@ async def train_weekly_archive(frames: dict, *, training: dict, census: dict,
     common = _window(full, through=through, first="2021-01-01")
     drive = _drive(Settings()) if publish else None
     errors = False
+    xmarket_inputs: dict = {}
+
+    async def _xmarket_market_data() -> dict:
+        # One acquisition per run, shared by the xmarket family and
+        # the factory sweep's v3 frames (prediction-market group).
+        if "data" not in xmarket_inputs:
+            from parlay_bot.research.xmarket_history import (
+                load_local_inputs,
+                weekly_inputs_once,
+            )
+
+            cache = out.parent / "data" / "xmarket-inputs"
+            xmarket_inputs["data"] = (
+                await weekly_inputs_once(drive, asset=asset, through=through, cache=cache)
+                if drive is not None else
+                load_local_inputs(cache, asset=asset) if cache.is_dir() else {})
+        return xmarket_inputs["data"]
     try:
         if drive is not None and horizon == 5:
             request = await next_scheduled_request(drive, asset)
@@ -169,15 +197,7 @@ async def train_weekly_archive(frames: dict, *, training: dict, census: dict,
             try:
                 extra = {}
                 if module is xmarket_training:
-                    from parlay_bot.research.xmarket_history import (
-                        load_local_inputs,
-                        weekly_inputs_once,
-                    )
-                    cache = out.parent / "data" / "xmarket-inputs"
-                    market_data = (await weekly_inputs_once(drive, asset=asset, through=through, cache=cache)
-                                   if drive is not None else
-                                   load_local_inputs(cache, asset=asset) if cache.is_dir() else {})
-                    extra["market_data"] = market_data
+                    extra["market_data"] = await _xmarket_market_data()
                 report, model, status = _fit(module, common, training, **extra)
                 if module is volcal_training:
                     # Compare a pre-scheduled group ablation with the full
@@ -239,11 +259,18 @@ async def train_weekly_archive(frames: dict, *, training: dict, census: dict,
             registry = None
             print("factory registry failed to load; sweep skipped")
         if registry is not None:
+            try:
+                sweep_market = await _xmarket_market_data()
+            except Exception:  # noqa: BLE001 - market group stays NaN, fits continue
+                sweep_market = {}
+                print("xmarket inputs unavailable for factory frames; "
+                      "prediction-market group NaN this run")
             await _sweep_factory(
                 registry, common=common, training=training, census=census,
                 out=out, drive=drive, asset=asset, horizon=horizon,
                 run_id=str(training.get("run_id")
-                           or f"weekly-{asset}-{horizon}-{through}"))
+                           or f"weekly-{asset}-{horizon}-{through}"),
+                market_data=sweep_market, reference_frames=reference_frames)
             # Automatic retirement pass (step 8) runs on the same
             # ledger this run just wrote.
             try:
@@ -330,10 +357,58 @@ def _exclude_holdout(frames: dict) -> dict:
     return bounded
 
 
+def _build_v3_frames(frames: dict, *, asset: str, market_data: dict | None,
+                     reference_frames: dict | None) -> dict:
+    """Build contract-v3 feature frames for one lane, once per run.
+
+    The v3 builder's per-row loops are the sweep's hot spot (~1.2 min
+    per 500k-bar stream), so frames are built a single time from the
+    holdout-excluded candles and shared by every variant in the lane;
+    variants differ only by their group masks. ``venues`` (cross-venue
+    group) comes from the lane frames' own closes; ``market``
+    (prediction-market group) from the xmarket weekly inputs the same
+    run already restored -- absent inputs leave the group NaN, never
+    imputed. ``contexts`` stays None: the perp-context table lives in
+    the bot's Postgres with no export path to this job yet, so that
+    group is defined-but-unfed (NaN) until the export slice lands.
+    """
+    from parlay_bot.research import archive_features_v3 as features_v3
+    from parlay_bot.research.xmarket_history import export_market_probabilities
+
+    market = None
+    if market_data:
+        points = export_market_probabilities(market_data, asset=asset)
+        if points.get("polymarket") or points.get("kalshi"):
+            market = points
+    venues = {key.split("|", 1)[0]: candles
+              for key, (candles, _) in frames.items()}
+    built = {}
+    for key, (candles, _) in frames.items():
+        btc = None
+        if asset != "BTC" and reference_frames:
+            reference = reference_frames.get(key.split("|", 1)[0])
+            if reference is not None:
+                btc = reference[["close"]] if hasattr(reference, "columns") else reference
+        built[key] = (candles, features_v3.frame_features(
+            candles, btc, asset, contexts=None, market=market, venues=venues))
+    return built
+
+
 async def _sweep_factory(registry, *, common: dict, training: dict, census: dict,
                          out: Path, drive, asset: str, horizon: int,
-                         run_id: str) -> None:
-    """Fit the registry variants for one (asset, horizon) lane."""
+                         run_id: str, market_data: dict | None = None,
+                         reference_frames: dict | None = None) -> None:
+    """Fit the registry variants for one (asset, horizon) lane.
+
+    Variants train on contract-v3 frames with native v3 masks
+    (FACTORY migration PR 2): every registry group the v3 contract
+    expresses is kept or masked exactly as the entry declares. A
+    registry group the contract cannot express yet (book_depth, whose
+    features are joined from the depth estate by a separate builder)
+    is NOT silently dropped: the variant trains on its remaining
+    groups and the report names the unavailable groups.
+    """
+    from parlay_bot.research import archive_features_v3 as features_v3
     from parlay_bot.research.factory_trials import record_trial
 
     variant_frames = None
@@ -362,10 +437,21 @@ async def _sweep_factory(registry, *, common: dict, training: dict, census: dict
             continue
         if asset not in entry.assets or horizon not in entry.horizons:
             continue
+        unavailable: list[str] = []
         try:
             if variant_frames is None:
-                variant_frames = _exclude_holdout(common)
-            variant = {"groups_off": entry.v1_groups_off()}
+                variant_frames = _build_v3_frames(
+                    _exclude_holdout(common), asset=asset,
+                    market_data=market_data, reference_frames=reference_frames)
+            kept = [g for g in entry.feature_groups if g in features_v3.GROUPS]
+            unavailable = [g for g in entry.feature_groups
+                           if g not in features_v3.GROUPS]
+            variant = {
+                "groups_off": tuple(
+                    g for g in features_v3.GROUPS if g not in kept),
+                "contract": features_v3,
+                "allow_all_groups": True,
+            }
             if entry.label == "leg_end_timing":
                 # Hazard-timing variants train on leg-end labels, never
                 # direction; their artifacts are gated offline and are
@@ -378,9 +464,15 @@ async def _sweep_factory(registry, *, common: dict, training: dict, census: dict
             report = {"gates_passed": False,
                       "gate_failures": [f"training_exception:{type(exc).__name__}"]}
         stamp = {"method_id": entry.method_id, "family": entry.family}
+        if unavailable:
+            stamp["feature_groups_unavailable"] = unavailable
         report = {**report, "training_status": status, "asset": asset,
                   "horizon_minutes": horizon, "family": entry.family,
                   "factory": stamp}
+        if unavailable:
+            report["feature_groups_unavailable"] = unavailable
+            print(f"{entry.family} {asset} {horizon}m: feature groups "
+                  f"unavailable under contract v3: {unavailable}")
         if model is not None:
             provenance = dict(model.get("provenance") or {})
             provenance["holdout_excluded"] = True
@@ -396,5 +488,6 @@ async def _sweep_factory(registry, *, common: dict, training: dict, census: dict
                     report, kind="report")
         _record(status if status in ("passed", "rejected", "blocked") else "error",
                 report.get("gate_failures", ()),
-                feature_digest=report.get("feature_digest"))
+                feature_digest=report.get("feature_digest")
+                or features_v3.FEATURE_DIGEST)
         print(f"{entry.family} {asset} {horizon}m: {status}")

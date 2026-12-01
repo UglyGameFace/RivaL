@@ -231,7 +231,7 @@ def test_calls_are_summarized_not_listed(tmp_path):
     text = _render(store)
     assert "We made 3 calls today" in text
     assert "Score so far: 1 win · 1 loss" in text
-    assert "Still waiting on 1 call" in text
+    assert "1 more waiting for final answers" in text
     # Biggest difference first, in plain words.
     assert ("Nvidia (NVDA): we said 45% chance of going up — "
             "traders said 96%") in text

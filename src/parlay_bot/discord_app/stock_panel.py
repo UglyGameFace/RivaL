@@ -159,7 +159,9 @@ def read_stock_panel(store, now: datetime) -> dict:
 # ---------------------------------------------------------------------------
 
 def _plural(count: int, word: str) -> str:
-    return f"{count} {word}" + ("" if count == 1 else "s")
+    if count == 1:
+        return f"{count} {word}"
+    return f"{count} {word}" + ("es" if word.endswith("s") else "s")
 
 
 def _score_module(data: dict) -> str:
@@ -174,41 +176,46 @@ def _score_module(data: dict) -> str:
     first = (f"We made {_plural(len(calls), 'call')} today. "
              f"{scored} have a final score so far.")
     lines = [first]
-    if scored:
-        lines.append(f"Score so far: {_plural(wins, 'win')} · "
-                     f"{_plural(losses, 'loss')}")
     waiting = len(calls) - scored
-    if waiting:
+    if scored:
+        line = (f"Score so far: {_plural(wins, 'win')} · "
+                f"{_plural(losses, 'loss')}")
+        if waiting:
+            line += (f" ({waiting} more waiting for final answers "
+                     "after the market closes)")
+        lines.append(line)
+    elif waiting:
         lines.append(f"Still waiting on {_plural(waiting, 'call')} — "
                      "the final answers come in after the market "
                      "closes.")
     return "\n".join(lines)
 
 
-def _ladder_line(markets: list[dict]) -> str | None:
+def _ladder_line(markets: list[dict], prefix: str = "") -> str | None:
     """One line for a whole strike ladder: where traders draw the line."""
     priced = [m for m in markets if m.get("price") is not None
               and m.get("strike_low") is not None]
     if not priced:
         return None
-    name = _plain_name(priced[0]["underlying"]).split(" (")[0]
+    name = ("" if prefix else
+            _plain_name(priced[0]["underlying"]).split(" (")[0] + " ")
     likely = [m for m in priced if float(m["price"]) >= 0.5]
     unlikely = [m for m in priced if float(m["price"]) < 0.5]
     if likely and unlikely:
         top = max(float(m["strike_low"]) for m in likely)
         bottom = min(float(m["strike_low"]) for m in unlikely)
-        return (f"{name} price ladder: traders think it ends the day "
-                f"above ${top:,.0f}, but not above ${bottom:,.0f} "
-                f"({len(priced)} prices watched).")
+        return (f"{prefix}{name}price ladder: traders think it ends "
+                f"the day above ${top:,.0f}, but not above "
+                f"${bottom:,.0f} ({len(priced)} prices watched).")
     if likely:
         top = max(float(m["strike_low"]) for m in likely)
-        return (f"{name} price ladder: traders think it ends the day "
-                f"above every price on the ladder, even ${top:,.0f} "
-                f"({len(priced)} prices watched).")
+        return (f"{prefix}{name}price ladder: traders think it ends "
+                f"the day above every price on the ladder, even "
+                f"${top:,.0f} ({len(priced)} prices watched).")
     bottom = min(float(m["strike_low"]) for m in unlikely)
-    return (f"{name} price ladder: traders think it ends the day "
-            f"below every price on the ladder, even ${bottom:,.0f} "
-            f"({len(priced)} prices watched).")
+    return (f"{prefix}{name}price ladder: traders think it ends "
+            f"the day below every price on the ladder, even "
+            f"${bottom:,.0f} ({len(priced)} prices watched).")
 
 
 def _indexes_module(data: dict) -> str | None:
@@ -221,15 +228,23 @@ def _indexes_module(data: dict) -> str | None:
     for underlying in INDEX_UNDERLYINGS:
         duds = [m for m in markets if m["underlying"] == underlying
                 and m["family"] == "dud"]
-        if duds:
+        ladders = [m for m in markets if m["underlying"] == underlying
+                   and m["family"] == "closes_above"]
+        ladder = _ladder_line(ladders) if ladders else None
+        if duds and ladder:
+            # One line per index: the up-chance rides on the ladder
+            # line instead of taking a line of its own.
+            chances = "".join(
+                f"traders say {_pct(m.get('price'))} chance of going "
+                f"up ({_venue(m['venue'])}); " for m in duds)
+            prefix = f"{_plain_name(underlying)}: {chances}"
+            lines.append(_ladder_line(ladders, prefix=prefix))
+        elif duds:
             chances = " · ".join(
                 f"{_pct(m.get('price'))} chance of going up "
                 f"({_venue(m['venue'])})" for m in duds)
             lines.append(f"{_plain_name(underlying)}: {chances}")
-        ladders = [m for m in markets if m["underlying"] == underlying
-                   and m["family"] == "closes_above"]
-        ladder = _ladder_line(ladders)
-        if ladder:
+        elif ladder:
             lines.append(ladder)
     ranges = [m for m in markets if m["family"] == "range"]
     if ranges:
@@ -250,7 +265,7 @@ def _stocks_module(data: dict) -> str | None:
         by_name.setdefault(market["underlying"], market)
     parts = [f"{u}: {_pct(by_name[u].get('price'))} chance of going up"
              for u in NAME_UNDERLYINGS if u in by_name]
-    lines = [" · ".join(parts[i:i + 3]) for i in range(0, len(parts), 3)]
+    lines = [" · ".join(parts[i:i + 4]) for i in range(0, len(parts), 4)]
     ladders = [m for m in data["markets"]
                if m["underlying"] in NAME_UNDERLYINGS
                and m["family"] == "closes_above"]
@@ -268,11 +283,23 @@ def _calls_module(data: dict) -> str | None:
     ups = sum(1 for c in calls if str(c["direction"]).lower() == "yes")
     downs = len(calls) - ups
     lines = [f"We said UP on {ups} calls and DOWN on {downs}."]
-    ranked = sorted(
+    ranked_all = sorted(
         calls,
         key=lambda c: abs(float(c["probability_yes"])
                           - float(c["market_yes_at_issue"])),
-        reverse=True)[:3]
+        reverse=True)
+    ranked = []
+    seen = set()
+    for call in ranked_all:
+        # The same market is called at both windows; show each
+        # market's biggest difference once, never a duplicate line.
+        key = (call["venue"], call["underlying"])
+        if key in seen:
+            continue
+        seen.add(key)
+        ranked.append(call)
+        if len(ranked) == 3:
+            break
     if ranked:
         lines.append("Where we differed most from traders:")
         for call in ranked:

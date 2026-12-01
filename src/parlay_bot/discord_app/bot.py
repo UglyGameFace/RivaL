@@ -101,6 +101,7 @@ from parlay_bot.perpetuals.settlement_index import (
 )
 from parlay_bot.perpetuals.shadow_monitor import ShadowLearningMonitor
 from parlay_bot.perpetuals.spike_watch import SpikeWatch
+from parlay_bot.perpetuals.stock_thresholds import StockThresholdsRecorder
 from parlay_bot.perpetuals.stream_quotes import StreamingBookHub
 from parlay_bot.perpetuals.stream_shadow import SUPPORTED_VENUES, StreamShadowLedger
 from parlay_bot.perpetuals.threshold_markets import ThresholdMarketsRecorder
@@ -709,6 +710,12 @@ class RivalDiscordClient(discord.Client):
         # recorded how threshold markets settled. Recording only.
         self.threshold_outcomes = ThresholdOutcomeSettler(self.store)
         self._n1_collection_task: asyncio.Task[None] | None = None
+        # Stock prediction-markets lane, slice 1 (2026-12-01): shadow
+        # collection only -- Kalshi/Polymarket stock daily markets and
+        # Yahoo underlying levels on the hybrid session grid. Silent:
+        # no issuance, no grading, no Discord output.
+        self.stock_thresholds = StockThresholdsRecorder(self.store)
+        self._stock_collection_task: asyncio.Task[None] | None = None
         self.kalshi_forward = KalshiForwardResearch(self.store)
         self.kalshi_browser = KalshiCryptoBrowser(forward=self.kalshi_forward)
         # Owner-triggered personal-only reference; never feed to AI,
@@ -1758,6 +1765,15 @@ class RivalDiscordClient(discord.Client):
                     "(hourly public-API snapshots; forward sample accrues "
                     "from today)"
                 )
+        if self.settings.rival_stock_lane_enabled \
+                and self._stock_collection_task is None:
+            self._stock_collection_task = self._spawn_worker(
+                self._stock_collection_loop(), name="rival-stock-collection",
+            )
+            _LOG.info(
+                "RivaL stock prediction-market shadow collection started "
+                "(public-API snapshots on the session grid; silent)"
+            )
         if (self.current_collector is not None or self.oddspapi_collector is not None or self.the_odds_api_collector is not None) and self._sports_task is None:
             self._sports_task = self._spawn_worker(
                 self._sports_loop(), name="rival-sports-current-refresh",
@@ -2573,6 +2589,56 @@ class RivalDiscordClient(discord.Client):
                 if resolved:
                     _LOG.info(
                         "RivaL threshold outcomes resolved=%d", resolved)
+
+    async def _stock_collection_loop(self) -> None:
+        """Shadow collection for the stock prediction-markets lane.
+
+        Slice 1 (2026-12-01): on trading days only, snapshot the open
+        Kalshi/Polymarket stock daily markets and the Yahoo underlying
+        levels on the hybrid session grid (15 min to 15:00 ET, then
+        5 min to the close). Collection only and silent -- nothing
+        issues, grades or posts from these rows yet, and a failure here
+        can never touch the bot's other work.
+        """
+        from parlay_bot.perpetuals.stock_thresholds import (
+            ET,
+            is_snapshot_stamp,
+            is_trading_day,
+            next_snapshot_delay,
+        )
+
+        await self.wait_until_ready()
+        await asyncio.to_thread(self.stock_thresholds.initialize)
+        async with httpx.AsyncClient(
+                timeout=httpx.Timeout(30.0)) as client:
+            checked_day = None
+            while not self.is_closed():
+                now = datetime.now(UTC)
+                day = now.astimezone(ET).date()
+                if checked_day != day:
+                    checked_day = day
+                    if is_trading_day(day):
+                        await self.stock_thresholds.cross_check_trading_day(
+                            client, day)
+                if is_snapshot_stamp(now):
+                    try:
+                        receipt = await self.stock_thresholds.capture(
+                            client, now=now)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001 - collection only
+                        _LOG.exception("RivaL stock collection cycle failed")
+                    else:
+                        if receipt.get("trading_day"):
+                            _LOG.info(
+                                "RivaL stock snapshot cycle receipt=%s",
+                                receipt)
+                    await asyncio.sleep(
+                        self.settings.rival_stock_collection_seconds)
+                else:
+                    await asyncio.sleep(min(
+                        next_snapshot_delay(now),
+                        self.settings.rival_stock_collection_seconds * 10))
 
     async def _convergence_quote_loop(self) -> None:
         """Read-only executable book snapshots for the PM-lag re-measurement.

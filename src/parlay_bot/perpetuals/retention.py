@@ -150,6 +150,14 @@ AGED_TABLES = (
     ("rival_forward_path_targets", "issued_at", 35),
     ("rival_advance_forecasts", "issued_at", 45),
     ("rival_advance_readiness", "checked_at", 45),
+    # Stock lane snapshots (slice 1, 2026-12-01): 35 days, registered in
+    # the same change that created the tables -- the gate-window-plus-
+    # margin sizing above. Issuance features will be frozen into the
+    # calls table, so nothing downstream re-reads raw snapshots past
+    # this window. The markets dimension and (later) calls/grades are
+    # permanent and deliberately absent here.
+    ("rival_stock_market_snapshots", "snapshot_at", 35),
+    ("rival_stock_underlying_snapshots", "snapshot_at", 35),
 )
 
 # A shadow row is folded when a score-hours bucket exists on exactly the

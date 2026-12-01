@@ -1,0 +1,954 @@
+"""Stock prediction-market snapshots: the stock lane's shadow collection.
+
+Slice 1 of the stock prediction-markets lane (FINAL-DESIGN 2026-12-01):
+collectors + storage + retention only. No issuance, no grading, no gate,
+no Discord output -- the lane accrues silently, exactly like the N1
+recorders it mirrors (``kalshi_thresholds.py`` / ``threshold_markets.py``).
+
+Venues, all public unauthenticated reads (proven from this VM and from
+inside the production container, 2026-12-01):
+
+- Kalshi (``api.elections.kalshi.com``): the daily Up/Down pair
+  (KXINXDUD / KXNASDAQDUD) and the full daily range ladders (KXINX /
+  KXNASDAQ100) are snapshotted; the hourly above/below pair (KXINXU /
+  KXNASDAQ100U) is catalog-only in this phase -- enumerated with cursor
+  pagination and counted, never snapshotted (200+ open markets per
+  series would more than triple the snapshot universe for strikes that
+  mostly duplicate the daily close).
+- Polymarket (Gamma): the nine Daily Up/Down series (SPX, SPY and the
+  seven single names) addressed by a date-name slug builder, plus the
+  Closes Above strike ladders discovered per underlying.
+- Yahoo Finance chart API: underlying levels for SPY, QQQ, ^GSPC, ^NDX,
+  ^VIX, ES=F, NQ=F and the seven single names. Yahoo is an unofficial
+  endpoint: it sits behind a replaceable-source wrapper and a non-200
+  is logged as an alert, never silently swallowed.
+
+Storage corrects the recorder-table wound directly: terms, rules,
+settlement pin, tie rule and fee schedule persist ONCE per market in
+``rival_stock_markets`` (surrogate integer ``market_key``); snapshots
+carry only the key and top-of-book numbers. Both snapshot tables are in
+``retention.AGED_TABLES`` at 35 days from this first change.
+
+Settlement pins are stored per market at discovery, never recomputed:
+Kalshi grades (in a later slice) only on Kalshi's published result;
+Polymarket SPX Up/Down pins to the WSJ close, SPY and every single name
+to the Pyth Equity.US close; Up/Down ties are 50-50, Closes Above ties
+resolve No. Calls-only: no order is ever placed from this module.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import math
+import re
+import threading
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
+import httpx
+
+_LOG = logging.getLogger(__name__)
+
+KALSHI_BASE = "https://api.elections.kalshi.com/trade-api/v2"
+GAMMA_BASE = "https://gamma-api.polymarket.com"
+CLOB_BASE = "https://clob.polymarket.com"
+YAHOO_BASE = "https://query1.finance.yahoo.com/v8/finance/chart"
+YAHOO_FALLBACK_BASE = "https://query2.finance.yahoo.com/v8/finance/chart"
+NASDAQ_BASE = "https://api.nasdaq.com/api"
+ET = ZoneInfo("America/New_York")
+
+# ---------------------------------------------------------------------------
+# Trading-day calendar: static NYSE table (official hours & calendars page,
+# transcribed 2026-12-01; see RESEARCH-data-sources.md lane B2). The static
+# table is authoritative for gating; live sources only cross-check it.
+# ---------------------------------------------------------------------------
+
+NYSE_HOLIDAYS: frozenset[date] = frozenset({
+    # 2026
+    date(2026, 1, 1), date(2026, 1, 19), date(2026, 2, 16),
+    date(2026, 4, 3), date(2026, 5, 25), date(2026, 6, 19),
+    date(2026, 7, 3), date(2026, 9, 7), date(2026, 11, 26),
+    date(2026, 12, 25),
+    # 2027 (Juneteenth, Independence Day and Christmas observed on the
+    # adjacent weekday, per the NYSE table)
+    date(2027, 1, 1), date(2027, 1, 18), date(2027, 2, 15),
+    date(2027, 3, 26), date(2027, 5, 31), date(2027, 6, 18),
+    date(2027, 7, 5), date(2027, 9, 6), date(2027, 11, 25),
+    date(2027, 12, 24),
+})
+
+# 1:00 p.m. ET closes. 2027-12-24 is a full holiday (Christmas observed),
+# not an early close.
+NYSE_EARLY_CLOSES: frozenset[date] = frozenset({
+    date(2026, 11, 27), date(2026, 12, 24),
+    date(2027, 11, 26),
+})
+
+
+def is_trading_day(day: date) -> bool:
+    """True when the NYSE regular session runs on ``day``."""
+    return day.weekday() < 5 and day not in NYSE_HOLIDAYS
+
+
+def session_close(day: date) -> time:
+    """The regular-session close for ``day`` (13:00 ET on early closes)."""
+    return time(13, 0) if day in NYSE_EARLY_CLOSES else time(16, 0)
+
+
+def is_snapshot_stamp(moment: datetime) -> bool:
+    """Hybrid cadence: 15 min 09:30-15:00 ET, then 5 min to the close.
+
+    Stamps are the session grid itself: :00/:15/:30/:45 up to 15:00,
+    every 5 minutes after, and the close stamp (16:00, or 13:00 on an
+    early-close day). Non-trading days have no stamps at all.
+    """
+    local = moment.astimezone(ET)
+    if not is_trading_day(local.date()):
+        return False
+    if local.second or local.microsecond:
+        return False
+    close = datetime.combine(local.date(), session_close(local.date()), ET)
+    open_ = datetime.combine(local.date(), time(9, 30), ET)
+    if local < open_ or local > close:
+        return False
+    if local <= datetime.combine(local.date(), time(15, 0), ET):
+        return local.minute % 15 == 0
+    return local.minute % 5 == 0
+
+
+def next_snapshot_delay(moment: datetime) -> float:
+    """Seconds until the next grid stamp (scans at minute granularity)."""
+    probe = moment.astimezone(ET).replace(second=0, microsecond=0)
+    for step in range(1, 60 * 26):
+        candidate = probe + timedelta(minutes=step)
+        if is_snapshot_stamp(candidate):
+            return max(1.0, (candidate - moment).total_seconds())
+    return 3600.0
+
+
+# ---------------------------------------------------------------------------
+# Series maps (measured live 2026-12-01; REPORT.md sections 3.2-3.4)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class KalshiStockSpec:
+    underlying: str  # "SPX" | "NDX"
+    family: str  # "dud" | "range" | "hourly_catalog"
+    series_ticker: str
+
+
+KALSHI_SERIES: tuple[KalshiStockSpec, ...] = (
+    KalshiStockSpec("SPX", "dud", "KXINXDUD"),
+    KalshiStockSpec("NDX", "dud", "KXNASDAQDUD"),
+    KalshiStockSpec("SPX", "range", "KXINX"),
+    KalshiStockSpec("NDX", "range", "KXNASDAQ100"),
+)
+
+KALSHI_CATALOG_SERIES: tuple[KalshiStockSpec, ...] = (
+    KalshiStockSpec("SPX", "hourly_catalog", "KXINXU"),
+    KalshiStockSpec("NDX", "hourly_catalog", "KXNASDAQ100U"),
+)
+
+
+@dataclass(frozen=True)
+class PolyStockSpec:
+    underlying: str
+    series_id: int
+    series_slug: str
+
+
+POLY_DUD_SERIES: tuple[PolyStockSpec, ...] = (
+    PolyStockSpec("SPX", 10383, "spx-daily-up-or-down"),
+    PolyStockSpec("SPY", 11303, "spy-daily-up-or-down"),
+    PolyStockSpec("NVDA", 10374, "nvda-daily-up-down"),
+    PolyStockSpec("TSLA", 10375, "tsla-daily-up-down"),
+    PolyStockSpec("META", 10376, "meta-daily-up-down"),
+    PolyStockSpec("GOOGL", 10377, "googl-daily-up-down"),
+    PolyStockSpec("AMZN", 10378, "amzn-daily-up-down"),
+    PolyStockSpec("MSFT", 10379, "msft-daily-up-down"),
+    PolyStockSpec("AAPL", 10380, "aapl-daily-up-down"),
+)
+
+# Closes Above ladders are discovered per underlying: the event slug is
+# not uniform across names (SPY uses "closes-above", NVDA/AAPL use
+# "close-above"), so both shapes are probed and whatever exists is kept.
+CLOSES_ABOVE_UNDERLYINGS: tuple[str, ...] = (
+    "SPY", "NVDA", "AAPL", "MSFT", "TSLA", "GOOGL", "AMZN", "META",
+)
+
+# Yahoo symbols stored in rival_stock_underlying_snapshots. The stored
+# `underlying` label matches rival_stock_markets.underlying where one
+# exists; index/futures/vol labels are the Yahoo symbols themselves.
+YAHOO_UNDERLYINGS: tuple[tuple[str, str], ...] = (
+    ("SPY", "SPY"), ("QQQ", "QQQ"), ("^GSPC", "^GSPC"), ("^NDX", "^NDX"),
+    ("^VIX", "^VIX"), ("ES=F", "ES=F"), ("NQ=F", "NQ=F"),
+    ("NVDA", "NVDA"), ("AAPL", "AAPL"), ("MSFT", "MSFT"), ("TSLA", "TSLA"),
+    ("GOOGL", "GOOGL"), ("AMZN", "AMZN"), ("META", "META"),
+)
+
+_MONTHS = (
+    "january", "february", "march", "april", "may", "june", "july",
+    "august", "september", "october", "november", "december",
+)
+
+
+def poly_dud_slug(underlying: str, day: date) -> str:
+    """The Gamma date-name slug for a Daily Up/Down event."""
+    return (f"{underlying.lower()}-up-or-down-on-{_MONTHS[day.month - 1]}"
+            f"-{day.day}-{day.year}")
+
+
+def poly_closes_above_slugs(underlying: str, day: date) -> tuple[str, ...]:
+    """Candidate Closes Above event slugs for ``day`` (both live shapes)."""
+    when = f"{_MONTHS[day.month - 1]}-{day.day}-{day.year}"
+    ticker = underlying.lower()
+    return (f"{ticker}-closes-above-on-{when}", f"{ticker}-close-above-on-{when}")
+
+
+def settlement_pin(venue: str, underlying: str, family: str) -> str:
+    """The per-market settlement pin stored once at discovery."""
+    if venue == "kalshi":
+        return "venue_published_result"
+    if family == "dud" and underlying == "SPX":
+        return "wsj_close"
+    return "pyth_equity_us_close"
+
+
+def tie_rule_for(venue: str, family: str) -> str:
+    if venue == "kalshi":
+        return "venue_result"
+    return "fifty_fifty" if family == "dud" else "no"
+
+
+# ---------------------------------------------------------------------------
+# Payload parsing (pure functions; the replay tests drive these directly)
+# ---------------------------------------------------------------------------
+
+
+def _num(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    level = float(value)
+    return level if math.isfinite(level) else None
+
+
+def _dollars(value) -> float | None:
+    if isinstance(value, str):
+        try:
+            level = float(value.strip())
+        except ValueError:
+            return None
+    else:
+        level = _num(value)
+    if level is None or not 0.0 <= level <= 1.0:
+        return None
+    return level
+
+
+def _text(value) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _iso(value: datetime) -> str:
+    if value.utcoffset() is None:
+        raise ValueError("stock snapshot clock requires timezone")
+    return value.astimezone(UTC).isoformat()
+
+
+def _json_list(value) -> list:
+    """Gamma states some list fields as JSON strings; accept both shapes."""
+    if isinstance(value, list):
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return []
+        return parsed if isinstance(parsed, list) else []
+    return []
+
+
+def _fee(market: dict) -> tuple[float | None, str | None]:
+    schedule = market.get("feeSchedule")
+    if isinstance(schedule, dict):
+        return _num(schedule.get("rate")), json.dumps(schedule, sort_keys=True)
+    return None, None
+
+
+def kalshi_terms(market: dict) -> tuple[str, float | None, float | None] | None:
+    """(strike_type, strike_low, strike_high) from the venue's strike_type.
+
+    ``between`` carries both bounds; ``greater``/``greater_or_equal``
+    carry the floor; ``less``/``less_or_equal`` carry the cap. A market
+    missing the bound its type requires is not evidence.
+    """
+    strike_type = market.get("strike_type")
+    floor = _num(market.get("floor_strike"))
+    cap = _num(market.get("cap_strike"))
+    if strike_type == "between":
+        if floor is None or cap is None:
+            return None
+        return ("between", floor, cap)
+    if strike_type in ("greater", "greater_or_equal"):
+        if floor is None:
+            return None
+        return (strike_type, floor, None)
+    if strike_type in ("less", "less_or_equal"):
+        if cap is None:
+            return None
+        return (strike_type, None, cap)
+    return None
+
+
+def kalshi_market_row(spec: KalshiStockSpec, market: dict) -> dict | None:
+    """One dimension row from a Kalshi market, or None when not evidence."""
+    if not isinstance(market, dict):
+        return None
+    ticker = market.get("ticker")
+    if not isinstance(ticker, str) or not ticker:
+        return None
+    terms = kalshi_terms(market)
+    if terms is None:
+        return None
+    strike_type, strike_low, strike_high = terms
+    close_at = _text(market.get("close_time"))
+    if close_at is None:
+        return None
+    return {
+        "venue": "kalshi",
+        "market_id": ticker,
+        "event_id": _text(market.get("event_ticker")),
+        "series": spec.series_ticker,
+        "underlying": spec.underlying,
+        "family": spec.family,
+        "strike_type": strike_type,
+        "strike_low": strike_low,
+        "strike_high": strike_high,
+        "open_at": _text(market.get("open_time")),
+        "close_at": close_at,
+        "settlement_source": settlement_pin("kalshi", spec.underlying, spec.family),
+        "tie_rule": tie_rule_for("kalshi", spec.family),
+        "fee_rate": None,  # Kalshi's stock fee schedule is not stated per
+        # market; never invent one (the later gate leg reports unknown).
+        "fee_schedule_json": None,
+        "title": _text(market.get("title")),
+        "rules_primary": _text(market.get("rules_primary")),
+        "rules_secondary": _text(market.get("rules_secondary")),
+        "yes_bid": _dollars(market.get("yes_bid_dollars")),
+        "yes_ask": _dollars(market.get("yes_ask_dollars")),
+        "no_bid": _dollars(market.get("no_bid_dollars")),
+        "no_ask": _dollars(market.get("no_ask_dollars")),
+        "yes_bid_size": _num(market.get("yes_bid_size_fp")),
+        "yes_ask_size": _num(market.get("yes_ask_size_fp")),
+        "last_price": _dollars(market.get("last_price_dollars")),
+    }
+
+
+_MONEY = re.compile(r"\$([0-9][0-9,]*\.?[0-9]*)")
+
+
+def poly_market_row(spec_underlying: str, family: str, series: str,
+                    event: dict, market: dict) -> dict | None:
+    """One dimension row from a Gamma market, or None when not evidence.
+
+    The settlement pin is read from the market's OWN resolutionSource:
+    SPX Up/Down must name the WSJ, everything else must name its Pyth
+    Equity.US feed. A market whose stated source does not match its pin
+    is skipped and counted, never re-pinned by assumption.
+    """
+    if not isinstance(market, dict) or not isinstance(event, dict):
+        return None
+    condition_id = market.get("conditionId")
+    if not isinstance(condition_id, str) or not condition_id:
+        return None
+    close_at = _text(market.get("endDate")) or _text(event.get("endDate"))
+    if close_at is None:
+        return None
+    source_url = _text(market.get("resolutionSource")) or ""
+    pin = settlement_pin("polymarket", spec_underlying, family)
+    if pin == "wsj_close":
+        if "wsj.com" not in source_url:
+            return None
+    elif "pyth" not in source_url.lower() or (
+            f"Equity.US.{spec_underlying}" not in source_url
+            and spec_underlying != "SPX"):
+        return None
+    strike_low = None
+    if family == "closes_above":
+        label = _text(market.get("groupItemTitle")) or ""
+        match = _MONEY.search(label) or _MONEY.search(
+            _text(market.get("question")) or "")
+        if match is None:
+            return None
+        try:
+            strike_low = float(match.group(1).replace(",", ""))
+        except ValueError:
+            return None
+    fee_rate, fee_schedule_json = _fee(market)
+    prices = _json_list(market.get("outcomePrices"))
+    last_price = None
+    if prices:
+        try:
+            level = float(prices[0])
+            last_price = level if 0.0 <= level <= 1.0 else None
+        except (TypeError, ValueError):
+            last_price = None
+    if last_price is None:
+        last_price = _dollars(market.get("lastTradePrice"))
+    return {
+        "venue": "polymarket",
+        "market_id": condition_id,
+        "event_id": _text(event.get("slug")),
+        "series": series,
+        "underlying": spec_underlying,
+        "family": family,
+        "strike_type": "greater" if family == "closes_above" else None,
+        "strike_low": strike_low,
+        "strike_high": None,
+        "open_at": _text(event.get("startDate")),
+        "close_at": close_at,
+        "settlement_source": pin,
+        "tie_rule": tie_rule_for("polymarket", family),
+        "fee_rate": fee_rate,
+        "fee_schedule_json": fee_schedule_json,
+        "title": _text(market.get("question")),
+        "rules_primary": _text(market.get("description")),
+        "rules_secondary": None,
+        "yes_bid": _dollars(market.get("bestBid")),
+        "yes_ask": _dollars(market.get("bestAsk")),
+        "no_bid": None,
+        "no_ask": None,
+        "yes_bid_size": None,
+        "yes_ask_size": None,
+        "last_price": last_price,
+    }
+
+
+def clob_top_of_book(book: dict) -> dict | None:
+    """Top of book from a CLOB book payload (levels arrive unsorted)."""
+    if not isinstance(book, dict):
+        return None
+
+    def _top(levels, best):
+        parsed = []
+        for level in levels if isinstance(levels, list) else []:
+            if not isinstance(level, dict):
+                continue
+            try:
+                price = float(level.get("price"))
+                size = float(level.get("size"))
+            except (TypeError, ValueError):
+                continue
+            if 0.0 <= price <= 1.0 and math.isfinite(size):
+                parsed.append((price, size))
+        if not parsed:
+            return None, None
+        return best(parsed, key=lambda item: item[0])
+
+    bid, bid_size = _top(book.get("bids"), max)
+    ask, ask_size = _top(book.get("asks"), min)
+    last = None
+    try:
+        level = float(book.get("last_trade_price"))
+        last = level if 0.0 <= level <= 1.0 else None
+    except (TypeError, ValueError):
+        last = None
+    return {"yes_bid": bid, "yes_bid_size": bid_size, "yes_ask": ask,
+            "yes_ask_size": ask_size, "last_price": last}
+
+
+def parse_yahoo_chart(payload: dict, symbol: str) -> dict | None:
+    """The latest bar close + session metadata from a Yahoo chart payload."""
+    if not isinstance(payload, dict):
+        return None
+    chart = payload.get("chart")
+    if not isinstance(chart, dict) or chart.get("error"):
+        return None
+    results = chart.get("result")
+    if not isinstance(results, list) or not results or not isinstance(results[0], dict):
+        return None
+    result = results[0]
+    meta = result.get("meta") if isinstance(result.get("meta"), dict) else {}
+    level = _num(meta.get("regularMarketPrice"))
+    stamps = result.get("timestamp")
+    closes: list = []
+    indicators = result.get("indicators")
+    if isinstance(indicators, dict):
+        quotes = indicators.get("quote")
+        if isinstance(quotes, list) and quotes and isinstance(quotes[0], dict):
+            closes = quotes[0].get("close") or []
+    bar_at = None
+    if isinstance(stamps, list) and isinstance(closes, list):
+        for stamp, close in zip(stamps, closes, strict=False):
+            value = _num(close)
+            if value is not None and isinstance(stamp, (int, float)):
+                level = value
+                bar_at = datetime.fromtimestamp(float(stamp), UTC)
+    period = meta.get("currentTradingPeriod")
+    regular = period.get("regular") if isinstance(period, dict) else None
+    return {
+        "symbol": symbol,
+        "level": level,
+        "bar_at": bar_at,
+        "regular_start": (regular.get("start") if isinstance(regular, dict)
+                          else None),
+        "regular_end": (regular.get("end") if isinstance(regular, dict)
+                        else None),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Storage + collectors
+# ---------------------------------------------------------------------------
+
+_MARKET_COLUMNS = (
+    "venue", "market_id", "event_id", "series", "underlying", "family",
+    "strike_type", "strike_low", "strike_high", "open_at", "close_at",
+    "settlement_source", "tie_rule", "fee_rate", "fee_schedule_json",
+    "title", "rules_primary", "rules_secondary", "rules_sha256",
+    "discovered_at",
+)
+
+_SNAPSHOT_COLUMNS = (
+    "market_key", "snapshot_at", "yes_bid", "yes_ask", "no_bid", "no_ask",
+    "yes_bid_size", "yes_ask_size", "last_price",
+)
+
+
+class StockThresholdsRecorder:
+    """Idempotent storage + public-API capture for the stock lane.
+
+    One recorder owns all three stock tables. ``capture`` is the bot
+    loop's entry point: it does nothing on a non-trading day, and each
+    venue/source inside a cycle is failure-isolated.
+    """
+
+    def __init__(self, store):
+        self.store = store
+        self._lock = threading.RLock()
+        self._ready = False
+        # Last Kalshi hourly catalog enumeration (counts only, no rows).
+        self.catalog_counts: dict[str, int] = {}
+
+    # -- schema ------------------------------------------------------------
+
+    def _schema(self) -> str:
+        auto_id = self.store.database.auto_increment_primary_key
+        return f"""
+CREATE TABLE IF NOT EXISTS rival_stock_markets (
+    market_key {auto_id},
+    venue TEXT NOT NULL, market_id TEXT NOT NULL,
+    event_id TEXT, series TEXT NOT NULL,
+    underlying TEXT NOT NULL, family TEXT NOT NULL,
+    strike_type TEXT, strike_low DOUBLE PRECISION,
+    strike_high DOUBLE PRECISION,
+    open_at TEXT, close_at TEXT NOT NULL,
+    settlement_source TEXT NOT NULL, tie_rule TEXT NOT NULL,
+    fee_rate DOUBLE PRECISION, fee_schedule_json TEXT,
+    title TEXT, rules_primary TEXT, rules_secondary TEXT,
+    rules_sha256 TEXT, discovered_at TEXT NOT NULL,
+    UNIQUE (venue, market_id)
+);
+CREATE INDEX IF NOT EXISTS idx_stock_markets_close
+    ON rival_stock_markets (close_at, underlying);
+CREATE TABLE IF NOT EXISTS rival_stock_market_snapshots (
+    market_key INTEGER NOT NULL, snapshot_at TEXT NOT NULL,
+    yes_bid DOUBLE PRECISION, yes_ask DOUBLE PRECISION,
+    no_bid DOUBLE PRECISION, no_ask DOUBLE PRECISION,
+    yes_bid_size DOUBLE PRECISION, yes_ask_size DOUBLE PRECISION,
+    last_price DOUBLE PRECISION,
+    PRIMARY KEY (market_key, snapshot_at)
+);
+CREATE INDEX IF NOT EXISTS idx_stock_snapshots_at
+    ON rival_stock_market_snapshots (snapshot_at);
+CREATE TABLE IF NOT EXISTS rival_stock_underlying_snapshots (
+    underlying TEXT NOT NULL, snapshot_at TEXT NOT NULL,
+    level DOUBLE PRECISION NOT NULL, source TEXT NOT NULL,
+    PRIMARY KEY (underlying, snapshot_at)
+);
+"""
+
+    def initialize(self) -> None:
+        if self._ready:
+            return
+        with self._lock:
+            if self._ready:
+                return
+            with self.store.connect() as conn:
+                conn.executescript(self._schema())
+            self._ready = True
+
+    # -- writes ------------------------------------------------------------
+
+    def record_rows(self, rows: list[dict], *, snapshot_at: datetime) -> tuple[int, int]:
+        """Upsert dimension rows once, then append one snapshot per row.
+
+        Returns (snapshots written, rows skipped). A market's terms are
+        written on first discovery only (``ON CONFLICT DO NOTHING``):
+        the pin/fee captured first is the record.
+        """
+        self.initialize()
+        stamp = _iso(snapshot_at)
+        pending = []
+        skipped = 0
+        for row in rows:
+            if not isinstance(row, dict) or not row.get("market_id"):
+                skipped += 1
+                continue
+            rules_text = "\n".join(
+                part for part in (row.get("rules_primary"),
+                                  row.get("rules_secondary")) if part)
+            digest = (hashlib.sha256(rules_text.encode()).hexdigest()
+                      if rules_text else None)
+            pending.append((row, digest))
+        written = 0
+        with self._lock, self.store.connect() as conn:
+            for row, digest in pending:
+                values = tuple(
+                    digest if column == "rules_sha256"
+                    else stamp if column == "discovered_at"
+                    else row.get(column)
+                    for column in _MARKET_COLUMNS)
+                conn.execute(
+                    "INSERT INTO rival_stock_markets ("
+                    + ", ".join(_MARKET_COLUMNS) + ") VALUES ("
+                    + ", ".join("?" for _ in _MARKET_COLUMNS)
+                    + ") ON CONFLICT (venue, market_id) DO NOTHING",
+                    values)
+                found = conn.execute(
+                    "SELECT market_key FROM rival_stock_markets "
+                    "WHERE venue=? AND market_id=?",
+                    (row["venue"], row["market_id"])).fetchone()
+                if found is None:
+                    skipped += 1
+                    continue
+                landed = conn.execute(
+                    "INSERT INTO rival_stock_market_snapshots ("
+                    + ", ".join(_SNAPSHOT_COLUMNS) + ") VALUES ("
+                    + ", ".join("?" for _ in _SNAPSHOT_COLUMNS)
+                    + ") ON CONFLICT DO NOTHING RETURNING market_key",
+                    (found["market_key"], stamp, row.get("yes_bid"),
+                     row.get("yes_ask"), row.get("no_bid"), row.get("no_ask"),
+                     row.get("yes_bid_size"), row.get("yes_ask_size"),
+                     row.get("last_price"))).fetchall()
+                written += len(landed)
+        return written, skipped
+
+    def record_underlyings(self, levels: list[dict], *,
+                           snapshot_at: datetime) -> int:
+        """Append Yahoo underlying levels; returns rows written."""
+        self.initialize()
+        stamp = _iso(snapshot_at)
+        written = 0
+        with self._lock, self.store.connect() as conn:
+            for item in levels:
+                if not isinstance(item, dict) or item.get("level") is None:
+                    continue
+                landed = conn.execute(
+                    "INSERT INTO rival_stock_underlying_snapshots "
+                    "(underlying, snapshot_at, level, source) VALUES "
+                    "(?, ?, ?, ?) ON CONFLICT DO NOTHING "
+                    "RETURNING underlying",
+                    (item["underlying"], stamp, item["level"],
+                     item.get("source") or "yahoo_chart")).fetchall()
+                written += len(landed)
+        return written
+
+    # -- reads (tests / later slices) ---------------------------------------
+
+    def markets(self) -> list[dict]:
+        self.initialize()
+        with self.store.connect() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT * FROM rival_stock_markets ORDER BY market_key")]
+
+    def snapshots(self) -> list[dict]:
+        self.initialize()
+        with self.store.connect() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT * FROM rival_stock_market_snapshots "
+                "ORDER BY snapshot_at, market_key")]
+
+    def underlying_snapshots(self) -> list[dict]:
+        self.initialize()
+        with self.store.connect() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT * FROM rival_stock_underlying_snapshots "
+                "ORDER BY snapshot_at, underlying")]
+
+    # -- Kalshi --------------------------------------------------------------
+
+    async def _fetch_kalshi_series(self, client: httpx.AsyncClient,
+                                   spec: KalshiStockSpec, *,
+                                   max_pages: int = 20) -> list[dict]:
+        """Open markets for one series, cursor-paged to a bounded depth."""
+        markets: list[dict] = []
+        cursor: str | None = None
+        for _page in range(max_pages):
+            params = {"series_ticker": spec.series_ticker, "status": "open",
+                      "limit": 1000}
+            if cursor:
+                params["cursor"] = cursor
+            response = await client.get(KALSHI_BASE + "/markets", params=params)
+            response.raise_for_status()
+            payload = response.json()
+            if not isinstance(payload, dict):
+                raise TypeError("Kalshi markets payload is not an object")
+            page = payload.get("markets")
+            if not isinstance(page, list):
+                raise TypeError("Kalshi markets payload has no markets list")
+            markets.extend(m for m in page if isinstance(m, dict))
+            cursor = payload.get("cursor")
+            if not cursor or not page:
+                break
+        return markets
+
+    async def capture_kalshi(self, client: httpx.AsyncClient, *,
+                             now: datetime) -> dict:
+        receipt: dict = {}
+        for spec in KALSHI_SERIES:
+            try:
+                markets = await self._fetch_kalshi_series(client, spec)
+                rows = [row for market in markets
+                        if (row := kalshi_market_row(spec, market)) is not None]
+                written, skipped = await asyncio.to_thread(
+                    self.record_rows, rows, snapshot_at=now)
+                receipt[spec.series_ticker] = {
+                    "markets": len(markets), "rows": written,
+                    "skipped": len(markets) - len(rows) + skipped}
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - one series stays local
+                receipt[spec.series_ticker] = {"error": type(exc).__name__}
+        for spec in KALSHI_CATALOG_SERIES:
+            try:
+                markets = await self._fetch_kalshi_series(client, spec)
+                self.catalog_counts[spec.series_ticker] = len(markets)
+                receipt[spec.series_ticker] = {
+                    "catalog_only": True, "markets": len(markets)}
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                receipt[spec.series_ticker] = {"error": type(exc).__name__}
+        return receipt
+
+    # -- Polymarket ------------------------------------------------------------
+
+    async def _fetch_gamma_event(self, client: httpx.AsyncClient,
+                                 slug: str) -> dict | None:
+        response = await client.get(GAMMA_BASE + "/events",
+                                    params={"slug": slug})
+        response.raise_for_status()
+        payload = response.json()
+        if isinstance(payload, list):
+            return payload[0] if payload and isinstance(payload[0], dict) else None
+        return payload if isinstance(payload, dict) else None
+
+    async def _clob_top(self, client: httpx.AsyncClient,
+                        token_id: str) -> dict | None:
+        response = await client.get(CLOB_BASE + "/book",
+                                    params={"token_id": token_id})
+        response.raise_for_status()
+        return clob_top_of_book(response.json())
+
+    async def capture_polymarket(self, client: httpx.AsyncClient, *,
+                                 now: datetime) -> dict:
+        """Today's (ET) Up/Down events by slug + Closes Above discovery."""
+        receipt: dict = {}
+        day = now.astimezone(ET).date()
+        rows: list[dict] = []
+        for spec in POLY_DUD_SERIES:
+            slug = poly_dud_slug(spec.underlying, day)
+            try:
+                event = await self._fetch_gamma_event(client, slug)
+                if event is None:
+                    receipt[slug] = {"events": 0, "rows": 0}
+                    continue
+                found = 0
+                for market in event.get("markets") or []:
+                    row = poly_market_row(spec.underlying, "dud",
+                                          spec.series_slug, event, market)
+                    if row is None:
+                        continue
+                    tokens = _json_list(market.get("clobTokenIds"))
+                    if tokens:
+                        try:
+                            top = await self._clob_top(client, str(tokens[0]))
+                        except Exception:  # noqa: BLE001 - book is a bonus
+                            top = None
+                        if top is not None:
+                            row.update(top)
+                    rows.append(row)
+                    found += 1
+                receipt[slug] = {"events": 1, "rows": found}
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - one series stays local
+                receipt[slug] = {"error": type(exc).__name__}
+        for underlying in CLOSES_ABOVE_UNDERLYINGS:
+            for slug in poly_closes_above_slugs(underlying, day):
+                try:
+                    event = await self._fetch_gamma_event(client, slug)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    receipt[slug] = {"error": type(exc).__name__}
+                    continue
+                if event is None:
+                    continue
+                series = ""
+                series_list = event.get("series")
+                if isinstance(series_list, list) and series_list:
+                    series = _text(series_list[0].get("slug")) or ""
+                found = 0
+                for market in event.get("markets") or []:
+                    row = poly_market_row(underlying, "closes_above", series,
+                                          event, market)
+                    if row is None:
+                        continue
+                    rows.append(row)
+                    found += 1
+                receipt[slug] = {"events": 1, "rows": found}
+        if rows:
+            written, skipped = await asyncio.to_thread(
+                self.record_rows, rows, snapshot_at=now)
+        else:
+            written, skipped = 0, 0
+        receipt["_total"] = {"rows": written, "skipped": skipped}
+        return receipt
+
+    # -- Yahoo underlyings -----------------------------------------------------
+
+    async def fetch_yahoo_level(self, client: httpx.AsyncClient,
+                                symbol: str) -> dict | None:
+        """One symbol through the replaceable Yahoo source wrapper.
+
+        A non-200 is an ALERT log (the endpoint is unofficial and has
+        gated before); the symbol is skipped, never fabricated.
+        """
+        from urllib.parse import quote
+
+        for base in (YAHOO_BASE, YAHOO_FALLBACK_BASE):
+            try:
+                response = await client.get(
+                    f"{base}/{quote(symbol, safe='')}",
+                    params={"interval": "5m", "range": "1d"},
+                    headers={"User-Agent": "Mozilla/5.0"})
+            except Exception as exc:  # noqa: BLE001 - try the mirror host
+                _LOG.warning(
+                    "ALERT stock underlying fetch failed symbol=%s "
+                    "error=%s", symbol, type(exc).__name__)
+                continue
+            if response.status_code != 200:
+                _LOG.warning(
+                    "ALERT stock underlying source non-200 symbol=%s "
+                    "host=%s status=%s", symbol, base.rsplit("/", 4)[-4]
+                    if "/" in base else base, response.status_code)
+                continue
+            parsed = parse_yahoo_chart(response.json(), symbol)
+            if parsed is not None and parsed["level"] is not None:
+                parsed["underlying"] = symbol
+                parsed["source"] = "yahoo_chart"
+                return parsed
+        _LOG.warning("ALERT stock underlying unavailable symbol=%s", symbol)
+        return None
+
+    async def capture_underlyings(self, client: httpx.AsyncClient, *,
+                                  now: datetime) -> dict:
+        levels = []
+        for _label, symbol in YAHOO_UNDERLYINGS:
+            try:
+                parsed = await self.fetch_yahoo_level(client, symbol)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - one symbol stays local
+                parsed = None
+            if parsed is not None:
+                levels.append(parsed)
+        written = await asyncio.to_thread(
+            self.record_underlyings, levels, snapshot_at=now)
+        return {"symbols": len(levels), "rows": written}
+
+    # -- runtime cross-checks ----------------------------------------------------
+
+    async def cross_check_trading_day(self, client: httpx.AsyncClient,
+                                      day: date) -> bool | None:
+        """Sanity-check the static table against live session signals.
+
+        Returns True/False when a live source states today's session,
+        None when unreachable (the static table then governs alone). A
+        disagreement is logged loudly; the static table still governs.
+        """
+        static = is_trading_day(day)
+        live: bool | None = None
+        try:
+            parsed = await self.fetch_yahoo_level(client, "SPY")
+            if parsed is not None and parsed.get("regular_start"):
+                start = datetime.fromtimestamp(
+                    float(parsed["regular_start"]), UTC).astimezone(ET)
+                live = start.date() == day
+        except Exception:  # noqa: BLE001 - cross-check is advisory only
+            live = None
+        if live is None:
+            try:
+                response = await client.get(
+                    NASDAQ_BASE + "/quote/SPY/info",
+                    params={"assetclass": "etf"},
+                    headers={"User-Agent": "Mozilla/5.0",
+                             "Accept": "application/json"})
+                if response.status_code == 200:
+                    data = response.json().get("data") or {}
+                    status = str(data.get("marketStatus") or "")
+                    if status:
+                        live = status.lower() not in ("closed", "holiday")
+            except Exception:  # noqa: BLE001
+                live = None
+        if live is not None and live != static:
+            _LOG.warning(
+                "ALERT stock trading-day cross-check disagrees day=%s "
+                "static=%s live=%s; static table governs", day, static, live)
+        return live
+
+    # -- the cycle -----------------------------------------------------------------
+
+    async def capture(self, client: httpx.AsyncClient, *,
+                      now: datetime) -> dict:
+        """One snapshot cycle; empty receipt on a non-trading day."""
+        day = now.astimezone(ET).date()
+        if not is_trading_day(day):
+            return {"trading_day": False}
+        receipt: dict = {"trading_day": True}
+        try:
+            receipt["kalshi"] = await self.capture_kalshi(client, now=now)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - venue outage stays local
+            receipt["kalshi"] = {"error": "capture_failed"}
+        try:
+            receipt["polymarket"] = await self.capture_polymarket(
+                client, now=now)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            receipt["polymarket"] = {"error": "capture_failed"}
+        try:
+            receipt["underlyings"] = await self.capture_underlyings(
+                client, now=now)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            receipt["underlyings"] = {"error": "capture_failed"}
+        total = sum(
+            result.get("rows", 0)
+            for section in (receipt["kalshi"], receipt["polymarket"])
+            if isinstance(section, dict)
+            for result in section.values() if isinstance(result, dict))
+        if total > 3000:  # design tripwire: >3x the ~191-market estimate
+            _LOG.warning(
+                "ALERT stock snapshot volume tripwire rows=%d "
+                "(>3x the design estimate)", total)
+        return receipt

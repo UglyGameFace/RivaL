@@ -110,6 +110,7 @@ from parlay_bot.perpetuals.stock_gate import StockGate
 from parlay_bot.perpetuals.stock_learner import StockLearner
 from parlay_bot.perpetuals.stock_outcomes import StockOutcomeSettler
 from parlay_bot.perpetuals.stock_thresholds import StockThresholdsRecorder
+from parlay_bot.perpetuals.pmus_updown import PmusUpDownRecorder
 from parlay_bot.perpetuals.stream_quotes import StreamingBookHub
 from parlay_bot.perpetuals.stream_shadow import SUPPORTED_VENUES, StreamShadowLedger
 from parlay_bot.perpetuals.threshold_markets import ThresholdMarketsRecorder
@@ -735,6 +736,12 @@ class RivalDiscordClient(discord.Client):
         # baseline's venue grades. No live behavior or gate effect.
         self.stock_learner = StockLearner(self.store)
         self._stock_collection_task: asyncio.Task[None] | None = None
+        # Polymarket US Up/Down lane, slice 1 (2026-12-01): shadow
+        # collection only -- crypto/oil/gas Up/Down markets and
+        # Coinbase/Yahoo underlying proxies on rolling windows.
+        # Silent: no issuance, no grading, no Discord output.
+        self.pmus_updown = PmusUpDownRecorder(self.store)
+        self._pmus_collection_task: asyncio.Task[None] | None = None
         self.kalshi_forward = KalshiForwardResearch(self.store)
         self.kalshi_browser = KalshiCryptoBrowser(forward=self.kalshi_forward)
         # Owner-triggered personal-only reference; never feed to AI,
@@ -1826,6 +1833,15 @@ class RivalDiscordClient(discord.Client):
                 "RivaL stock prediction-market shadow collection started "
                 "(public-API snapshots on the session grid; silent)"
             )
+        if self.settings.rival_pmus_lane_enabled \
+                and self._pmus_collection_task is None:
+            self._pmus_collection_task = self._spawn_worker(
+                self._pmus_collection_loop(), name="rival-pmus-collection",
+            )
+            _LOG.info(
+                "RivaL Polymarket US Up/Down shadow collection started "
+                "(public-API snapshots on rolling windows; silent)"
+            )
         if (self.current_collector is not None or self.oddspapi_collector is not None or self.the_odds_api_collector is not None) and self._sports_task is None:
             self._sports_task = self._spawn_worker(
                 self._sports_loop(), name="rival-sports-current-refresh",
@@ -2792,6 +2808,35 @@ class RivalDiscordClient(discord.Client):
                                 lreceipt)
                 await asyncio.sleep(
                     self.settings.rival_stock_collection_seconds)
+
+    async def _pmus_collection_loop(self) -> None:
+        """Shadow collection for the Polymarket US Up/Down lane.
+
+        Slice 1 (2026-12-01): windows are rolling (5m to 1d), so there
+        is no session grid -- every iteration re-discovers the live
+        markets, snapshots their top of book, and records the
+        Coinbase/Yahoo underlying proxies. Collection only and
+        silent; every step is failure-isolated so a lane failure can
+        never touch the bot's other work.
+        """
+        await self.wait_until_ready()
+        await asyncio.to_thread(self.pmus_updown.initialize)
+        async with httpx.AsyncClient(
+                timeout=httpx.Timeout(30.0)) as client:
+            while not self.is_closed():
+                now = datetime.now(UTC)
+                try:
+                    receipt = await self.pmus_updown.capture(
+                        client, now=now)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - collection only
+                    _LOG.exception("RivaL PMUS collection cycle failed")
+                else:
+                    _LOG.info(
+                        "RivaL PMUS snapshot cycle receipt=%s", receipt)
+                await asyncio.sleep(
+                    self.settings.rival_pmus_collection_seconds)
 
     async def _convergence_quote_loop(self) -> None:
         """Read-only executable book snapshots for the PM-lag re-measurement.

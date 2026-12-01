@@ -1,0 +1,820 @@
+{
+ "events": [
+  {
+   "id": "335018",
+   "chatChannel": {
+    "id": "commodity-updown-natgas-15m",
+    "type": "CHAT_CHANNEL_TYPE_MESSAGING",
+    "chatMemberCount": 4367
+   },
+   "ticker": "natgas-updown-15m-2026-12-01-2315z",
+   "slug": "natgas-updown-15m-2026-12-01-2315z",
+   "title": "Natural Gas Up or Down 15m",
+   "description": "Natural Gas Up or Down 15m",
+   "startDate": "2026-12-01T23:15:00Z",
+   "endDate": "2026-12-01T23:30:00Z",
+   "image": "https://polymarket-upload.s3.us-east-2.amazonaws.com/us-logos/oil-and-gas/natural-gas-e26f35df415821b3953504ccdaedbb926c3302666f7dd2a0f0e0a38b09702a59.png",
+   "imageDisplayType": "IMAGE_DISPLAY_TYPE_LOGO",
+   "active": true,
+   "closed": false,
+   "archived": false,
+   "category": "finance",
+   "createdAt": "2026-12-01T11:34:00Z",
+   "updatedAt": "2026-12-01T23:15:00Z",
+   "startTime": "2026-12-01T23:15:00Z",
+   "seriesSlug": "natgas-updown-15m",
+   "period": "NS",
+   "live": true,
+   "ended": false,
+   "markets": [
+    {
+     "id": "3110782",
+     "question": "Natural Gas Up or Down 15m",
+     "slug": "cpngf-natgas-updown-15m-2026-12-01-2315z",
+     "endDate": "2026-12-02T00:00:00Z",
+     "category": "finance",
+     "startDate": "2026-12-01T11:15:17Z",
+     "description": "This market will settle to Up if the price of natural gas futures at 6:30PM ET on Dec 1, 2026 is greater than or equal to the price of natural gas futures at 6:15PM ET on Dec 1, 2026. Otherwise, this market will settle to Down. Outcome sourced from Chainlink.\n\nThe price of natural gas futures used for settlement is the mid price published in the Chainlink Natural Gas futures mid price data stream (NatGas/USD-Streams-FuturesPrice), rounded to four decimal places (0.00005 rounds up to 0.0001). Chainlink calculates this mid price from bid and ask quotes for the front-month Henry Hub natural gas futures contract. Chainlink determines which contract month the stream follows and when it moves to the next one, and the published price is used without adjusting for that change. It is not a traded price or an exchange settlement price. Only prices published while the stream marks the market as open count. For the full contract terms, including what happens if a price is missing or wrong, see the product terms at https://polymarketexchange.com/files/product-terms/CPNGF.pdf.",
+     "active": true,
+     "marketType": "",
+     "closed": false,
+     "createdAt": "2026-12-01T11:34:00Z",
+     "updatedAt": "2026-12-01T23:15:21Z",
+     "archived": false,
+     "orderPriceMinTickSize": 0.01,
+     "gameStartTime": "2026-12-01T23:15:00Z",
+     "manualActivation": false,
+     "sportsMarketType": "",
+     "marketSides": [
+      {
+       "id": "6220880",
+       "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+       "identifier": "cpngf-natgas-updown-15m-2026-12-01-2315z",
+       "createdAt": "2026-12-01T11:34:00Z",
+       "updatedAt": "2026-12-01T11:34:00Z",
+       "description": "Yes",
+       "price": "0.9000",
+       "marketId": 3110782,
+       "long": true,
+       "quote": {
+        "value": "0.9400",
+        "currency": "USD"
+       },
+       "tradable": true
+      },
+      {
+       "id": "6220881",
+       "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+       "identifier": "cpngf-natgas-updown-15m-2026-12-01-2315z",
+       "createdAt": "2026-12-01T11:34:00Z",
+       "updatedAt": "2026-12-01T11:34:00Z",
+       "description": "No",
+       "price": "0.9400",
+       "marketId": 3110782,
+       "long": false,
+       "quote": {
+        "value": "0.1",
+        "currency": "USD"
+       },
+       "tradable": true
+      }
+     ],
+     "outcomes": "[\"Yes\",\"No\"]",
+     "outcomePrices": "[\"0.9000\",\"0.9400\"]",
+     "ep3Status": "OPEN",
+     "status": "MARKET_STATUS_OPEN",
+     "assetPriceTerms": {
+      "marketType": "ASSET_PRICE_MARKET_TYPE_UP_DOWN",
+      "asset": {
+       "assetClass": "ASSET_CLASS_COMMODITY",
+       "symbol": "natgas"
+      },
+      "indexSymbol": "",
+      "horizon": "15m",
+      "windowStart": "2026-12-01T23:15:00Z",
+      "windowEnd": "2026-12-01T23:30:00Z",
+      "priceToBeat": {
+       "value": "3.5095",
+       "currency": "USD"
+      },
+      "strike": null,
+      "rangeLower": null,
+      "rangeUpper": null,
+      "rangeKind": "ASSET_PRICE_RANGE_KIND_UNSPECIFIED",
+      "direction": "ASSET_PRICE_DIRECTION_UNSPECIFIED",
+      "settlementPrice": null,
+      "chart": {
+       "ranges": [
+        {
+         "kind": "ASSET_PRICE_CHART_KIND_LIVE",
+         "span": "30s",
+         "bucket": "ASSET_PRICE_BUCKET_1S"
+        },
+        {
+         "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+         "span": "900s",
+         "bucket": "ASSET_PRICE_BUCKET_1S"
+        },
+        {
+         "kind": "ASSET_PRICE_CHART_KIND_LOOKBACK",
+         "span": "3600s",
+         "bucket": "ASSET_PRICE_BUCKET_5S"
+        }
+       ],
+       "resolved": {
+        "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+        "span": "900s",
+        "bucket": "ASSET_PRICE_BUCKET_1S"
+       },
+       "color": {
+        "light": "#3168E0",
+        "dark": "#4D8DF0"
+       },
+       "axis": {
+        "headroom": 0.15,
+        "expandRate": 0.22,
+        "contractRate": 0.03,
+        "snap": 0.001,
+        "tickCount": 5,
+        "minSpan": {
+         "value": "0.0005",
+         "currency": "USD"
+        }
+       }
+      },
+      "priceDecimals": 4,
+      "assetName": "Natural Gas",
+      "priceUnit": "MMBtu",
+      "nextWindowStart": "2026-12-01T23:30:00Z",
+      "contractMonth": "2027-01",
+      "pendingPriceToBeat": null
+     },
+     "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_UNSPECIFIED",
+     "hidden": false,
+     "tags": [],
+     "title": "Natural Gas Up or Down 15m",
+     "subtitle": "Dec 1, 6:15PM - 6:30PM",
+     "feeCoefficient": 0.095,
+     "bestBidQuote": {
+      "value": "0.9000",
+      "currency": "USD"
+     },
+     "bestAskQuote": {
+      "value": "0.9400",
+      "currency": "USD"
+     },
+     "titleShort": "Natural Gas Up or Down 15m",
+     "ep3SyncedAt": "2026-12-01T23:15:21Z",
+     "minimumTradeQty": 0.01,
+     "comboEnabled": false,
+     "politics": null,
+     "eventSubcategory": "COMMODITY",
+     "singlesRfqConfig": {
+      "enabled": true,
+      "midpointDeviation": 0.2,
+      "minOrderValueUsd": 500,
+      "maxQuoteAgeSeconds": 30,
+      "quoteWindows": [
+       {
+        "windowMs": "400"
+       }
+      ],
+      "ruleName": "singles-rfq-half-markets",
+      "version": "singles-half-markets-v3"
+     },
+     "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/CPNGF.pdf"
+    }
+   ],
+   "participants": [],
+   "hidden": false,
+   "tags": [
+    {
+     "id": "1284",
+     "label": "Commodities",
+     "slug": "commodities",
+     "updatedAt": "2026-12-01T23:11:45Z",
+     "image": "https://static.polymarket.us/images/category-icons/noah/2026-10-26/color/commodities-34f1542ee920.png",
+     "tradable": false,
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": [],
+     "templateImage": "https://static.polymarket.us/images/category-icons/noah/2026-10-29/templates/commodities-0f788099f49e.png"
+    },
+    {
+     "id": "1440",
+     "label": "Recurring",
+     "slug": "recurring",
+     "updatedAt": "2026-12-01T23:11:45Z",
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": []
+    },
+    {
+     "id": "1444",
+     "label": "Up or Down",
+     "slug": "up-or-down",
+     "updatedAt": "2026-12-01T23:11:45Z",
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": []
+    },
+    {
+     "id": "1445",
+     "label": "15 Minutes",
+     "slug": "15M",
+     "updatedAt": "2026-12-01T23:11:45Z",
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": []
+    },
+    {
+     "id": "1446",
+     "label": "Hide From New",
+     "slug": "hide-from-new",
+     "updatedAt": "2026-12-01T23:11:45Z",
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": []
+    },
+    {
+     "id": "2248",
+     "label": "Oil & Gas",
+     "slug": "oil-and-gas",
+     "updatedAt": "2026-12-01T22:12:22Z",
+     "image": "https://static.polymarket.us/images/category-icons/oil-and-gas.png",
+     "tradable": false,
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": [],
+     "templateImage": "https://static.polymarket.us/images/category-icons/noah/2026-11-19/templates/oil-and-gas-6a47c39247cc.png"
+    },
+    {
+     "id": "2250",
+     "label": "Natural Gas",
+     "slug": "natural-gas",
+     "updatedAt": "2026-12-01T22:12:22Z",
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": []
+    }
+   ],
+   "teams": [],
+   "sortType": "manual",
+   "marketGroups": [],
+   "streamProvider": "",
+   "streamRequiresAuth": false,
+   "combos": {
+    "enabled": false
+   },
+   "fixtureId": "",
+   "insiderTradingRules": null,
+   "payoutEstimateMessage": "",
+   "payoutEstimateTime": "",
+   "liveStartTime": "",
+   "liveEndTime": ""
+  },
+  {
+   "id": "333142",
+   "chatChannel": {
+    "id": "commodity-updown-natgas-24h",
+    "type": "CHAT_CHANNEL_TYPE_MESSAGING",
+    "chatMemberCount": 356
+   },
+   "ticker": "natgas-updown-1d-2026-12-01-2315z",
+   "slug": "natgas-updown-1d-2026-12-01-2315z",
+   "title": "Natural Gas Up or Down Daily",
+   "description": "Natural Gas Up or Down Daily",
+   "startDate": "2026-12-01T23:15:00Z",
+   "endDate": "2026-12-02T22:00:00Z",
+   "image": "https://polymarket-upload.s3.us-east-2.amazonaws.com/us-logos/oil-and-gas/natural-gas-e26f35df415821b3953504ccdaedbb926c3302666f7dd2a0f0e0a38b09702a59.png",
+   "imageDisplayType": "IMAGE_DISPLAY_TYPE_LOGO",
+   "active": true,
+   "closed": false,
+   "archived": false,
+   "category": "finance",
+   "createdAt": "2026-11-30T23:32:04Z",
+   "updatedAt": "2026-12-01T23:15:00Z",
+   "startTime": "2026-12-01T23:15:00Z",
+   "seriesSlug": "natgas-updown-1d",
+   "period": "NS",
+   "live": true,
+   "ended": false,
+   "markets": [
+    {
+     "id": "3096317",
+     "question": "Natural Gas Up or Down Daily",
+     "slug": "cpngf-natgas-updown-1d-2026-12-01-2315z",
+     "endDate": "2026-12-02T22:30:00Z",
+     "category": "finance",
+     "startDate": "2026-11-30T23:15:20Z",
+     "description": "This market will settle to Up if the price of natural gas futures at 5:00PM ET on Dec 2, 2026 is greater than or equal to the price of natural gas futures at 6:15PM ET on Dec 1, 2026. Otherwise, this market will settle to Down. Outcome sourced from Chainlink.\n\nThe price of natural gas futures used for settlement is the mid price published in the Chainlink Natural Gas futures mid price data stream (NatGas/USD-Streams-FuturesPrice), rounded to four decimal places (0.00005 rounds up to 0.0001). Chainlink calculates this mid price from bid and ask quotes for the front-month Henry Hub natural gas futures contract. Chainlink determines which contract month the stream follows and when it moves to the next one, and the published price is used without adjusting for that change. It is not a traded price or an exchange settlement price. Only prices published while the stream marks the market as open count. For the full contract terms, including what happens if a price is missing or wrong, see the product terms at https://polymarketexchange.com/files/product-terms/CPNGF.pdf.",
+     "active": true,
+     "marketType": "",
+     "closed": false,
+     "createdAt": "2026-11-30T23:32:04Z",
+     "updatedAt": "2026-12-01T23:15:21Z",
+     "archived": false,
+     "orderPriceMinTickSize": 0.01,
+     "gameStartTime": "2026-12-01T23:15:00Z",
+     "manualActivation": false,
+     "sportsMarketType": "",
+     "marketSides": [
+      {
+       "id": "6191950",
+       "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+       "identifier": "cpngf-natgas-updown-1d-2026-12-01-2315z",
+       "createdAt": "2026-11-30T23:32:04Z",
+       "updatedAt": "2026-11-30T23:32:04Z",
+       "description": "Yes",
+       "price": "0.5000",
+       "marketId": 3096317,
+       "long": true,
+       "quote": {
+        "value": "0.5300",
+        "currency": "USD"
+       },
+       "tradable": true
+      },
+      {
+       "id": "6191951",
+       "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+       "identifier": "cpngf-natgas-updown-1d-2026-12-01-2315z",
+       "createdAt": "2026-11-30T23:32:04Z",
+       "updatedAt": "2026-11-30T23:32:04Z",
+       "description": "No",
+       "price": "0.5300",
+       "marketId": 3096317,
+       "long": false,
+       "quote": {
+        "value": "0.5",
+        "currency": "USD"
+       },
+       "tradable": true
+      }
+     ],
+     "outcomes": "[\"Yes\",\"No\"]",
+     "outcomePrices": "[\"0.5000\",\"0.5300\"]",
+     "ep3Status": "OPEN",
+     "status": "MARKET_STATUS_OPEN",
+     "assetPriceTerms": {
+      "marketType": "ASSET_PRICE_MARKET_TYPE_UP_DOWN",
+      "asset": {
+       "assetClass": "ASSET_CLASS_COMMODITY",
+       "symbol": "natgas"
+      },
+      "indexSymbol": "",
+      "horizon": "1d",
+      "windowStart": "2026-12-01T23:15:00Z",
+      "windowEnd": "2026-12-02T22:00:00Z",
+      "priceToBeat": {
+       "value": "3.5095",
+       "currency": "USD"
+      },
+      "strike": null,
+      "rangeLower": null,
+      "rangeUpper": null,
+      "rangeKind": "ASSET_PRICE_RANGE_KIND_UNSPECIFIED",
+      "direction": "ASSET_PRICE_DIRECTION_UNSPECIFIED",
+      "settlementPrice": null,
+      "chart": {
+       "ranges": [
+        {
+         "kind": "ASSET_PRICE_CHART_KIND_LIVE",
+         "span": "60s",
+         "bucket": "ASSET_PRICE_BUCKET_1S"
+        },
+        {
+         "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+         "span": "86400s",
+         "bucket": "ASSET_PRICE_BUCKET_1M"
+        },
+        {
+         "kind": "ASSET_PRICE_CHART_KIND_LOOKBACK",
+         "span": "604800s",
+         "bucket": "ASSET_PRICE_BUCKET_15M"
+        }
+       ],
+       "resolved": {
+        "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+        "span": "86400s",
+        "bucket": "ASSET_PRICE_BUCKET_1M"
+       },
+       "color": {
+        "light": "#3168E0",
+        "dark": "#4D8DF0"
+       },
+       "axis": {
+        "headroom": 0.15,
+        "expandRate": 0.22,
+        "contractRate": 0.03,
+        "snap": 0.001,
+        "tickCount": 5,
+        "minSpan": {
+         "value": "0.0005",
+         "currency": "USD"
+        }
+       }
+      },
+      "priceDecimals": 4,
+      "assetName": "Natural Gas",
+      "priceUnit": "MMBtu",
+      "nextWindowStart": "2026-12-02T23:15:00Z",
+      "contractMonth": "2027-01",
+      "pendingPriceToBeat": null
+     },
+     "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_UNSPECIFIED",
+     "hidden": false,
+     "tags": [],
+     "title": "Natural Gas Up or Down Daily",
+     "subtitle": "Dec 1, 6:15PM - Dec 2, 5:00PM",
+     "feeCoefficient": 0.095,
+     "bestBidQuote": {
+      "value": "0.5000",
+      "currency": "USD"
+     },
+     "bestAskQuote": {
+      "value": "0.5300",
+      "currency": "USD"
+     },
+     "titleShort": "Natural Gas Up or Down Daily",
+     "ep3SyncedAt": "2026-12-01T23:15:21Z",
+     "minimumTradeQty": 0.01,
+     "comboEnabled": false,
+     "politics": null,
+     "eventSubcategory": "COMMODITY",
+     "singlesRfqConfig": {
+      "enabled": true,
+      "midpointDeviation": 0.2,
+      "minOrderValueUsd": 500,
+      "maxQuoteAgeSeconds": 30,
+      "quoteWindows": [
+       {
+        "windowMs": "400"
+       }
+      ],
+      "ruleName": "singles-rfq-half-markets",
+      "version": "singles-half-markets-v3"
+     },
+     "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/CPNGF.pdf"
+    }
+   ],
+   "participants": [],
+   "hidden": false,
+   "tags": [
+    {
+     "id": "43",
+     "label": "Daily",
+     "slug": "daily",
+     "updatedAt": "2026-12-01T23:11:45Z",
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": []
+    },
+    {
+     "id": "1284",
+     "label": "Commodities",
+     "slug": "commodities",
+     "updatedAt": "2026-12-01T23:11:45Z",
+     "image": "https://static.polymarket.us/images/category-icons/noah/2026-10-26/color/commodities-34f1542ee920.png",
+     "tradable": false,
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": [],
+     "templateImage": "https://static.polymarket.us/images/category-icons/noah/2026-10-29/templates/commodities-0f788099f49e.png"
+    },
+    {
+     "id": "1440",
+     "label": "Recurring",
+     "slug": "recurring",
+     "updatedAt": "2026-12-01T23:11:45Z",
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": []
+    },
+    {
+     "id": "1444",
+     "label": "Up or Down",
+     "slug": "up-or-down",
+     "updatedAt": "2026-12-01T23:11:45Z",
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": []
+    },
+    {
+     "id": "1446",
+     "label": "Hide From New",
+     "slug": "hide-from-new",
+     "updatedAt": "2026-12-01T23:11:45Z",
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": []
+    },
+    {
+     "id": "1450",
+     "label": "Daily Close",
+     "slug": "daily-close",
+     "updatedAt": "2026-12-01T23:11:45Z",
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": []
+    },
+    {
+     "id": "2248",
+     "label": "Oil & Gas",
+     "slug": "oil-and-gas",
+     "updatedAt": "2026-12-01T22:12:22Z",
+     "image": "https://static.polymarket.us/images/category-icons/oil-and-gas.png",
+     "tradable": false,
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": [],
+     "templateImage": "https://static.polymarket.us/images/category-icons/noah/2026-11-19/templates/oil-and-gas-6a47c39247cc.png"
+    },
+    {
+     "id": "2250",
+     "label": "Natural Gas",
+     "slug": "natural-gas",
+     "updatedAt": "2026-12-01T22:12:22Z",
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": []
+    }
+   ],
+   "teams": [],
+   "sortType": "manual",
+   "marketGroups": [],
+   "streamProvider": "",
+   "streamRequiresAuth": false,
+   "combos": {
+    "enabled": false
+   },
+   "fixtureId": "",
+   "insiderTradingRules": null,
+   "payoutEstimateMessage": "",
+   "payoutEstimateTime": "",
+   "liveStartTime": "",
+   "liveEndTime": ""
+  },
+  {
+   "id": "286997",
+   "chatChannel": {
+    "id": "commodity-updown-natgas-15m",
+    "type": "CHAT_CHANNEL_TYPE_MESSAGING",
+    "chatMemberCount": 4367
+   },
+   "ticker": "natgas-updown-15m-2026-11-19-1300z",
+   "slug": "natgas-updown-15m-2026-11-19-1300z",
+   "title": "Natural Gas Up or Down 15m",
+   "description": "Natural Gas Up or Down 15m",
+   "startDate": "2026-11-19T13:00:00Z",
+   "endDate": "2026-11-19T13:15:00Z",
+   "image": "https://polymarket-upload.s3.us-east-2.amazonaws.com/us-logos/oil-and-gas/natural-gas-e26f35df415821b3953504ccdaedbb926c3302666f7dd2a0f0e0a38b09702a59.png",
+   "imageDisplayType": "IMAGE_DISPLAY_TYPE_LOGO",
+   "active": false,
+   "closed": true,
+   "archived": false,
+   "category": "finance",
+   "createdAt": "2026-11-19T01:24:20Z",
+   "updatedAt": "2026-11-19T13:15:00Z",
+   "startTime": "2026-11-19T13:00:00Z",
+   "seriesSlug": "natgas-updown-15m",
+   "period": "NS",
+   "live": false,
+   "ended": true,
+   "finishedTimestamp": "2026-11-19T13:15:00Z",
+   "markets": [
+    {
+     "id": "2692122",
+     "question": "Natural Gas Up or Down 15m",
+     "slug": "cpngf-natgas-updown-15m-2026-11-19-1300z",
+     "endDate": "2026-11-19T13:15:28Z",
+     "category": "finance",
+     "startDate": "2026-11-19T01:00:24Z",
+     "description": "This market will settle to Up if the price of natural gas futures at 8:15AM ET on Nov 19, 2026 is greater than or equal to the price of natural gas futures at 8:00AM ET on Nov 19, 2026. Otherwise, this market will settle to Down. Outcome sourced from Chainlink.\n\nThe price of natural gas futures used for settlement is the mid price published in the Chainlink Natural Gas futures mid price data stream (NatGas/USD-Streams-FuturesPrice), rounded to four decimal places (0.00005 rounds up to 0.0001). Chainlink calculates this mid price from bid and ask quotes for the front-month Henry Hub natural gas futures contract. Chainlink determines which contract month the stream follows and when it moves to the next one, and the published price is used without adjusting for that change. It is not a traded price or an exchange settlement price. Only prices published while the stream marks the market as open count. For the full contract terms, including what happens if a price is missing or wrong, see the product terms at https://polymarketexchange.com/files/product-terms/CPNGF.pdf.",
+     "active": false,
+     "marketType": "",
+     "closed": true,
+     "createdAt": "2026-11-19T01:24:20Z",
+     "updatedAt": "2026-11-19T13:42:07Z",
+     "archived": false,
+     "orderPriceMinTickSize": 0.01,
+     "gameStartTime": "2026-11-19T13:00:00Z",
+     "manualActivation": false,
+     "sportsMarketType": "",
+     "marketSides": [
+      {
+       "id": "5383626",
+       "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+       "identifier": "cpngf-natgas-updown-15m-2026-11-19-1300z",
+       "createdAt": "2026-11-19T01:24:20Z",
+       "updatedAt": "2026-11-19T01:24:20Z",
+       "description": "Yes",
+       "price": "1",
+       "marketId": 2692122,
+       "long": true,
+       "tradable": true
+      },
+      {
+       "id": "5383627",
+       "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+       "identifier": "cpngf-natgas-updown-15m-2026-11-19-1300z",
+       "createdAt": "2026-11-19T01:24:20Z",
+       "updatedAt": "2026-11-19T01:24:20Z",
+       "description": "No",
+       "price": "0",
+       "marketId": 2692122,
+       "long": false,
+       "tradable": true
+      }
+     ],
+     "outcomes": "[\"Yes\",\"No\"]",
+     "outcomePrices": "[\"1\",\"0\"]",
+     "ep3Status": "EXPIRED",
+     "status": "MARKET_STATUS_RESOLVED",
+     "assetPriceTerms": {
+      "marketType": "ASSET_PRICE_MARKET_TYPE_UP_DOWN",
+      "asset": {
+       "assetClass": "ASSET_CLASS_COMMODITY",
+       "symbol": "natgas"
+      },
+      "indexSymbol": "",
+      "horizon": "15m",
+      "windowStart": "2026-11-19T13:00:00Z",
+      "windowEnd": "2026-11-19T13:15:00Z",
+      "priceToBeat": {
+       "value": "3.3056",
+       "currency": "USD"
+      },
+      "strike": null,
+      "rangeLower": null,
+      "rangeUpper": null,
+      "rangeKind": "ASSET_PRICE_RANGE_KIND_UNSPECIFIED",
+      "direction": "ASSET_PRICE_DIRECTION_UNSPECIFIED",
+      "settlementPrice": {
+       "value": "3.3406",
+       "currency": "USD"
+      },
+      "chart": {
+       "ranges": [
+        {
+         "kind": "ASSET_PRICE_CHART_KIND_LIVE",
+         "span": "30s",
+         "bucket": "ASSET_PRICE_BUCKET_1S"
+        },
+        {
+         "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+         "span": "900s",
+         "bucket": "ASSET_PRICE_BUCKET_1S"
+        },
+        {
+         "kind": "ASSET_PRICE_CHART_KIND_LOOKBACK",
+         "span": "3600s",
+         "bucket": "ASSET_PRICE_BUCKET_5S"
+        }
+       ],
+       "resolved": {
+        "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+        "span": "900s",
+        "bucket": "ASSET_PRICE_BUCKET_1S"
+       },
+       "color": {
+        "light": "#3168E0",
+        "dark": "#4D8DF0"
+       },
+       "axis": {
+        "headroom": 0.15,
+        "expandRate": 0.22,
+        "contractRate": 0.03,
+        "snap": 0.001,
+        "tickCount": 5,
+        "minSpan": {
+         "value": "0.0005",
+         "currency": "USD"
+        }
+       }
+      },
+      "priceDecimals": 4,
+      "assetName": "Natural Gas",
+      "priceUnit": "MMBtu",
+      "nextWindowStart": "2026-11-19T13:15:00Z",
+      "contractMonth": "",
+      "pendingPriceToBeat": null
+     },
+     "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_UNSPECIFIED",
+     "hidden": false,
+     "tags": [],
+     "title": "Natural Gas Up or Down 15m",
+     "subtitle": "Nov 19, 8:00AM - 8:15AM",
+     "feeCoefficient": 0.095,
+     "titleShort": "Natural Gas Up or Down 15m",
+     "ep3SyncedAt": "2026-11-19T13:42:07Z",
+     "minimumTradeQty": 0.01,
+     "comboEnabled": false,
+     "politics": null,
+     "eventSubcategory": "COMMODITY",
+     "singlesRfqConfig": {
+      "enabled": true,
+      "midpointDeviation": 0.2,
+      "minOrderValueUsd": 500,
+      "maxQuoteAgeSeconds": 30,
+      "quoteWindows": [
+       {
+        "windowMs": "400"
+       }
+      ],
+      "ruleName": "singles-rfq-half-markets",
+      "version": "singles-half-markets-v3"
+     },
+     "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/CPNGF.pdf"
+    }
+   ],
+   "participants": [],
+   "hidden": false,
+   "tags": [
+    {
+     "id": "1284",
+     "label": "Commodities",
+     "slug": "commodities",
+     "updatedAt": "2026-12-01T23:11:45Z",
+     "image": "https://static.polymarket.us/images/category-icons/noah/2026-10-26/color/commodities-34f1542ee920.png",
+     "tradable": false,
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": [],
+     "templateImage": "https://static.polymarket.us/images/category-icons/noah/2026-10-29/templates/commodities-0f788099f49e.png"
+    },
+    {
+     "id": "1440",
+     "label": "Recurring",
+     "slug": "recurring",
+     "updatedAt": "2026-12-01T23:11:45Z",
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": []
+    },
+    {
+     "id": "1444",
+     "label": "Up or Down",
+     "slug": "up-or-down",
+     "updatedAt": "2026-12-01T23:11:45Z",
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": []
+    },
+    {
+     "id": "1445",
+     "label": "15 Minutes",
+     "slug": "15M",
+     "updatedAt": "2026-12-01T23:11:45Z",
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": []
+    },
+    {
+     "id": "1446",
+     "label": "Hide From New",
+     "slug": "hide-from-new",
+     "updatedAt": "2026-12-01T23:11:45Z",
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": []
+    },
+    {
+     "id": "2248",
+     "label": "Oil & Gas",
+     "slug": "oil-and-gas",
+     "updatedAt": "2026-12-01T22:12:22Z",
+     "image": "https://static.polymarket.us/images/category-icons/oil-and-gas.png",
+     "tradable": false,
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": [],
+     "templateImage": "https://static.polymarket.us/images/category-icons/noah/2026-11-19/templates/oil-and-gas-6a47c39247cc.png"
+    },
+    {
+     "id": "2250",
+     "label": "Natural Gas",
+     "slug": "natural-gas",
+     "updatedAt": "2026-12-01T22:12:22Z",
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": []
+    }
+   ],
+   "teams": [],
+   "sortType": "manual",
+   "marketGroups": [],
+   "streamProvider": "",
+   "streamRequiresAuth": false,
+   "combos": {
+    "enabled": false
+   },
+   "fixtureId": "",
+   "insiderTradingRules": null,
+   "payoutEstimateMessage": "",
+   "payoutEstimateTime": "",
+   "liveStartTime": "",
+   "liveEndTime": ""
+  }
+ ]
+}

@@ -584,6 +584,7 @@ class RivalDiscordClient(discord.Client):
             else None
         )
         self._shadow_task: asyncio.Task[None] | None = None
+        self._live_stream_task: asyncio.Task[None] | None = None
         if self.perp_collector is not None:
             # Read the already-persisted, genuinely future-settled mathematical
             # score; RivaL's model and promotion remain authoritative.
@@ -1572,6 +1573,31 @@ class RivalDiscordClient(discord.Client):
         """
         return asyncio.create_task(run_background(coro), name=name)
 
+    async def _live_stream_start(self) -> None:
+        """Evidence Board live relay (LIVE-RELAY-SPEC.md): seed the
+        streamer's absolute counts with one bounded read, then run its
+        flush loop for the life of the process. Env-gated and dark by
+        default — without the operator-provisioned stream secret this
+        returns immediately and every stream hook stays a no-op. A
+        streamer fault must never reach the bot: everything here is
+        contained, and the hooks themselves never raise."""
+        from parlay_bot.perpetuals import live_stream
+
+        streamer = live_stream.build_from_env()
+        if streamer is None or self.forward_audit is None:
+            return
+        try:
+            await asyncio.to_thread(
+                live_stream.seed_counts_from_store,
+                streamer, self.forward_audit.store)
+        except Exception:  # noqa: BLE001 - counts stay unseeded (the
+            # stream still carries calls and promotions; the receipt
+            # base layer keeps publishing the totals meanwhile)
+            _LOG.exception("RivaL live stream count seed failed")
+        live_stream.configure(streamer)
+        _LOG.info("RivaL live stream relay started")
+        await streamer.run()
+
     async def setup_hook(self) -> None:
         # Inside the running loop so Sentry's asyncio integration attaches to it.
         from parlay_bot.observability import init_sentry
@@ -1587,6 +1613,10 @@ class RivalDiscordClient(discord.Client):
             self.loop_watch = LoopStallWatch()
             self._loop_watch_task = self._spawn_worker(
                 self.loop_watch.run(), name="rival-event-loop-stall-watch",
+            )
+        if self._live_stream_task is None and self.forward_audit is not None:
+            self._live_stream_task = self._spawn_worker(
+                self._live_stream_start(), name="rival-live-stream",
             )
         install_view_dispatch_logging(self)
         # Discord-triggered queries get an 8 s PostgreSQL limit; background

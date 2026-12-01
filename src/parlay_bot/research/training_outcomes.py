@@ -26,12 +26,19 @@ def summarize(folder: Path, *, asset: str | None = None) -> dict:
     seen = {(o['asset'], o['family'], o['horizon']) for o in outcomes}
     missing = [f"{a}/{f}/{h}m" for a in assets for f in FAMILIES for h in (5, 15, 60)
                if (a, f, h) not in seen]
+    # Factory trial ledger (FACTORY-SPEC §3.6): trials-to-date per method
+    # next to its winners, when the run folder carries the ledger.
+    from parlay_bot.research.factory_trials import read_trials, trials_summary
+
+    trial_rows = read_trials(folder / "factory-trials.jsonl")
     return {"execution_complete": bool(outcomes) and not errors and not missing
             and all(o['status'] in ("passed", "rejected", "blocked") for o in outcomes),
             "accepted": sum(o['status'] == "passed" for o in outcomes),
             "rejected": sum(o['status'] == "rejected" for o in outcomes),
             "blocked": sum(o['status'] == "blocked" for o in outcomes),
             "outcomes": outcomes, "missing_reports": missing, "unreadable_reports": errors,
+            "factory_trials": trials_summary(trial_rows),
+            "factory_trials_total": len(trial_rows),
             "proves_forward_edge": False}
 
 
@@ -50,6 +57,10 @@ def main(argv=None) -> int:
     for row in summary['outcomes']:
         lines.append(f"- {row['asset']} {row['horizon']}m {row['family']}: "
                      f"{row['status']} — {', '.join(map(str, row['reasons'])) or 'offline gates passed'}")
+    for method, counts in summary.get('factory_trials', {}).items():
+        lines.append(f"- Factory trials to date [{method}]: {counts['trials']} fits "
+                     f"({counts['passed']} passed, {counts['rejected']} rejected, "
+                     f"{counts['blocked']} blocked, {counts['error']} error)")
     lines += [f"- Missing report: {value}" for value in summary['missing_reports']]
     if target := os.getenv("GITHUB_STEP_SUMMARY"):
         with open(target, 'a', encoding='utf-8') as stream:

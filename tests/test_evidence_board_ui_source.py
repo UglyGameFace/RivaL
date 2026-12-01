@@ -73,6 +73,23 @@ class EvidenceBoardSourceTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
 
+    def test_board_live_routes_and_strip(self) -> None:
+        script = (ROOT / "web/evidence-board/worker.js").read_text()
+        # Read-only surface stays read-only: the live routes are GET
+        # routes behind the same method gate as every other route.
+        self.assertIn("url.pathname==='/live-state'", script)
+        self.assertIn("url.pathname==='/live'", script)
+        self.assertIn("websocket_upgrade_required", script)
+        self.assertIn("typeof BOARD_LIVE!=='undefined'", script)
+        self.assertIn("STREAM DOWN", script)
+        self.assertIn("rival-live-state", script)
+        node = _require_node(self)
+        result = subprocess.run(
+            [node, str(ROOT / "tools/test_evidence_live_strip.js")],
+            cwd=ROOT, capture_output=True, text=True, timeout=20, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
     def test_alert_webhook_body_carries_discord_content(self) -> None:
         node = shutil.which("node")
         if not node:

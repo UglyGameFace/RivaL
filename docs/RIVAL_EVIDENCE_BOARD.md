@@ -63,3 +63,17 @@ The read-only board's Worker deployed version `06cb417d-1487-479e-bcc8-507bc78ba
 ## Model/forecast completeness (Delivery 2, November 17, 2026)
 
 The publisher now forwards five additional host sections, all allowlisted and bounded: `host.model_artifacts` (incumbent version, serving status, 12-hex lineage digest prefixes, Model Lab state, imported XMarket artifacts), `host.paper_proof` (best exact-source evaluation with its five gate checks, per-scope aggregates of the 71 source evaluations, scope handoff counts), `host.research_loop` (Model Lab experiments by status), `host.xmarket_quotes` (per fitted scope and venue entry/closed/missed quote rows), and `host.xmarket_watchdog` (issuance health per scope). Drive reports carry a 12-hex artifact digest prefix (canonical-JSON SHA of the document, matching the host import record) and up to four gate-failure strings (80 chars each since Delivery 4). Forecast history is bounded at three recent rows per scope (36 max) because the full ledger cannot fit the receipt; a longer history needs a separate history endpoint. Delivery 4 measured the combined receipt and found the per-section bounds were not enough together: the pre-budget worst case was 106,820 bytes against the collector's 80,000-byte cap, so the GitHub sections were re-budgeted (20 RivaL PRs including every pinned PR, 12 runs; 8 Intelligence PRs/runs) and the worst case is now 73,212 bytes, enforced by `test_worst_case_combined_receipt_fits_with_headroom`. Observed fees, spread, slippage, funding, and stressed after-cost results are not published by the host receipt — paper cost evidence uses assumed fees — and the board states that gap rather than implying execution. Qualification thresholds are unchanged (≥150 independent forward outcomes, 21 days, 80% matched quote coverage, baseline improvement, positive stressed performance after realistic costs); zero qualified models is the truthful result.
+
+## Live stream relay (2026-12-01)
+
+Alongside the signed receipts, the board renders a live delta layer
+(LIVE-RELAY-SPEC.md): the bot pushes HMAC-signed, per-epoch-sequenced
+delta batches (issuance, settlement, champion transitions, grading
+blocks, 15 s heartbeat) to the collector, whose `BoardLiveDO` applies
+them idempotently over the newest receipt as base. Typical end-to-end
+latency is 3–6 s (stated bound 10 s). Receipts remain the base layer,
+audit record, and fallback; if the stream is down the board degrades
+to the receipt view with an explicit STREAM DOWN strip (flagged within
+60 s), never to fabricated or silently stale "live" numbers. The
+stream is dark until the operator provisions the shared HMAC secret on
+both the bot app and the collector; see `web/evidence-board/HOSTING.md`.

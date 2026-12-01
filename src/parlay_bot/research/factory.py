@@ -255,3 +255,64 @@ def validate_registry(doc: dict) -> Registry:
 def load_registry(path: Path | None = None) -> Registry:
     text = (path or default_registry_path()).read_text()
     return validate_registry(parse_registry_text(text))
+
+
+# --- automatic retirement (FACTORY-SPEC §3.7, step 8) -------------------
+
+RETIRE_OFFLINE_FAILURES = 8
+RETIRE_SHADOW_DAYS = 90
+RETIRE_SETTLED_WINDOWS = 150
+
+
+def retirement_decision(outcomes, *, shadow_days: int = 0,
+                        settled_windows: int = 0,
+                        paired_gain: float | None = None) -> str | None:
+    """Retirement reason for a family, or None while it keeps its slot.
+
+    (a) offline gates failed in 8 consecutive weekly runs, or
+    (b) after 90 days of shadow issuance it has >= 150 settled windows
+        and a negative paired after-cost gain.
+    Reviving a retired family is a human PR citing new evidence -- the
+    sweep never un-retires.
+    """
+    recent = list(outcomes)[-RETIRE_OFFLINE_FAILURES:]
+    if len(recent) == RETIRE_OFFLINE_FAILURES and all(
+            o in ("rejected", "blocked", "error") for o in recent):
+        return ("offline gates failed in 8 consecutive weekly runs")
+    if (shadow_days >= RETIRE_SHADOW_DAYS
+            and settled_windows >= RETIRE_SETTLED_WINDOWS
+            and paired_gain is not None and paired_gain < 0):
+        return ("90+ days of shadow issuance with >= 150 settled windows "
+                "and a negative paired after-cost gain")
+    return None
+
+
+def apply_retirement(text: str, family: str, reason: str) -> str:
+    """Registry text with ``family`` flipped to retired (line edit).
+
+    Preserves the file's formatting and comments; appends the reason as
+    a comment above the entry so the registry itself carries the kill
+    record.
+    """
+    lines = text.splitlines()
+    out: list[str] = []
+    in_target = False
+    changed = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("- method_id:"):
+            in_target = False
+        if stripped.startswith("family:"):
+            in_target = stripped.partition(":")[2].strip() == family
+            if in_target:
+                out.append(f"    # retired: {reason}")
+        if in_target and stripped.startswith("status:"):
+            replaced = line.replace("status: active", "status: retired")
+            if replaced != line:
+                changed = True
+                line = replaced
+            in_target = False
+        out.append(line)
+    if not changed:
+        raise RegistryError(f"family {family} not found active in registry text")
+    return "\n".join(out) + "\n"

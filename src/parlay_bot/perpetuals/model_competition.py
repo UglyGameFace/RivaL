@@ -777,3 +777,63 @@ class ShadowModelCompetition:
                 "live_approved": False,
             }
         return results
+
+
+def champion_board(store, *, now=None) -> dict:
+    """Champion / challenger / kill-reason roll-up (FACTORY-SPEC step 8, G8).
+
+    One page from live tables: the champion per slot (the current
+    rival_family_promotion selections), factory challengers in the
+    tournament with their accrual counts from the shadow ledger, and
+    every retired family with its kill reason. Read-only; missing
+    tables read as empty sections, never as an error.
+    """
+    stamp = now or datetime.now(UTC)
+    champions, challengers, retired = [], [], []
+    try:
+        with store.connect() as conn:
+            rows = conn.execute(
+                """SELECT asset,venue,contract,quote,horizon_minutes,
+                          selected_family,status,evaluated_at
+                   FROM rival_family_promotion ORDER BY asset,venue,horizon_minutes"""
+            ).fetchall()
+        champions = [
+            {"asset": r["asset"], "venue": r["venue"], "contract": r["contract"],
+             "quote": r["quote"], "horizon_minutes": int(r["horizon_minutes"]),
+             "family": r["selected_family"], "status": r["status"],
+             "evaluated_at": r["evaluated_at"]}
+            for r in rows if r["selected_family"]
+        ]
+    except Exception:  # noqa: BLE001 - a board section never breaks the board
+        champions = []
+    try:
+        with store.connect() as conn:
+            rows = conn.execute(
+                """SELECT family, COUNT(*) AS issued,
+                          SUM(CASE WHEN settled_at IS NOT NULL THEN 1 ELSE 0 END) AS settled
+                   FROM rival_model_shadow_forecasts
+                   WHERE family LIKE 'factory_%' GROUP BY family ORDER BY family"""
+            ).fetchall()
+        challengers = [
+            {"family": r["family"], "issued": int(r["issued"]),
+             "settled": int(r["settled"] or 0)}
+            for r in rows
+        ]
+    except Exception:  # noqa: BLE001
+        challengers = []
+    for family in sorted(RETIRED_SHADOW_FAMILIES):
+        retired.append({"family": family,
+                        "reason": "retired by the unchanged promotion gate FAIL "
+                                  "(owner-ordered, 2026-11-29)"})
+    try:
+        from parlay_bot.research.factory import load_registry
+
+        for entry in load_registry().entries:
+            if entry.status == "retired":
+                retired.append({"family": entry.family,
+                                "reason": "retired in the factory registry "
+                                          "(automatic retirement, FACTORY-SPEC step 8)"})
+    except Exception:  # noqa: BLE001 - registry unreadable: pooled list still reports
+        _LOG.warning("champion board: factory registry unreadable", exc_info=True)
+    return {"as_of": stamp.isoformat(), "champions": champions,
+            "challengers": challengers, "retired": retired}

@@ -50,6 +50,17 @@ URL_ENV = "RIVAL_STREAM_INGEST_URL"
 DEFAULT_INGEST_URL = (
     "https://rival-evidence-collector.staytrippynlw.workers.dev/stream/ingest"
 )
+# The collector sits behind Cloudflare, whose bot rules answer 403
+# (error 1010) to default HTTP-client User-Agents — measured live
+# 2026-12-01: urllib's default Python-urllib UA was banned at the edge
+# and no flush ever reached the worker, while the identical request
+# with a browser UA went through. Every ingest POST must carry this
+# header (same lesson and identity as the geo relays' RELAY_USER_AGENT).
+STREAM_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
 COALESCE_MS = 2000
 HEARTBEAT_SECONDS = 15.0
 QUEUE_MAX = 5000
@@ -83,6 +94,7 @@ def _default_transport(url: str, body: bytes, signature: str) -> dict:
         url, data=body, method="POST",
         headers={
             "content-type": "application/json",
+            "user-agent": STREAM_USER_AGENT,
             "x-stream-signature": signature,
         },
     )

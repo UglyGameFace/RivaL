@@ -269,6 +269,39 @@ def test_snapshot_state_carries_cached_blocks(tmp_path):
     assert state["recent_calls"][0]["brier"] == 0.16
 
 
+def test_default_transport_sends_browser_user_agent(monkeypatch):
+    # Cloudflare's edge bans urllib's default Python-urllib User-Agent
+    # (403 error 1010, measured live 2026-12-01), so the default
+    # transport must present a browser identity or no flush ever
+    # reaches the collector.
+    captured = {}
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return b'{"applied": 1, "need_resync": false}'
+
+    def fake_urlopen(req, timeout=None):
+        captured["req"] = req
+        captured["timeout"] = timeout
+        return FakeResponse()
+
+    monkeypatch.setattr(live_stream.urlrequest, "urlopen", fake_urlopen)
+    result = live_stream._default_transport(
+        "https://collector.example/stream/ingest", b"{}", "sig-abc")
+    assert result == {"applied": 1, "need_resync": False}
+    req = captured["req"]
+    assert req.get_header("User-agent") == live_stream.STREAM_USER_AGENT
+    assert "Python-urllib" not in req.get_header("User-agent")
+    assert req.get_header("Content-type") == "application/json"
+    assert req.get_header("X-stream-signature") == "sig-abc"
+
+
 def test_env_names_do_not_leak_into_spool_default(monkeypatch, tmp_path):
     # The spool default is a plain relative filename; nothing about the
     # operator or any credential may appear in stream artifacts.

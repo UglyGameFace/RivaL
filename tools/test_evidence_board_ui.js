@@ -269,13 +269,33 @@ assert.match(cx.opsSignals(),/52.0% UP/);
 assert.match(cx.opsSignals(),/Target pending/);
 // Revamp pins: the per-call target line is on the card, filters are a
 // compact select bar (no chip wall), and the wide forecast table is gone.
-assert.match(cx.opsSignals(),/Target line/);
+assert.match(cx.opsSignals(),/candle line/);
 assert.match(cx.opsSignals(),/\$97,123\.45/);
 assert.match(cx.opsSignals(),/outcome is UP only if the target candle closes above it/);
 assert.match(cx.opsForecastSection(3),/ops-filterbar/);
 assert.match(cx.opsForecastSection(3),/<select onchange="opsSigFilter\('asset',this\.value\)">/);
 assert.doesNotMatch(cx.opsForecastSection(3),/ops-table-scroll/);
 assert.doesNotMatch(cx.opsForecastSection(3),/Target closes \(5m candle\)/);
+// Signals clarity pins: the section must name its only model, call the
+// baseline a historical base rate, name the line's perp-candle source,
+// and make the missing Polymarket/Kalshi sources explicit — never a
+// silent absence or a bare 'Target line' / 'Model vs Baseline' pairing.
+assert.match(cx.opsForecastSection(3),/Perp-candle forecasts only — one model/);
+assert.match(cx.opsForecastSection(3),/baseline\/control model — not a qualified champion: 0 of 12 slots have a champion/);
+assert.match(cx.opsForecastSection(3),/No Polymarket or Kalshi calls are in this list/);
+assert.match(cx.opsSignals(),/no Polymarket or Kalshi calls in this list/);
+assert.match(cx.opsForecastSection(3),/prospective-logistic-persistent-v3 \(baseline\/control\)/);
+assert.match(cx.opsForecastSection(3),/Base rate \(historical UP\) <b>52\.0% UP<\/b>/);
+assert.doesNotMatch(cx.opsForecastSection(3),/<span>Model /);
+assert.doesNotMatch(cx.opsForecastSection(3),/<span>Baseline <b>/);
+assert.match(cx.opsForecastSection(3),/OKX candle line/);
+assert.doesNotMatch(cx.opsForecastSection(3),/>Target line</);
+assert.match(cx.opsForecastSection(3),/candle-open \(reference\) price this call is graded on, not a Polymarket or Kalshi strike/);
+assert.match(cx.opsForecastSection(3),/<option value="polymarket" disabled>Polymarket — not in this feed<\/option>/);
+assert.match(cx.opsForecastSection(3),/<option value="kalshi" disabled>Kalshi — not in this feed<\/option>/);
+assert.match(cx.opsForecastSection(3),/they appear in the Grading view as the late-window test Calls feed/);
+assert.match(cx.opsForecastSection(3),/Kalshi has no per-call feed on this board/);
+assert.match(cx.opsForecastSection(3),/It is a perpetuals candle line, not a Polymarket or Kalshi strike/);
 assert.match(cx.opsSignals(),/not a guarantee of a 60-minute-ahead forecast/);
 assert.match(cx.opsSignals(),/The line on each card is the price standing when the target candle opened/);
 assert.match(cx.opsCommand(),/Latest research forecasts/);

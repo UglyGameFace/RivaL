@@ -41,6 +41,14 @@ AUDIENCE = "https://rival-evidence-collector.staytrippynlw.workers.dev"
 # runs are the cadence backbone and never coalesce.
 COALESCE_FRESH_SECONDS = 300
 HOST_READ_RETRY_DELAY_SECONDS = 60
+# The host receipt command's measured runtime reached ~137s on
+# 2026-12-01 (its live-grading section re-loads the fair-value and
+# convergence windows from the growing recorder tables), past the old
+# 110s cap, so every board snapshot published Drive-only. 240s covers
+# the measured runtime with margin while keeping the collect step
+# inside the workflow's 8-minute job cap alongside the paired read;
+# the durable fix is making the receipt itself fast again.
+HOST_CONSOLE_TIMEOUT_SECONDS = 240
 COLLECTION_EVENTS = ("schedule", "workflow_dispatch", "push", "workflow_run", "repository_dispatch")
 # The collector rejects any receipt body over 128,000 bytes (413). The
 # freshness check must be able to read any legal stored receipt, so its
@@ -979,7 +987,7 @@ def read_host() -> dict | None:
     raw = _url_json(
         url, method="PUT", body=json.dumps({"command": CMD}).encode("utf-8"),
         headers={"api-token": token, "Content-Type": "application/json"},
-        timeout=110, limit=3_000_000,
+        timeout=HOST_CONSOLE_TIMEOUT_SECONDS, limit=3_000_000,
     )
     stdout = raw.get("apps", {}).get("shell", {}).get("stdout", "")
     return parse_receipt(str(stdout))
@@ -993,7 +1001,7 @@ def _read_host_console(command: str) -> dict | None:
     response = _url_json(
         url, method="PUT", body=json.dumps({"command": command}).encode("utf-8"),
         headers={"api-token": token, "Content-Type": "application/json"},
-        timeout=110, limit=3_000_000,
+        timeout=HOST_CONSOLE_TIMEOUT_SECONDS, limit=3_000_000,
     )
     apps = response.get("apps")
     shell = apps.get("shell") if isinstance(apps, dict) else None

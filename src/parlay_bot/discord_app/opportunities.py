@@ -555,7 +555,7 @@ def crypto_desk_embed(
                 except (TypeError, ValueError):
                     pass
                 embed.add_field(
-                    name=f"{period} • {horizon}-min predictions • main model",
+                    name=f"{period} • {horizon}-min predictions • baseline",
                     value=(
                         f"Scored: **{decided:,}** · "
                         f"Right: **{info['hit_rate']:.1%}** "

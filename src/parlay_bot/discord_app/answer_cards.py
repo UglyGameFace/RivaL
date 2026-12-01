@@ -79,10 +79,11 @@ DISPLAY_NAMES: dict[str, str] = {
     "simple guess": "base-rate forecast",
     "basic forecast": "base-rate forecast",
     "guess 0.250": "coin flip 0.250",
-    "mathematical model": "main model",
-    "main exchange model": "main model",
-    "current model": "main model",
-    "live model": "main model",
+    "mathematical model": "baseline model",
+    "main exchange model": "baseline model",
+    "current model": "baseline model",
+    "live model": "baseline model",
+    "main model": "baseline model",
     "6-year history model": "6-year model",
     "models on trial": "test models",
     "challengers": "test models",
@@ -101,7 +102,7 @@ DISPLAY_NAMES: dict[str, str] = {
     "on trial": "being tested",
     # Bare words.
     "challenger": "test model",
-    "incumbent": "main model",
+    "incumbent": "baseline model",
     "baseline": "base-rate forecast",
     "guess": "base-rate forecast",
     "brier": "error score",
@@ -383,7 +384,7 @@ def lineage_card(
         return AnswerCard(
             question="How is RivaL learning?",
             verdict="Yes",
-            answer="Yes, live: the main model updates itself after every graded result.",
+            answer="Yes, live: the baseline model updates itself after every graded result.",
             reason=(
                 "It does not start from stored history. History is tried by separate "
                 "test models (the 6-year and boosted history models), and none has "

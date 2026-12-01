@@ -429,7 +429,15 @@ def _checks(conn, stamp: datetime,
                 targets, days = info.get("targets"), info.get("days")
                 if not isinstance(targets, int) or not isinstance(days, int):
                     continue
-                gain = info.get("forward_gain")
+                # Step 4.5: the alert clock's gain leads with the market
+                # gain when the slot has a market reference, and falls
+                # back to the incumbent (forward) gain when it does not —
+                # the line's single gain slot is contract-pinned by the
+                # status card's parser, so the two are never blended
+                # into one number.
+                gain = info.get("market_gain")
+                if gain is None:
+                    gain = info.get("forward_gain")
                 gain = (float(gain) if isinstance(gain, (int, float))
                         and not isinstance(gain, bool)
                         and math.isfinite(gain) else None)

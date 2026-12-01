@@ -513,7 +513,8 @@ def _paper_proof(value: object) -> dict:
 def _model_artifacts(report: object, forecast_status: object,
                      scope_rows: object) -> dict:
     """Exact serving-artifact identities: version plus truncated digests."""
-    out = {"status": "unavailable", "incumbent": None, "xmarket": []}
+    out = {"status": "unavailable", "incumbent": None,
+           "baseline_comparator": None, "xmarket": []}
     if not isinstance(report, dict):
         return out
     lineage = report.get("actual_learning")
@@ -573,6 +574,11 @@ def _model_artifacts(report: object, forecast_status: object,
             })
     out["xmarket"] = sorted(out["xmarket"],
                             key=lambda r: (r["asset"], r["horizon"]))
+    # Step 4.5: the v3 artifact section is the frozen historical
+    # comparator under the three-layer baseline. Publish it under its
+    # new name and keep "incumbent" as a deprecated alias of the SAME
+    # object for one release, so the deployed worker never breaks.
+    out["baseline_comparator"] = out["incumbent"]
     return out
 
 

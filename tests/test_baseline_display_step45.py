@@ -1,0 +1,138 @@
+"""Step 4.5 display proving tests (D1–D11 + board D10).
+
+- No user-facing headline says "Edge vs main" anywhere in discord_app.
+- "main model" survives only in the explicit allow-list: the Q&A
+  synonym map's input phrase, and model_detail's module docstring /
+  historical design descriptions (design history, not headlines).
+- trial_board folds market_gain as the headline, falls back to
+  forward_gain only for pre-rework evidence, labels the basis, and
+  never blends the two.
+- The board receipt publishes baseline_comparator as the same object
+  as the deprecated incumbent alias.
+"""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from parlay_bot.discord_app import trial_board
+
+DISCORD_APP = Path(__file__).resolve().parents[1] / "src" / "parlay_bot" / "discord_app"
+
+
+def test_no_edge_vs_main_anywhere_in_discord_app():
+    offenders = []
+    for path in sorted(DISCORD_APP.glob("*.py")):
+        if "Edge vs main" in path.read_text(encoding="utf-8"):
+            offenders.append(path.name)
+    assert offenders == []
+
+
+def test_main_model_only_in_allow_list():
+    offenders = []
+    for path in sorted(DISCORD_APP.glob("*.py")):
+        for lineno, line in enumerate(
+                path.read_text(encoding="utf-8").splitlines(), start=1):
+            if "main model" not in line:
+                continue
+            if path.name == "answer_cards.py" and '"main model": "baseline model"' in line:
+                continue  # the Q&A synonym map's input phrase
+            if path.name == "model_detail.py" and lineno < 140:
+                continue  # module docstring + historical design descriptions
+            offenders.append(f"{path.name}:{lineno}: {line.strip()}")
+    assert offenders == []
+
+
+def test_fold_prefers_market_gain_and_labels_basis():
+    info = {"targets": 200, "days": 21, "forward_gain": -0.01,
+            "market_gain": 0.02, "qualified": False,
+            "cost_proof": {"severe": {"paired_gain_bps": 10.0, "windows": 100}}}
+    rows = trial_board.fold([("okx", "BTC", {"flow_v3": info})], [])
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.gain == 0.02
+    assert row.gain_basis == "market"
+    assert row.status == "ahead"
+    text = trial_board.table(rows)
+    assert "Ahead of the market" in text
+
+
+def test_fold_falls_back_for_pre_rework_evidence_only():
+    info = {"targets": 200, "days": 21, "forward_gain": 0.02,
+            "qualified": False,
+            "cost_proof": {"severe": {"paired_gain_bps": 10.0, "windows": 100}}}
+    rows = trial_board.fold([("okx", "BTC", {"flow_v3": info})], [])
+    row = rows[0]
+    assert row.gain == 0.02
+    assert row.gain_basis == "baseline"
+    text = trial_board.table(rows)
+    assert "Ahead of the baseline model" in text
+    # A post-rework scope with no market reference contributes NO gain
+    # (never a silent forward_gain substitution).
+    info2 = dict(info, market_gain=None)
+    rows2 = trial_board.fold([("okx", "BTC", {"flow_v3": info2})], [])
+    assert rows2[0].gain is None
+
+
+def test_fold_never_blends_bases_across_scopes():
+    market = {"targets": 100, "days": 21, "forward_gain": -0.05,
+              "market_gain": 0.03, "qualified": False, "cost_proof": {}}
+    legacy = {"targets": 100, "days": 21, "forward_gain": 0.09,
+              "qualified": False, "cost_proof": {}}
+    rows = trial_board.fold(
+        [("okx", "BTC", {"flow_v3": market}),
+         ("bitget", "BTC", {"flow_v3": legacy})], [])
+    row = rows[0]
+    assert row.gain_basis == "market"
+    assert row.gain == 0.03  # the market aggregate only; 0.09 never enters
+
+
+def test_leader_line_market_wording():
+    info = {"targets": 100, "days": 10, "forward_gain": -0.05,
+            "market_gain": 0.03, "qualified": False, "cost_proof": {}}
+    rows = trial_board.fold([("okx", "BTC", {"flow_v3": info})], [])
+    line = trial_board.leader_line(rows)
+    assert "Closest on current evidence" in line
+    passed = trial_board.TrialRow(
+        name="X", days=21, results=200, gain=0.02, ahead=1, exchanges=1,
+        stopped=0, passed=True, after_fees_bps=5.0)
+    assert "can become champion here" in trial_board.leader_line([passed])
+    empty = trial_board.leader_line([])
+    assert empty == "No test model is beating the market here yet."
+
+
+def test_receipt_baseline_comparator_alias():
+    import sys
+
+    tools = Path(__file__).resolve().parents[1] / "tools"
+    if str(tools) not in sys.path:
+        sys.path.insert(0, str(tools))
+    import evidence_board_receipt as module
+    report = {"actual_learning": {
+        "status": "weight_updates_observed",
+        "model_version": "prospective-logistic-persistent-v3",
+        "latest_weights_sha256_prefix": "abcdef012345",
+        "latest_seed_sha256_prefix": "0123456789ab",
+        "latest_online_training_updates": 84,
+        "sampled_forecasts": 12, "sampled_model_streams": 3,
+        "streams_with_verified_weight_updates": 2,
+        "lab": {"status": "recorded", "sampled_streams": 4,
+                "streams_with_training_updates": 2,
+                "latest_checkpoint_at": "2026-11-16T10:00:00+00:00"},
+    }}
+    out = module._model_artifacts(report, "fresh", [])
+    assert out["status"] == "recorded"
+    assert out["baseline_comparator"] is out["incumbent"]
+    assert out["baseline_comparator"]["model_version"] == (
+        "prospective-logistic-persistent-v3")
+    empty = module._model_artifacts(None, None, None)
+    assert empty["incumbent"] is None
+    assert empty["baseline_comparator"] is None
+    # The worker renders the new label and reads the new key first.
+    worker = (Path(__file__).resolve().parents[1]
+              / "web" / "evidence-board" / "worker.js").read_text(
+                  encoding="utf-8")
+    assert "Baseline (unqualified) serving artifact" in worker
+    assert "a.baseline_comparator||a.incumbent" in worker
+    assert "Champion: none — market only" in worker
+    assert not re.search(r">Incumbent\b", worker)

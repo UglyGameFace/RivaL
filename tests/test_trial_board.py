@@ -7,10 +7,12 @@ from parlay_bot.discord_app.trial_board import TrialRow, fold, leader_line, shor
 
 def _grouped(text: str) -> list[tuple[str, list[str]]]:
     """(status, row words) per model line of a grouped phone table."""
-    from parlay_bot.discord_app.trial_board import CONTEST_GROUP_LABELS, GROUP_LABELS
+    from parlay_bot.discord_app.trial_board import (
+        BASELINE_GROUP_LABELS, CONTEST_GROUP_LABELS, GROUP_LABELS)
 
     label_to_status = {v: k for k, v in GROUP_LABELS.items()}
     label_to_status.update({v: k for k, v in CONTEST_GROUP_LABELS.items()})
+    label_to_status.update({v: k for k, v in BASELINE_GROUP_LABELS.items()})
     lines = text.split("```")[1].strip().splitlines()[1:]
     out, status = [], None
     for line in lines:
@@ -100,7 +102,7 @@ def test_the_leader_line_says_what_is_left():
                     exchanges=9, stopped=0, passed=False, after_fees_bps=None)
     assert leader_line([done]).endswith("Still requires the complete promotion checks.")
     assert "after-fee comparison unavailable" in leader_line([done])
-    assert leader_line([]) == "No test model is beating the main model here yet."
+    assert leader_line([]) == "No test model is beating the market here yet."
 
 
 def test_contest_rows_keep_each_models_best_covered_source():

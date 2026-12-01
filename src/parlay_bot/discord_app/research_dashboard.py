@@ -170,7 +170,7 @@ _FIELD_GROUPS = {
         "method": ("How accuracy is audited",),
         # PR-5: Math's old "Is RivaL learning?" section, now a detail
         # topic under Test models (same fields, polished names first).
-        "shadow": ("Baseline (unqualified)", "Mathematical model",
+        "shadow": ("Baseline model", "Mathematical model",
                    "Automatic test model evaluation",
                    "Automatic shadow evaluation", "Automatic learning"),
         # Audit Step 3: the consolidated cards show the headline

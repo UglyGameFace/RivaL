@@ -35,8 +35,8 @@ async def test_learning_question_discloses_automatic_shadow_status(tmp_path):
         fields = {field["name"]: field["value"] for field in rendered["fields"]}
         assert "Automatic test model evaluation" in fields
         assert "Waiting for at least" in fields["Automatic test model evaluation"]
-        assert "verified production signals" not in fields["Main model"]
-        assert "no model is approved" in fields["Main model"].lower()
+        assert "verified production signals" not in fields["Baseline model"]
+        assert "no model is approved" in fields["Baseline model"].lower()
     finally:
         dashboard.stop()
         store.close()
@@ -58,7 +58,7 @@ async def test_learning_question_reports_when_background_learning_disabled(tmp_p
         assert dashboard.detail == "shadow"
         rendered = (await dashboard.render()).to_dict()
         fields = {field["name"]: field["value"] for field in rendered["fields"]}
-        assert "disabled" in fields["Main model"]
+        assert "disabled" in fields["Baseline model"]
         assert "Automatic test model evaluation" not in fields
     finally:
         dashboard.stop()

@@ -180,6 +180,24 @@ def rename_text(text: str) -> str:
     return renamed + sep + raw
 
 
+def _prose_name(name: str) -> str:
+    """A candidate name that is safe to embed in card prose.
+
+    Known families rename to a display name. A raw design id such as
+    ``pooled_5m_1273de73aa15`` renames to nothing (no table entry
+    matches it) and carries four digit runs, so embedding it verbatim
+    broke rule 4 and crashed the whole proof card in production
+    (2026-12-01). Rule 3 keeps internal ids in the raw view only, so
+    a name still carrying more than two numbers after renaming
+    degrades to a generic label here; the exact id stays available
+    under "Raw numbers:" in the card's raw text.
+    """
+    renamed = rename_text(name)
+    if _count_numbers(renamed) > 2:
+        return "a test model"
+    return renamed
+
+
 @dataclass
 class AnswerCard:
     """One answer-first card (rules 1–4).
@@ -299,7 +317,7 @@ def proof_card(proof: dict, *, raw_text: str,
     )
     if qualified is not None:
         candidate = qualified.get("candidate") or {}
-        name = rename_text(str(candidate.get("name") or "test model"))
+        name = _prose_name(str(candidate.get("name") or "test model"))
         return AnswerCard(
             question="Is any model proven better?",
             verdict="Yes",
@@ -330,7 +348,7 @@ def proof_card(proof: dict, *, raw_text: str,
             next_step="Needs a fresh evaluation to judge.",
             raw=raw_text,
         )
-    name = rename_text(str(candidate.get("name") or "test model"))
+    name = _prose_name(str(candidate.get("name") or "test model"))
     targets = int(candidate.get("targets") or 0)
     days = int(candidate.get("days") or 0)
     # With several scopes evaluated, name the one the headline speaks

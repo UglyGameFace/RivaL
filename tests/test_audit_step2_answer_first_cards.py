@@ -199,6 +199,60 @@ def test_proof_card_yes_and_cant_tell():
     assert card.field_value().split("\n")[0] == "Can't tell — saved proof cannot be verified."
 
 
+def test_proof_card_survives_a_design_id_headline():
+    """Production 2026-12-01: the retired pooled design id carries four
+    digit runs, so embedding it in the reason broke rule 4 and the whole
+    proof read failed ("reason has more than 3 numbers"). The card must
+    degrade to a generic label and keep the exact id in the raw view."""
+    candidate = _candidate(
+        name="pooled_5m_1273de73aa15",
+        checks={"future_outcomes": True, "beats_baselines": True,
+                "quote_coverage": True, "after_cost_paper": False,
+                "valid_records": True})
+    card = proof_card(_proof(evaluations=[{
+        "horizon": 5, "venue": "polymarket", "contract": "BTC",
+        "fresh": True, "candidate": candidate,
+        "reason": "Still missing: cost", "paper_qualified": False,
+    }]), raw_text="5m pooled_5m_1273de73aa15: cost ✗")
+    value = card.field_value()
+    assert value.split("\n")[0] == "Not yet — no test model passed proof."
+    assert "a test model is still missing: cost." in value
+    assert "pooled_5m_1273de73aa15" not in value.split("Raw numbers:")[0]
+    assert "pooled_5m_1273de73aa15" in value.split("Raw numbers:")[1]
+
+
+def test_proof_card_qualified_design_id_headline_also_survives():
+    """The qualified branch embeds the name next to the horizon count,
+    so the same design id crashed it too; it must degrade the same way."""
+    candidate = _candidate(name="pooled_5m_1273de73aa15", qualified=True)
+    card = proof_card(_proof(evaluations=[{
+        "horizon": 5, "venue": "polymarket", "contract": "BTC",
+        "fresh": True, "candidate": candidate,
+        "reason": "Source-exact practice-only research proof passed",
+        "paper_qualified": True,
+    }]), raw_text="5m pooled_5m_1273de73aa15: all checks pass")
+    value = card.field_value()
+    assert value.split("\n")[0] == "Yes — a test model passed paper proof."
+    assert "a test model passed all five proof checks on 5m." in value
+    assert "pooled_5m_1273de73aa15" not in value.split("Raw numbers:")[0]
+
+
+def test_proof_card_short_id_still_names_itself():
+    """Only number-heavy ids degrade: a short id inside the rule-4
+    budget keeps rendering by name, exactly as before."""
+    candidate = _candidate(
+        name="xmarket_v1",
+        checks={"future_outcomes": True, "beats_baselines": True,
+                "quote_coverage": True, "after_cost_paper": False,
+                "valid_records": True})
+    card = proof_card(_proof(evaluations=[{
+        "horizon": 5, "venue": "hyperliquid", "contract": "BTC",
+        "fresh": True, "candidate": candidate,
+        "reason": "Still missing: cost", "paper_qualified": False,
+    }]), raw_text="5m xmarket_v1: cost ✗")
+    assert "xmarket_v1 is still missing: cost." in card.field_value()
+
+
 def test_lineage_card_partly_no_and_cant_tell():
     partly = lineage_card(
         [{"lineage_proven": 10, "historically_seeded": 3,

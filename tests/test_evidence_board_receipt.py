@@ -69,6 +69,48 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(_recent_forecast_summary(bad)["status"], "read_unavailable")
         self.assertEqual(_recent_forecast_summary(bad)["rows"], [])
 
+    def test_recent_forecast_line_and_settled_price_pass_through(self) -> None:
+        base = {
+            "status": "observed", "captured_at": "2026-11-15T00:00:00+00:00",
+            "window_hours": 6, "not_trading_calls": True,
+            "rows": [{
+                "asset": "BTC", "horizon": 5, "venue": "okx",
+                "quote": "USDT", "issued_at": "2026-11-14T23:57:00+00:00",
+                "target_opened_at": "2026-11-14T23:55:00+00:00",
+                "target_close_at": "2026-11-15T00:00:00+00:00",
+                "settled_at": "2026-11-15T00:00:30+00:00",
+                "probability_up": 0.61, "baseline_up": 0.54,
+                "lead_seconds": 180.0, "direction": "UP", "status": "settled",
+                "outcome_up": 1,
+                "line_price": 97123.45, "settled_price": 97400.10,
+            }],
+        }
+        row = _recent_forecast_summary(base)["rows"][0]
+        self.assertEqual(row["line_price"], 97123.45)
+        self.assertEqual(row["settled_price"], 97400.10)
+        # A bot that predates the fields publishes rows without them; the
+        # row survives with explicit nulls (the board renders "not
+        # recorded") instead of being dropped.
+        legacy = _recent_forecast_summary(
+            {**base, "rows": [{k: v for k, v in base["rows"][0].items()
+                               if k not in ("line_price", "settled_price")}]}
+        )["rows"][0]
+        self.assertIsNone(legacy["line_price"])
+        self.assertIsNone(legacy["settled_price"])
+        # Invalid prices are nulled, never passed through or invented.
+        for bad_price in (-1, 0, float("nan"), float("inf"), "97123", 1e12):
+            with self.subTest(bad_price=bad_price):
+                dirty = {**base, "rows": [{**base["rows"][0],
+                                           "line_price": bad_price}]}
+                self.assertIsNone(
+                    _recent_forecast_summary(dirty)["rows"][0]["line_price"])
+        # A settlement price on an unsettled row is forced to None.
+        open_row = {**base["rows"][0], "status": "awaiting_settlement",
+                    "settled_at": None, "outcome_up": None}
+        clean_open = _recent_forecast_summary({**base, "rows": [open_row]})
+        self.assertEqual(clean_open["rows"][0]["line_price"], 97123.45)
+        self.assertIsNone(clean_open["rows"][0]["settled_price"])
+
     def test_kucoin_gap_status_is_public_safe_and_never_claims_recovered(self) -> None:
         private = {"status": "recorded", "assets": [
             {"asset": "ETH", "queued_exact_gaps_14d": 2,

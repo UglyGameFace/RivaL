@@ -134,6 +134,37 @@ class ForwardDashboardReceiptTests(unittest.TestCase):
         row["settled_at"] = (NOW - timedelta(minutes=3)).isoformat()
         self.assertIsNone(_row(row, asset="BTC", horizon=5, now=NOW))
 
+    def test_line_and_settled_price_carried_from_stored_closes(self):
+        row = sample()
+        row["reference_close"] = 97123.45
+        result = _row(row, asset="BTC", horizon=5, now=NOW)
+        self.assertEqual(result["line_price"], 97123.45)
+        self.assertIsNone(result["settled_price"])
+        # Graded settlement: the recorded target close is published.
+        row["target_opened_at"] = (NOW - timedelta(minutes=7)).isoformat()
+        row["issued_at"] = (NOW - timedelta(minutes=6)).isoformat()
+        row["settled_at"] = (NOW - timedelta(seconds=45)).isoformat()
+        row["outcome_up"] = 1
+        row["realized_close"] = 97400.10
+        result = _row(row, asset="BTC", horizon=5, now=NOW)
+        self.assertEqual(result["status"], "settled")
+        self.assertEqual(result["line_price"], 97123.45)
+        self.assertEqual(result["settled_price"], 97400.10)
+        # No-trade settlement: ungraded, but its close is still recorded.
+        row["outcome_up"] = None
+        result = _row(row, asset="BTC", horizon=5, now=NOW)
+        self.assertEqual(result["status"], "ungraded")
+        self.assertEqual(result["settled_price"], 97400.10)
+
+    def test_corrupt_prices_become_none_not_invented(self):
+        for bad in (float("nan"), float("inf"), -5, 0, "not-a-price", None):
+            with self.subTest(bad=bad):
+                row = sample()
+                row["reference_close"] = bad
+                result = _row(row, asset="BTC", horizon=5, now=NOW)
+                self.assertIsNotNone(result)
+                self.assertIsNone(result["line_price"])
+
     def test_missing_table_or_connection_is_unknown_not_zero(self):
         class BadStore:
             def connect(self):

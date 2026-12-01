@@ -261,18 +261,35 @@ cx.state.evidence.host.recent_forward_calls={
   issued_at:new Date(Date.now()-120000).toISOString(),
   target_close_at:new Date(Date.now()+180000).toISOString(),
   probability_up:0.62,baseline_up:0.52,direction:'UP',
+  line_price:97123.45,settled_price:null,
   status:'open',outcome_up:null,lead_seconds:300}]
 };
 assert.match(cx.opsSignals(),/62.0%/);
 assert.match(cx.opsSignals(),/52.0% UP/);
 assert.match(cx.opsSignals(),/Target pending/);
-assert.match(cx.opsSignals(),/Target closes \(5m candle\)/);
+// Revamp pins: the per-call target line is on the card, filters are a
+// compact select bar (no chip wall), and the wide forecast table is gone.
+assert.match(cx.opsSignals(),/Target line/);
+assert.match(cx.opsSignals(),/\$97,123\.45/);
+assert.match(cx.opsSignals(),/outcome is UP only if the target candle closes above it/);
+assert.match(cx.opsForecastSection(3),/ops-filterbar/);
+assert.match(cx.opsForecastSection(3),/<select onchange="opsSigFilter\('asset',this\.value\)">/);
+assert.doesNotMatch(cx.opsForecastSection(3),/ops-table-scroll/);
+assert.doesNotMatch(cx.opsForecastSection(3),/Target closes \(5m candle\)/);
 assert.match(cx.opsSignals(),/not a guarantee of a 60-minute-ahead forecast/);
+assert.match(cx.opsSignals(),/The line on each card is the price standing when the target candle opened/);
 assert.match(cx.opsCommand(),/Latest research forecasts/);
 assert.match(cx.opsCommand(),/62.0%/);
 cx.state.evidence.host.recent_forward_calls.rows[0].status='settled';
 cx.state.evidence.host.recent_forward_calls.rows[0].outcome_up=1;
-assert.match(cx.opsSignals(),/Actual UP/);
+cx.state.evidence.host.recent_forward_calls.rows[0].settled_price=97400.10;
+assert.match(cx.opsSignals(),/Actual <b>UP<\/b>/);
+assert.match(cx.opsSignals(),/\$97,400\.10/);
+assert.match(cx.opsSignals(),/Closed above the line/);
+cx.state.evidence.host.recent_forward_calls.rows[0].settled_price=null;
+assert.match(cx.opsSignals(),/Settlement price not recorded in this receipt/);
+cx.state.evidence.host.recent_forward_calls.rows[0].line_price=null;
+assert.match(cx.opsSignals(),/Line not recorded in this receipt/);
 cx.state.evidence.host.recent_forward_calls={status:'read_unavailable',captured_at:at,window_hours:6,rows:[]};
 assert.match(cx.opsSignals(),/not in the latest signed receipt/);
 
@@ -349,7 +366,10 @@ cx.state.evidence.host.recent_forward_calls={
    settled_at:new Date(Date.now()-60000).toISOString(),
    probability_up:0.58,baseline_up:0.51,direction:'UP',status:'settled',outcome_up:0,lead_seconds:180}
  ]};
-assert.match(cx.opsSignals(),/Target opens \(5m candle\)/);
+assert.match(cx.opsSignals(),/Target .* → /);
+assert.match(cx.opsSignals(),/Actual <b>DOWN<\/b>/);
+// This fixture predates the line fields: cards must say so, not invent one.
+assert.match(cx.opsSignals(),/Line not recorded in this receipt/);
 assert.match(cx.opsSignals(),/58.0%/);
 assert.match(cx.opsSignals(),/Next-target readiness/);
 assert.match(cx.opsSignals(),/1 of 12 scopes/);

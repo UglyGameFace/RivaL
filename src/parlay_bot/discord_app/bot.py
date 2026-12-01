@@ -107,6 +107,7 @@ from parlay_bot.perpetuals.shadow_monitor import ShadowLearningMonitor
 from parlay_bot.perpetuals.spike_watch import SpikeWatch
 from parlay_bot.perpetuals.stock_calls import StockCalls
 from parlay_bot.perpetuals.stock_gate import StockGate
+from parlay_bot.perpetuals.stock_learner import StockLearner
 from parlay_bot.perpetuals.stock_outcomes import StockOutcomeSettler
 from parlay_bot.perpetuals.stock_thresholds import StockThresholdsRecorder
 from parlay_bot.perpetuals.stream_quotes import StreamingBookHub
@@ -728,6 +729,10 @@ class RivalDiscordClient(discord.Client):
         self.stock_calls = StockCalls(self.store)
         self.stock_outcomes = StockOutcomeSettler(self.store)
         self.stock_gate = StockGate(self.store)
+        # Self-learning challenger (shadow only): mirrors baseline
+        # windows into its own tables and updates itself from the
+        # baseline's venue grades. No live behavior or gate effect.
+        self.stock_learner = StockLearner(self.store)
         self._stock_collection_task: asyncio.Task[None] | None = None
         self.kalshi_forward = KalshiForwardResearch(self.store)
         self.kalshi_browser = KalshiCryptoBrowser(forward=self.kalshi_forward)
@@ -2655,6 +2660,7 @@ class RivalDiscordClient(discord.Client):
         await asyncio.to_thread(self.stock_calls.initialize)
         await asyncio.to_thread(self.stock_outcomes.initialize)
         await asyncio.to_thread(self.stock_gate.initialize)
+        await asyncio.to_thread(self.stock_learner.initialize)
         async with httpx.AsyncClient(
                 timeout=httpx.Timeout(30.0)) as client:
             checked_day = None
@@ -2674,6 +2680,21 @@ class RivalDiscordClient(discord.Client):
                         except Exception:  # noqa: BLE001 - advisory only
                             _LOG.exception(
                                 "RivaL stock trading-day cross-check failed")
+                        if self.settings.rival_stock_learner_enabled:
+                            try:
+                                rreceipt = await \
+                                    self.stock_learner.capture_reference(
+                                        client, day=day)
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:  # noqa: BLE001 - shadow
+                                _LOG.exception(
+                                    "RivaL stock learner reference"
+                                    " capture failed")
+                            else:
+                                _LOG.info(
+                                    "RivaL stock learner reference"
+                                    " receipt=%s", rreceipt)
                 stamp = current_stamp(now)
                 if stamp is not None and stamp != last_stamp:
                     last_stamp = stamp
@@ -2713,6 +2734,24 @@ class RivalDiscordClient(discord.Client):
                         else:
                             _LOG.info(
                                 "RivaL stock issuance receipt=%s", receipt)
+                        if self.settings.rival_stock_learner_enabled:
+                            try:
+                                from parlay_bot.perpetuals.stock_calls import window_label
+                                lreceipt = await \
+                                    self.stock_learner.issue_shadow(
+                                        now=now,
+                                        window_label=window_label(
+                                            day, window))
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:  # noqa: BLE001 - shadow
+                                _LOG.exception(
+                                    "RivaL stock learner issuance failed")
+                            else:
+                                if lreceipt.get("issued"):
+                                    _LOG.info(
+                                        "RivaL stock learner receipt=%s",
+                                        lreceipt)
                 try:
                     after_close = now.astimezone(ET).time() >= \
                         session_close(day)
@@ -2730,6 +2769,22 @@ class RivalDiscordClient(discord.Client):
                     raise
                 except Exception:  # noqa: BLE001 - lane-local
                     _LOG.exception("RivaL stock outcome cycle failed")
+                # Self-learning step: consume any newly written grades
+                # and update the challenger's own weights. Shadow
+                # only; a failure here can never touch issuance.
+                if self.settings.rival_stock_learner_enabled:
+                    try:
+                        lreceipt = await asyncio.to_thread(
+                            self.stock_learner.learn, now=now)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001 - shadow only
+                        _LOG.exception("RivaL stock learner update failed")
+                    else:
+                        if lreceipt.get("updated_calls"):
+                            _LOG.info(
+                                "RivaL stock learner update receipt=%s",
+                                lreceipt)
                 await asyncio.sleep(
                     self.settings.rival_stock_collection_seconds)
 

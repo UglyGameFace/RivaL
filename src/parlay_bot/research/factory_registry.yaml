@@ -26,3 +26,19 @@ entries:
     horizons: [5, 15, 60]
     label: directional
     status: active
+  - method_id: M2A
+    family: factory_m2a_basis_daily_v1
+    feature_groups: [perp_context]
+    model_shape: logistic
+    assets: [BTC, ETH, SOL, XRP]
+    horizons: [1440]
+    label: daily_cross_section
+    status: active
+  - method_id: M6
+    family: factory_m6_funding_extremes_v1
+    feature_groups: [perp_context]
+    model_shape: logistic
+    assets: [BTC, ETH, SOL, XRP]
+    horizons: [1440]
+    label: daily_cross_section
+    status: active

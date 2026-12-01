@@ -32,8 +32,9 @@ def test_default_registry_loads_with_wave1_active():
     registry = factory.load_registry()
     assert registry.version == 1
     active = registry.active_entries()
-    # M3/M7 from step 1; the M2A/M6 daily entries joined in step 7.
-    assert {e.method_id for e in active} == {"M3", "M7", "M2A", "M6"}
+    # M3/M7 from step 1; the M2A/M6 daily entries joined in step 7;
+    # M8/M9 joined with the perp gap fill (model gaps).
+    assert {e.method_id for e in active} == {"M3", "M7", "M2A", "M6", "M8", "M9"}
     daily = [e for e in active if e.label == "daily_cross_section"]
     assert {e.method_id for e in daily} == {"M2A", "M6"}
     assert all(e.horizons == (1440,) for e in daily)

@@ -336,9 +336,14 @@ async def _sweep_factory(registry, *, common: dict, training: dict, census: dict
         try:
             if variant_frames is None:
                 variant_frames = _exclude_holdout(common)
+            variant = {"groups_off": entry.v1_groups_off()}
+            if entry.label == "leg_end_timing":
+                # Hazard-timing variants train on leg-end labels, never
+                # direction; their artifacts are gated offline and are
+                # never shadow-issued (directional labels only there).
+                variant["label_kind"] = "leg_end_timing"
             report, model, status = _fit(
-                archive_training, variant_frames, training,
-                groups_off=entry.v1_groups_off())
+                archive_training, variant_frames, training, **variant)
         except Exception as exc:  # noqa: BLE001 - isolate the variant, keep peers
             status, model = "error", None
             report = {"gates_passed": False,

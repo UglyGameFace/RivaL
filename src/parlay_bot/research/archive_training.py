@@ -102,6 +102,38 @@ def build_labels(k, horizon: int):
     return y
 
 
+def build_leg_end_labels(k, horizon: int):
+    """Leg-end timing labels (factory label kind ``leg_end_timing``).
+
+    Label 1 at bar t iff the directional-change leg live at t is
+    confirmed ended within the next ``horizon`` minutes of bars, else
+    0. Confirmation is the volcal rule (theta = 1.0 sigma of trailing
+    288-bar log returns; a leg ends on the closing bar whose retrace
+    from the leg extreme first reaches theta), computed by
+    volcal_features.dc_leg_series over the frame's own closes. NaN
+    where the outcome window is incomplete or the frame's bars are not
+    contiguous across it. This label is NOT a direction: artifacts
+    trained on it are never shadow-issued (factory_calls_all serves
+    directional labels only); it exists so the hazard-timing method
+    from the operator's friend's engines can be trained and gated
+    offline under the same discipline as every other variant.
+    """
+    import numpy as np
+    import pandas as pd
+
+    from parlay_bot.research.volcal_features import dc_leg_series
+
+    step = horizon // 5
+    closes = [float(x) for x in k["close"].to_numpy()]
+    _, _, confirmed = dc_leg_series(closes)
+    conf = pd.Series(np.asarray(confirmed, dtype="float64"), index=k.index)
+    window = conf.rolling(step, min_periods=step).sum().shift(-step)
+    ok = (k.index.to_series().shift(-step) - k.index.to_series()) == pd.Timedelta(minutes=horizon)
+    y = (window > 0).astype("float32")
+    y[~ok.to_numpy() | window.isna().to_numpy()] = np.nan
+    return y
+
+
 def chronological_splits(index, *, train_end, test_start, horizon: int):
     """Chronological train/val/test masks with a one-horizon purge."""
     import pandas as pd
@@ -198,12 +230,16 @@ def train_run(
     code_version: str,
     months_requested=None,
     groups_off: tuple[str, ...] = (),
+    label_kind: str = "directional",
 ) -> dict:
     """Train one (asset, horizon) artifact and gate it.
 
     frames: stream key -> (candles DataFrame, features DataFrame).
     Returns {"publish_kind": "model"|"report", "artifact": doc|None,
     "report": {...}}. A failed gate publishes a report only.
+    ``label_kind`` selects the label builder: "directional" (strict-UP,
+    the default for every existing caller) or "leg_end_timing" (the
+    factory's hazard-timing variant; see build_leg_end_labels).
     """
     import pandas as pd
 
@@ -227,12 +263,16 @@ def train_run(
         anchor = tuple(
             i for i in anchor if FEATURES[i] not in ("btc_ret_1", "btc_ret_12", "rel_ret_12")
         )
+    if label_kind not in ("directional", "leg_end_timing"):
+        raise ValueError(f"unsupported label kind: {label_kind!r}")
     parts, coverage_frames = [], {}
     for key, (k, f) in frames.items():
         part = f.copy()
         if masked_features:
             part[list(masked_features)] = float("nan")
-        part["y"] = build_labels(k, horizon)
+        part["y"] = (build_leg_end_labels(k, horizon)
+                     if label_kind == "leg_end_timing"
+                     else build_labels(k, horizon))
         part["stream"] = str(key)
         parts.append(part)
         coverage_frames[key] = (k, f)
@@ -333,6 +373,7 @@ def train_run(
         "family": FAMILY,
         "asset": asset,
         "horizon_minutes": horizon,
+        "label_kind": label_kind,
         "feature_contract": FEATURE_CONTRACT,
         "gates": GATES,
         "gates_passed": gates_passed,

@@ -152,18 +152,22 @@ async def _train_variant(drive, request: dict, *, common: dict, full: dict,
 async def train_weekly_archive(frames: dict, *, training: dict, census: dict,
                                out: Path, publish: bool,
                                reference_frames: dict | None = None,
-                               perp_contexts: list | None = None) -> int:
+                               perp_contexts: list | None = None,
+                               depth_frames: dict | None = None) -> int:
     """Train the four ordinary families and at most one requested variant per scope.
 
     regime_v2 is retired (spec rival-regime-live-learning-spec-20261108,
     D10): it no longer trains here; the live-learning families replace
     it and train themselves in the bot.
     ``reference_frames`` carries BTC reference candles per venue for
-    the factory sweep's v3 frame build (cross-asset groups); the lane
+    the factory sweep's v4 frame build (cross-asset groups); the lane
     frames themselves carry only the target asset.
     ``perp_contexts`` carries the raw perp_market_contexts rows
-    restored from the records-backup export for the sweep's v3 frame
+    restored from the records-backup export for the sweep's v4 frame
     build (perp_context group); None leaves that group NaN.
+    ``depth_frames`` carries per-stream book-depth frames (bar-close
+    indexed, ``depth_features.FEATURES`` columns) for the sweep's
+    book_depth group join; streams without an entry stay NaN.
     """
     asset, horizon = training["asset"], training["horizon"]
     through = training["trained_through"]
@@ -275,7 +279,7 @@ async def train_weekly_archive(frames: dict, *, training: dict, census: dict,
                 run_id=str(training.get("run_id")
                            or f"weekly-{asset}-{horizon}-{through}"),
                 market_data=sweep_market, reference_frames=reference_frames,
-                perp_contexts=perp_contexts)
+                perp_contexts=perp_contexts, depth_frames=depth_frames)
             # Automatic retirement pass (step 8) runs on the same
             # ledger this run just wrote.
             try:
@@ -362,12 +366,13 @@ def _exclude_holdout(frames: dict) -> dict:
     return bounded
 
 
-def _build_v3_frames(frames: dict, *, asset: str, market_data: dict | None,
+def _build_v4_frames(frames: dict, *, asset: str, market_data: dict | None,
                      reference_frames: dict | None,
-                     contexts: list | None = None) -> dict:
-    """Build contract-v3 feature frames for one lane, once per run.
+                     contexts: list | None = None,
+                     depth_frames: dict | None = None) -> dict:
+    """Build contract-v4 feature frames for one lane, once per run.
 
-    The v3 builder's per-row loops are the sweep's hot spot (~1.2 min
+    The v4 builder's per-row loops are the sweep's hot spot (~1.2 min
     per 500k-bar stream), so frames are built a single time from the
     holdout-excluded candles and shared by every variant in the lane;
     variants differ only by their group masks. ``venues`` (cross-venue
@@ -380,6 +385,50 @@ def _build_v3_frames(frames: dict, *, asset: str, market_data: dict | None,
     when the restore is absent the group stays NaN exactly as before.
     The v2/v3 builder's backward asof join enforces the point-in-time
     rule: a bar only ever sees contexts observed at or before it.
+    ``depth_frames`` (book_depth group) is the per-stream depth frame
+    the caller restored from the book-depth estate, joined by bar
+    close inside the v4 builder; a stream with no entry -- or no
+    depth restore at all -- keeps the group NaN, and the sweep
+    reports the group's real per-stream coverage.
+    """
+    from parlay_bot.research import archive_features_v4 as features_v4
+    from parlay_bot.research.perp_context_export import contexts_for_asset
+    from parlay_bot.research.xmarket_history import export_market_probabilities
+
+    market = None
+    if market_data:
+        points = export_market_probabilities(market_data, asset=asset)
+        if points.get("polymarket") or points.get("kalshi"):
+            market = points
+    venues = {key.split("|", 1)[0]: candles
+              for key, (candles, _) in frames.items()}
+    asset_contexts = contexts_for_asset(contexts, asset) if contexts else None
+    built = {}
+    for key, (candles, _) in frames.items():
+        btc = None
+        if asset != "BTC" and reference_frames:
+            reference = reference_frames.get(key.split("|", 1)[0])
+            if reference is not None:
+                btc = reference[["close"]] if hasattr(reference, "columns") else reference
+        built[key] = (candles, features_v4.frame_features(
+            candles, btc, asset, contexts=asset_contexts, market=market,
+            venues=venues, depth=(depth_frames or {}).get(key)))
+    return built
+
+
+def _build_v3_frames(frames: dict, *, asset: str, market_data: dict | None,
+                     reference_frames: dict | None,
+                     contexts: list | None = None) -> dict:
+    """Build contract-v3 feature frames for one lane.
+
+    Retained beside the v4 builder: the sweep trains on v4, but the
+    v3 build (with its perp-context join) stays pinned by the
+    perp-context export tests and remains the reference for what the
+    v4 superset extends. ``contexts`` is the raw perp_market_contexts
+    rows restored from the records-backup export, filtered to this
+    asset; when the restore is absent the group stays NaN. The
+    builder's backward asof join enforces the point-in-time rule: a
+    bar only ever sees contexts observed at or before it.
     """
     from parlay_bot.research import archive_features_v3 as features_v3
     from parlay_bot.research.perp_context_export import contexts_for_asset
@@ -404,6 +453,28 @@ def _build_v3_frames(frames: dict, *, asset: str, market_data: dict | None,
             candles, btc, asset, contexts=asset_contexts, market=market,
             venues=venues))
     return built
+
+
+def _book_depth_coverage(frames: dict) -> dict:
+    """Per-stream book_depth coverage of built variant frames.
+
+    A bar counts as covered when at least one book_depth feature is
+    non-NaN at its close. This is the measured truth the sweep stamps
+    on depth-keeping variants: the group is available only where the
+    join actually fed bars, partially available when only some
+    streams carry depth, and unavailable when none do.
+    """
+    from parlay_bot.research import depth_features
+
+    cols = list(depth_features.FEATURES)
+    coverage = {}
+    for key, (_, features) in frames.items():
+        present = [c for c in cols if c in features.columns]
+        bars = (int(features[present].notna().any(axis=1).sum())
+                if present else 0)
+        coverage[key] = {"bars_with_depth": bars,
+                         "bars_total": len(features)}
+    return coverage
 
 
 def _variant_training(training: dict, v3_frames: dict) -> dict:
@@ -432,22 +503,29 @@ async def _sweep_factory(registry, *, common: dict, training: dict, census: dict
                          out: Path, drive, asset: str, horizon: int,
                          run_id: str, market_data: dict | None = None,
                          reference_frames: dict | None = None,
-                         perp_contexts: list | None = None) -> None:
+                         perp_contexts: list | None = None,
+                         depth_frames: dict | None = None) -> None:
     """Fit the registry variants for one (asset, horizon) lane.
 
-    Variants train on contract-v3 frames with native v3 masks
-    (FACTORY migration PR 2): every registry group the v3 contract
-    expresses is kept or masked exactly as the entry declares. A
-    registry group the contract cannot express yet (book_depth, whose
-    features are joined from the depth estate by a separate builder)
-    is NOT silently dropped: the variant trains on its remaining
-    groups and the report names the unavailable groups.
+    Variants train on contract-v4 frames with native v4 masks
+    (FACTORY migration PR 2 + the M5 book-depth join): every registry
+    group the v4 contract expresses is kept or masked exactly as the
+    entry declares. The book_depth group is expressible under v4 but
+    real only where the depth join fed the lane's frames, so its
+    availability is measured, not assumed: a depth-keeping variant
+    whose lane has no covered stream trains on its remaining groups
+    with book_depth masked and named unavailable; partial stream
+    coverage is stamped partial with per-stream bar counts; full
+    coverage needs no stamp. Any other registry group the contract
+    cannot express is likewise named unavailable, never silently
+    dropped.
     """
-    from parlay_bot.research import archive_features_v3 as features_v3
+    from parlay_bot.research import archive_features_v4 as features_v4
     from parlay_bot.research.factory_trials import record_trial
 
     variant_frames = None
     variant_training: dict | None = None
+    depth_coverage: dict | None = None
     for entry in registry.active_entries():
         def _record(outcome: str, gate_failures=(), feature_digest=None,
                     _entry=entry) -> None:
@@ -474,24 +552,38 @@ async def _sweep_factory(registry, *, common: dict, training: dict, census: dict
         if asset not in entry.assets or horizon not in entry.horizons:
             continue
         unavailable: list[str] = []
+        partial: list[str] = []
         try:
             if variant_frames is None:
-                variant_frames = _build_v3_frames(
+                variant_frames = _build_v4_frames(
                     _exclude_holdout(common), asset=asset,
                     market_data=market_data, reference_frames=reference_frames,
-                    contexts=perp_contexts)
+                    contexts=perp_contexts, depth_frames=depth_frames)
                 variant_training = _variant_training(training, variant_frames)
+                depth_coverage = _book_depth_coverage(variant_frames)
                 print(f"factory sweep {asset} {horizon}m: variant splits "
                       f"derived from holdout-excluded frames "
                       f"(train_end={variant_training['train_end']}, "
                       f"test_start={variant_training['test_start']})")
-            kept = [g for g in entry.feature_groups if g in features_v3.GROUPS]
+            kept = [g for g in entry.feature_groups if g in features_v4.GROUPS]
             unavailable = [g for g in entry.feature_groups
-                           if g not in features_v3.GROUPS]
+                           if g not in features_v4.GROUPS]
+            if "book_depth" in kept:
+                covered = [k for k, c in (depth_coverage or {}).items()
+                           if c["bars_with_depth"] > 0]
+                if not covered:
+                    # The join fed nothing in this lane: the variant
+                    # trains on its remaining groups, with the group
+                    # masked and named unavailable -- never a fit that
+                    # silently carries an all-NaN group as "kept".
+                    kept.remove("book_depth")
+                    unavailable.append("book_depth")
+                elif len(covered) < len(depth_coverage or {}):
+                    partial.append("book_depth")
             variant = {
                 "groups_off": tuple(
-                    g for g in features_v3.GROUPS if g not in kept),
-                "contract": features_v3,
+                    g for g in features_v4.GROUPS if g not in kept),
+                "contract": features_v4,
                 "allow_all_groups": True,
             }
             if entry.label == "leg_end_timing":
@@ -508,15 +600,23 @@ async def _sweep_factory(registry, *, common: dict, training: dict, census: dict
         stamp = {"method_id": entry.method_id, "family": entry.family}
         if unavailable:
             stamp["feature_groups_unavailable"] = unavailable
+        if partial:
+            stamp["feature_groups_partial"] = partial
         report = {**report, "training_status": status, "asset": asset,
                   "horizon_minutes": horizon, "family": entry.family,
-                  "feature_contract": features_v3.FEATURE_CONTRACT,
-                  "feature_digest": features_v3.FEATURE_DIGEST,
+                  "feature_contract": features_v4.FEATURE_CONTRACT,
+                  "feature_digest": features_v4.FEATURE_DIGEST,
                   "factory": stamp}
         if unavailable:
             report["feature_groups_unavailable"] = unavailable
             print(f"{entry.family} {asset} {horizon}m: feature groups "
-                  f"unavailable under contract v3: {unavailable}")
+                  f"unavailable under contract v4: {unavailable}")
+        if "book_depth" in entry.feature_groups and depth_coverage is not None:
+            report["book_depth_coverage"] = depth_coverage
+            if partial:
+                report["feature_groups_partial"] = partial
+                print(f"{entry.family} {asset} {horizon}m: book_depth "
+                      f"partially available: {depth_coverage}")
         if model is not None:
             provenance = dict(model.get("provenance") or {})
             provenance["holdout_excluded"] = True
@@ -534,5 +634,5 @@ async def _sweep_factory(registry, *, common: dict, training: dict, census: dict
         _record(status if status in ("passed", "rejected", "blocked") else "error",
                 report.get("gate_failures", ()),
                 feature_digest=report.get("feature_digest")
-                or features_v3.FEATURE_DIGEST)
+                or features_v4.FEATURE_DIGEST)
         print(f"{entry.family} {asset} {horizon}m: {status}")

@@ -91,10 +91,14 @@ entries:
   # coverage on sample days/hours only). Strict-UP directional
   # label, unchanged trainer gates; judged in shadow under the
   # unchanged promotion gate, like every factory family. The
-  # book_depth group takes effect when the trainer joins the depth
-  # frames onto the candle frames (the same staging the v2/v3
-  # groups went through); until then the variant trains on its
-  # candle anchor groups alone. Prior evidence on the record: the
+  # book_depth group is live since contract v4: the trainer joins
+  # the depth frames onto the candle frames by bar close, and the
+  # sweep restores the Binance bookDepth estate from Binance Vision
+  # (the continuous estate), so the binance stream carries real
+  # depth; the Bitget/Gate sample estates are not yet restored by
+  # the training job, so those streams stay NaN and the sweep report
+  # marks the group partially available with per-stream coverage.
+  # Prior evidence on the record: the
   # 2026-11-30 retrospective ablation of the Binance band features
   # against the candle logistic was negative, so this entry exists
   # to let the sweep judge the full feature set (incl. spread, top

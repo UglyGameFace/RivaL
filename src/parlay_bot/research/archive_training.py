@@ -99,6 +99,10 @@ _GROUP_SOURCES = {
         "archive prediction-market probabilities",
         "live prediction-market probabilities",
     ),
+    "book_depth": (
+        "archive book-depth estate via research/depth_features",
+        "live order-book depth (not wired)",
+    ),
 }
 
 
@@ -993,6 +997,180 @@ async def load_binance_frame(asset: str, cache: Path, last_month: str, *,
     return k, frame_features(k, btc, asset), coverage
 
 
+# First day of the Binance bookDepth estate (warehouse_fill.BOOK_DEPTH_FROM).
+BOOK_DEPTH_FROM = date(2023, 1, 1)
+
+
+async def _vision_fetch(client, url: str) -> bytes | None:
+    """GET a Binance Vision daily zip, SHA-256 verified against the
+    provider .CHECKSUM (the pooled kline loader's discipline). A day
+    the provider has not published (or has dropped) returns None;
+    a checksum mismatch raises -- corrupt bytes are never converted.
+    """
+    import hashlib
+
+    checksum = await client.get(url + ".CHECKSUM")
+    if checksum.status_code == 404:
+        return None
+    checksum.raise_for_status()
+    expected = checksum.text.split()[0].strip().lower()
+    response = await client.get(url)
+    if response.status_code == 404:
+        return None
+    response.raise_for_status()
+    raw = response.content
+    if hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError(f"Binance Vision checksum mismatch for {url}")
+    return raw
+
+
+async def load_binance_depth_frame(asset: str, cache: Path, *,
+                                   first_day: date, last_day: date,
+                                   fetch=None):
+    """Binance bookDepth depth frame for one asset, from Binance Vision.
+
+    The factory sweep's book_depth restore path: daily bookDepth zips
+    for ``{asset}USDT`` are fetched from the same official Vision
+    archive the candle loader uses (SHA-256 verified per day against
+    the provider .CHECKSUM) and converted by
+    ``depth_features.binance_bookdepth_features`` into per-5-minute-bar
+    rows. Converted rows are cached per day under
+    ``cache/bookdepth/{SYM}/{date}.ndjson.gz`` so the job's repeated
+    horizon invocations -- and later runs, via the actions/cache
+    restore -- convert each day at most once (~0.2 s/day cold, ~800 MB
+    of zips for a full BTC history if nothing were cached; the cached
+    rows are ~60 KB/day).
+
+    Honesty rules: a day the provider lacks is recorded missing, a day
+    that fails verification/conversion is recorded failed, and both
+    leave NaN bars -- the frame is never zero-filled and a bad day
+    never fails the lane. Returns (frame | None, coverage) where the
+    frame is ``depth_features.rows_to_frame`` output (bar-close
+    indexed, ``depth_features.FEATURES`` columns) or None when no day
+    produced rows. ``fetch`` (async url -> bytes | None) is injectable
+    for tests; the default is the checksum-verifying Vision fetch.
+    """
+    import gzip
+    import hashlib
+    import json as _json
+
+    import httpx
+
+    from parlay_bot.research import depth_features
+    from parlay_bot.research.training_warehouse import OFFICIAL
+
+    symbol = f"{asset}USDT"
+    cache_dir = Path(cache) / "bookdepth" / symbol
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    days = []
+    day = first_day
+    while day <= last_day:
+        days.append(day)
+        day += timedelta(days=1)
+    coverage: dict = {
+        "source": "binance-vision-bookdepth",
+        "asset": asset,
+        "days_requested": len(days),
+        "days_with_data": 0,
+        "days_missing_count": 0,
+        "days_missing_sample": [],
+        "days_failed": {},
+        "bars_with_data": 0,
+        "first_day_with_data": None,
+        "last_day_with_data": None,
+    }
+    sem = asyncio.Semaphore(16)
+
+    async def _rows_for(fetch_fn, day) -> tuple[list, str]:
+        path = cache_dir / f"{day.isoformat()}.ndjson.gz"
+        if path.exists():
+            try:
+                with gzip.open(path, "rt", encoding="utf-8") as handle:
+                    return [_json.loads(line) for line in handle if line.strip()], "cache"
+            except (OSError, ValueError):
+                path.unlink(missing_ok=True)  # corrupt cache: refetch below
+        url = f"{OFFICIAL}daily/bookDepth/{symbol}/{symbol}-bookDepth-{day.isoformat()}.zip"
+        async with sem:
+            raw = await fetch_fn(url)
+        if raw is None:
+            return [], "missing"
+        rows = await asyncio.to_thread(
+            depth_features.binance_bookdepth_features, raw,
+            asset=asset, source_sha256=hashlib.sha256(raw).hexdigest())
+        tmp = path.with_suffix(".tmp")
+        with gzip.open(tmp, "wt", encoding="utf-8") as handle:
+            for row in rows:
+                handle.write(_json.dumps(row, sort_keys=True) + "\n")
+        tmp.replace(path)
+        return rows, "converted"
+
+    async def _guarded(fetch_fn, day):
+        try:
+            return day, *(await _rows_for(fetch_fn, day))
+        except Exception as exc:  # noqa: BLE001 - a bad day leaves NaN, never fails the lane
+            return day, [], f"failed:{type(exc).__name__}"
+
+    if fetch is not None:
+        results = await asyncio.gather(*(_guarded(fetch, d) for d in days))
+    else:
+        async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+            async def _default_fetch(url):
+                return await _vision_fetch(client, url)
+
+            results = await asyncio.gather(
+                *(_guarded(_default_fetch, d) for d in days))
+    all_rows: list = []
+    for day, rows, outcome in results:
+        if outcome.startswith("failed:"):
+            coverage["days_failed"][day.isoformat()] = outcome.split(":", 1)[1]
+        elif outcome == "missing":
+            coverage["days_missing_count"] += 1
+            if len(coverage["days_missing_sample"]) < 10:
+                coverage["days_missing_sample"].append(day.isoformat())
+        if rows:
+            coverage["days_with_data"] += 1
+            coverage["bars_with_data"] += len(rows)
+            if coverage["first_day_with_data"] is None:
+                coverage["first_day_with_data"] = day.isoformat()
+            coverage["last_day_with_data"] = day.isoformat()
+            all_rows.extend(rows)
+    if not all_rows:
+        return None, coverage
+    return depth_features.rows_to_frame(all_rows), coverage
+
+
+def _depth_frames(args, frames) -> tuple[dict | None, dict | None]:
+    """Binance bookDepth depth frames for the factory sweep (best-effort).
+
+    Auxiliary context in the _reference_candles discipline: any
+    failure leaves the sweep without depth frames (the book_depth
+    group stays NaN and M5's report names it unavailable) instead of
+    failing the run. Only the binance stream can carry depth in this
+    job -- the Bitget/Gate depth estates are Drive-resident sample
+    slices this job does not restore -- so other streams stay NaN and
+    the sweep marks the group partially available with per-stream
+    coverage. Returns (depth_frames | None, coverage | None).
+    """
+    if args.binance_cache is None:
+        return None, None
+    key = f"binance|{args.asset}USDT|USDT"
+    if key not in frames:
+        return None, None
+    try:
+        candles = frames[key][0]
+        first = max(BOOK_DEPTH_FROM, candles.index.min().date())
+        last = (date.fromisoformat(args.binance_through_day)
+                if args.binance_through_day else candles.index.max().date())
+        frame, coverage = asyncio.run(load_binance_depth_frame(
+            args.asset, args.binance_cache, first_day=first, last_day=last))
+    except Exception as exc:  # noqa: BLE001 - auxiliary context, never fatal
+        print(f"book-depth restore unavailable: {type(exc).__name__}: {exc}")
+        return None, None
+    if frame is None:
+        return None, coverage
+    return {key: frame}, coverage
+
+
 def _reference_candles(args) -> dict | None:
     """BTC reference candles per venue for the sweep's v3 frame build.
 
@@ -1217,9 +1395,13 @@ def main(argv: list[str] | None = None, *, weekly: bool = False) -> int:
 
             census["perp_context"] = census_section(
                 perp_contexts, coverage=context_coverage)
+        depth_frames, depth_coverage = _depth_frames(args, frames)
+        if depth_coverage is not None:
+            provenance["book_depth"] = depth_coverage
         return asyncio.run(train_weekly_archive(
             frames, training=training, census=census, out=args.out, publish=args.publish,
             reference_frames=reference_frames, perp_contexts=perp_contexts,
+            depth_frames=depth_frames,
         ))
     result = train_run(frames, **training)
     report = dict(result["report"])

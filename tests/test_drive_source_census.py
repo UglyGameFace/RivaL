@@ -393,3 +393,42 @@ async def test_sampled_byte_readback_verifies_only_what_it_read():
     assert result["verified"] == set()
     assert [f["manifest_name"] for f in result["failed"]] == [bad_name]
     assert "no valid content hash" in result["failed"][0]["reason"]
+
+
+def test_perp_context_section_is_defined_before_the_main_guard():
+    """Script-mode trap: the workflow runs this module as __main__, so
+    any name main()/run() uses must be defined ABOVE the __main__ guard
+    -- module import order does not save script execution. The
+    perp_context section sat below the guard and the 2026-12-01 weekly
+    census step died with NameError while every import-based test
+    passed."""
+    from pathlib import Path
+
+    source = Path(census.__file__).read_text(encoding="utf-8")
+    assert source.index("def perp_context_history_section") < source.index(
+        'if __name__ == "__main__":')
+
+
+@pytest.mark.asyncio
+async def test_run_report_carries_unmeasured_perp_context_section(
+        tmp_path, monkeypatch):
+    class FakeDrive:
+        async def aclose(self):
+            return None
+
+    async def no_names(drive):
+        return []
+
+    async def no_readback(drive, names, *, sample_size):
+        return {"sampled": [], "verified": set(), "failed": []}
+
+    monkeypatch.setattr(census, "_drive", lambda settings: FakeDrive())
+    monkeypatch.setattr(census, "list_names", no_names)
+    monkeypatch.setattr(census, "sampled_byte_readback", no_readback)
+    out = tmp_path / "drive-source-census.json"
+    report = await census.run(out, now=NOW)
+    assert report["perp_context"]["measured"] is False
+    assert "bot store" in report["perp_context"]["reason"]
+    import json as _json
+    written = _json.loads(out.read_text(encoding="utf-8"))
+    assert written["perp_context"] == report["perp_context"]

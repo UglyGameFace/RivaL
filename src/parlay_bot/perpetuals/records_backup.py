@@ -26,6 +26,12 @@ TABLES = (
     ("perp_liquidity_5m", "bucket_start", (("", ()),)),
     # idx_perp_market_candles_observed (interval_minutes, first_observed_at)
     ("perp_market_candles", "first_observed_at", (("interval_minutes=?", (5,)),)),
+    # This entry is also the weekly trainer's perp-context export: the
+    # factory sweep restores these day files to feed the contract
+    # perp_context feature group and to measure the daily track's
+    # readiness (research/perp_context_export.py). The table name, the
+    # observed_at day column and the file naming are a pinned contract
+    # (tests/test_records_backup.py); change them only with the trainer.
     ("perp_market_contexts", "observed_at", (("", ()),)),
     # idx_perp_forward_asset_horizon (asset, horizon_minutes, issued_at)
     ("perp_forward_audit", "issued_at", _BY_ASSET_HORIZON),

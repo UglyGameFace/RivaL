@@ -8,7 +8,7 @@ from datetime import UTC, date, datetime
 import pytest
 
 from parlay_bot.perpetuals import host_memory
-from parlay_bot.perpetuals.records_backup import RecordsBackup, file_name
+from parlay_bot.perpetuals.records_backup import TABLES, RecordsBackup, file_name
 from parlay_bot.storage.hot import SQLiteHotStore
 
 
@@ -82,6 +82,46 @@ async def test_each_completed_day_is_saved_once(tmp_path):
         assert not list((tmp_path / "work").glob("*"))  # temp files removed
         assert file_name("perp_liquidity_5m", date(2026, 11, 1)) == \
             "rival-records__perp_liquidity_5m__2026-11-01.ndjson.gz"
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_perp_contexts_day_file_is_the_trainer_export(tmp_path):
+    """Pin the perp-context export contract the weekly trainer restores.
+
+    research/perp_context_export.py restores the perp_market_contexts
+    day files by table name, day column and file naming, and consumes
+    exactly the stored columns. Any drift here silently unfeeds the
+    contract perp_context feature group, so it fails loudly instead.
+    """
+    assert ("perp_market_contexts", "observed_at", (("", ()),)) in TABLES
+    assert file_name("perp_market_contexts", date(2026, 11, 30)) == \
+        "rival-records__perp_market_contexts__2026-11-30.ndjson.gz"
+    store = SQLiteHotStore(tmp_path / "contexts.sqlite")
+    try:
+        with store.connect() as conn:
+            conn.execute(
+                "CREATE TABLE perp_market_contexts (venue TEXT, contract TEXT, "
+                "quote TEXT, observed_at TEXT, mark_price REAL, "
+                "oracle_price REAL, funding_rate REAL, open_interest_base REAL)")
+            conn.execute(
+                "INSERT INTO perp_market_contexts VALUES (?,?,?,?,?,?,?,?)",
+                ("bitget", "BTCUSDT", "USDT", "2026-11-30T00:05:00+00:00",
+                 100.0, 99.5, 0.0001, 12.5))
+        drive = FakeDrive()
+        backup = RecordsBackup(store, drive, tmp_path / "work")
+        backup.initialize()
+        rows = await backup.save_day("perp_market_contexts", "observed_at",
+                                     date(2026, 11, 30))
+        assert rows == 1
+        saved = drive.saved["records-perp_market_contexts-2026-11-30"]
+        assert saved == [{
+            "venue": "bitget", "contract": "BTCUSDT", "quote": "USDT",
+            "observed_at": "2026-11-30T00:05:00+00:00", "mark_price": 100.0,
+            "oracle_price": 99.5, "funding_rate": 0.0001,
+            "open_interest_base": 12.5,
+        }]
     finally:
         store.close()
 

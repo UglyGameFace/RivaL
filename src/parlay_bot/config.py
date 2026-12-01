@@ -109,6 +109,12 @@ class Settings(BaseSettings):
     # are graded against the market price frozen at issuance and the
     # gate's verdict has no promotion effect anywhere.
     rival_stock_issuance_enabled: bool = Field(default=True)
+    # Self-learning challenger (stock-learner-v1, 2026-12-01): shadow
+    # issuance alongside the baseline plus online updates from the
+    # baseline's venue grades. Shadow only -- no live behavior, panel
+    # or gate effect. The learner can also disable itself (kill
+    # switch in its own state table) independent of this flag.
+    rival_stock_learner_enabled: bool = Field(default=True)
     # Shared, read-only websocket feeds; offload only verified quote samples
     # into forward shadow research. Never persist a database row per tick.
     rival_stream_enabled: bool = Field(default=True)

@@ -904,6 +904,272 @@ export class AlertThrottleDO{
     return reply({send:true},200,'no-store');
   }
 }
+// Live stream relay (LIVE-RELAY-SPEC.md, 2026-12-01): the bot cannot be
+// reached inbound (Discloud private network), so it pushes signed delta
+// batches outbound to POST /stream/ingest below; this object holds the
+// board-visible state as (latest signed receipt = base layer) + applied
+// deltas. Every payload is replace / append-by-id semantics and every
+// event carries a per-epoch sequence id, so a batch may be retried
+// verbatim, duplicated by backoff overlap, or arrive out of order: the
+// apply below is idempotent and a replay can never double-count (the
+// counts event carries absolute totals, never increments). State lives
+// in this object's own SQLite storage — the stream writes nothing to
+// D1, so the receipt pipeline's write budget is untouched. One named
+// instance serves the whole board.
+const STREAM_STALE_MS=45000;
+const STREAM_RING_MAX=2000;
+const STREAM_RECENT_MAX=25;
+async function streamHmacHex(secret,text){
+  const key=await crypto.subtle.importKey('raw',new TextEncoder().encode(secret),
+    {name:'HMAC',hash:'SHA-256'},false,['sign']);
+  const sig=await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(text));
+  return [...new Uint8Array(sig)].map(b=>b.toString(16).padStart(2,'0')).join('');
+}
+function streamHexEqual(a,b){
+  if(typeof a!=='string'||typeof b!=='string'||a.length!==b.length)return false;
+  let diff=0;for(let i=0;i<a.length;i++)diff|=a.charCodeAt(i)^b.charCodeAt(i);
+  return diff===0;
+}
+export class BoardLiveDO{
+  constructor(state,env){this.state=state;this.env=env;this._loaded=false;
+    this.data=null;this.meta=null;}
+  async _load(){
+    if(this._loaded)return;
+    this._loaded=true;
+    const data=await this.state.storage.get('live:data');
+    const meta=await this.state.storage.get('live:meta');
+    this.data=data&&typeof data==='object'?data:{
+      base_captured_at:null,counts:null,recent_calls:[],scopes:{},
+      live_grading:{},promotions:{},contexts:null,updated_at:null};
+    this.meta=meta&&typeof meta==='object'?meta:{
+      epoch:null,high_water:0,applied_ids:[],duplicates_skipped:0,
+      gaps:0,resyncs:0,rejected_batches:0,dropped_total:0,
+      last_batch_at:null,last_heartbeat_at:null,need_resync:false,
+      streamer:null};
+  }
+  async _persist(){
+    await this.state.storage.put('live:data',this.data);
+    await this.state.storage.put('live:meta',this.meta);
+  }
+  // Adopt the newest signed receipt as the base layer. Only the fields
+  // the stream also carries are seeded, and only where the stream has
+  // not already supplied fresher values.
+  async _adoptBase(){
+    let receipt=null;
+    try{receipt=await storeGetJson(this.env,'latest');}catch(_){receipt=null;}
+    if(!receipt||typeof receipt!=='object')return null;
+    if(typeof receipt.captured_at==='string')this.data.base_captured_at=receipt.captured_at;
+    const rows=receipt.host&&receipt.host.recent_forward_calls&&
+      Array.isArray(receipt.host.recent_forward_calls.rows)
+      ?receipt.host.recent_forward_calls.rows:[];
+    if(!this.data.recent_calls.length&&rows.length)
+      this.data.recent_calls=rows.slice(0,STREAM_RECENT_MAX);
+    const scopes=receipt.performance&&Array.isArray(receipt.performance.scopes)
+      ?receipt.performance.scopes:[];
+    if(!Object.keys(this.data.scopes).length)
+      for(const scope of scopes)
+        if(scope&&typeof scope==='object'&&(scope.id||scope.scope))
+          this.data.scopes[scope.id||scope.scope]=scope;
+    return receipt;
+  }
+  _status(now){
+    const last=this.meta.last_batch_at?Date.parse(this.meta.last_batch_at):null;
+    const age=last===null?null:Math.max(0,now-last);
+    let status='awaiting_first_batch';
+    // DOWN outranks RESYNCING: a resync that never completes because
+    // the bot died must still flag inside the kill bound, not sit at
+    // RESYNCING forever.
+    if(age!==null&&age>STREAM_STALE_MS)status='down';
+    else if(this.meta.need_resync)status='resyncing';
+    else if(age!==null)status='live';
+    return {status,age_seconds:age===null?null:Math.round(age/1000),
+      last_batch_at:this.meta.last_batch_at,
+      last_heartbeat_at:this.meta.last_heartbeat_at,
+      epoch:this.meta.epoch,high_water:this.meta.high_water,
+      duplicates_skipped:this.meta.duplicates_skipped,
+      gaps:this.meta.gaps,resyncs:this.meta.resyncs,
+      rejected_batches:this.meta.rejected_batches,
+      dropped_total:this.meta.dropped_total,
+      streamer:this.meta.streamer,
+      base_captured_at:this.data?this.data.base_captured_at:null};
+  }
+  _broadcast(){
+    let sockets=[];
+    try{sockets=this.state.getWebSockets();}catch(_){sockets=[];}
+    if(!sockets.length)return;
+    const message=JSON.stringify({type:'state',state:this._view(Date.now())});
+    for(const ws of sockets){try{ws.send(message);}catch(_){/* closed socket */}}
+  }
+  _view(now){
+    return {stream:this._status(now),counts:this.data.counts,
+      recent_calls:this.data.recent_calls,
+      scopes:Object.values(this.data.scopes),
+      live_grading:this.data.live_grading,
+      promotions:this.data.promotions,contexts:this.data.contexts,
+      updated_at:this.data.updated_at};
+  }
+  _applyEvent(event){
+    const d=this.data;
+    switch(event.type){
+      case 'snapshot':{
+        // A snapshot is authoritative for every block it actually
+        // carries — but emitters are partial by design (the bot's
+        // streamer leads with counts and calls; the host-report reader
+        // carries only grading blocks, and a just-booted streamer has
+        // empty caches). An absent or empty block therefore means "no
+        // data from this emitter", never "the board's block is now
+        // empty": wiping receipt-seeded state on a partial snapshot
+        // would blank sections the base layer already proved.
+        const s=event.state&&typeof event.state==='object'?event.state:{};
+        if(s.counts&&typeof s.counts==='object')d.counts=s.counts;
+        if(Array.isArray(s.recent_calls)&&s.recent_calls.length)
+          d.recent_calls=s.recent_calls.slice(0,STREAM_RECENT_MAX);
+        if(s.scopes&&typeof s.scopes==='object'){
+          const list=Array.isArray(s.scopes)?s.scopes:Object.values(s.scopes);
+          if(list.length)d.scopes=Object.fromEntries(
+            list.filter(x=>x&&(x.id||x.scope)).map(x=>[x.id||x.scope,x]));
+        }
+        if(s.live_grading&&typeof s.live_grading==='object'
+            &&Object.keys(s.live_grading).length)
+          d.live_grading=s.live_grading;
+        if(s.promotions&&typeof s.promotions==='object'
+            &&Object.keys(s.promotions).length)
+          d.promotions=s.promotions;
+        if(s.contexts&&typeof s.contexts==='object')d.contexts=s.contexts;
+        this.meta.need_resync=false;
+        break;}
+      case 'counts':
+        if(event.counts&&typeof event.counts==='object')d.counts=event.counts;
+        break;
+      case 'recent_call':{
+        const row=event.row;
+        if(row&&typeof row==='object'&&typeof row.call_id==='string'){
+          d.recent_calls=[row,...d.recent_calls.filter(r=>r.call_id!==row.call_id)]
+            .slice(0,STREAM_RECENT_MAX);
+        }
+        break;}
+      case 'call_graded':{
+        const row=d.recent_calls.find(r=>r.call_id===event.call_id);
+        if(row){row.status='graded';row.outcome_up=event.outcome_up;
+          row.brier=event.brier;row.settled_at=event.settled_at||row.settled_at||null;}
+        break;}
+      case 'scopes':{
+        const scope=event.scope;
+        if(scope&&typeof scope==='object'&&(scope.id||scope.scope))
+          d.scopes[scope.id||scope.scope]=scope;
+        break;}
+      case 'live_grading':{
+        const block=event.block;
+        if(block&&typeof block==='object'&&typeof block.id==='string')
+          d.live_grading[block.id]=block;
+        break;}
+      case 'promotion':{
+        if(typeof event.slot==='string')
+          d.promotions[event.slot]={slot:event.slot,
+            champion_family:event.champion_family??null,
+            promoted_at:event.promoted_at??null,
+            evidence_ref:event.evidence_ref??null};
+        break;}
+      case 'contexts':
+        d.contexts=event.block??null;
+        break;
+      case 'host_health':
+        this.meta.last_heartbeat_at=new Date().toISOString();
+        if(event.streamer&&typeof event.streamer==='object'){
+          this.meta.streamer=event.streamer;
+          if(Number.isFinite(event.streamer.dropped))
+            this.meta.dropped_total=event.streamer.dropped;
+        }
+        break;
+      default:break;
+    }
+  }
+  async _apply(batch){
+    const now=Date.now();
+    const epoch=typeof batch.epoch==='string'?batch.epoch:null;
+    const events=Array.isArray(batch.events)?batch.events:[];
+    let applied=0;
+    if(epoch&&this.meta.epoch&&epoch!==this.meta.epoch){
+      // A batch from an older boot arriving after a newer epoch was
+      // adopted is dropped whole; a genuinely newer boot adopts below.
+      const sentAt=Date.parse(batch.sent_at||'');
+      const lastAt=this.meta.last_batch_at?Date.parse(this.meta.last_batch_at):0;
+      if(Number.isFinite(sentAt)&&sentAt<lastAt){
+        this.meta.rejected_batches+=1;
+        await this._persist();
+        return {applied:0,duplicates_skipped:0,need_resync:this.meta.need_resync,
+          epoch_rejected:true};
+      }
+    }
+    if(epoch&&epoch!==this.meta.epoch){
+      this.meta.epoch=epoch;this.meta.high_water=0;this.meta.applied_ids=[];
+      this.meta.need_resync=true;this.meta.resyncs+=1;
+      await this._adoptBase();
+    }
+    if(Number.isFinite(batch.seq_first)&&Number.isFinite(batch.seq_last)
+        &&batch.seq_first>this.meta.high_water+1&&events.length){
+      if(!this.meta.need_resync){this.meta.need_resync=true;this.meta.gaps+=1;}
+    }
+    const ring=new Set(this.meta.applied_ids);
+    for(const event of events){
+      if(!event||typeof event.id!=='string')continue;
+      const seq=Number(event.id.split(':').pop());
+      if(ring.has(event.id)||(Number.isFinite(seq)&&seq<=this.meta.high_water
+          &&event.id.startsWith(String(this.meta.epoch)+':'))){
+        this.meta.duplicates_skipped+=1;continue;
+      }
+      this._applyEvent(event);
+      ring.add(event.id);applied+=1;
+      if(Number.isFinite(seq))this.meta.high_water=Math.max(this.meta.high_water,seq);
+    }
+    this.meta.applied_ids=[...ring].slice(-STREAM_RING_MAX);
+    this.meta.last_batch_at=new Date(now).toISOString();
+    if(events.some(e=>e&&e.type==='host_health'))
+      this.meta.last_heartbeat_at=new Date(now).toISOString();
+    this.data.updated_at=new Date(now).toISOString();
+    await this._persist();
+    if(applied)this._broadcast();
+    return {applied,duplicates_skipped:this.meta.duplicates_skipped,
+      need_resync:this.meta.need_resync,
+      receipt_captured_at:this.data.base_captured_at};
+  }
+  async fetch(req){
+    const u=new URL(req.url);
+    await this._load();
+    if(req.method==='GET'&&(u.pathname==='/ws'||u.pathname==='/live')){
+      if((req.headers.get('Upgrade')||'').toLowerCase()!=='websocket')
+        return reply({error:'websocket_upgrade_required'},426);
+      const pair=new WebSocketPair();
+      this.state.acceptWebSocket(pair[1]);
+      try{pair[1].send(JSON.stringify({type:'state',state:this._view(Date.now())}));}
+      catch(_){/* socket already closed */}
+      return new Response(null,{status:101,webSocket:pair[0]});
+    }
+    if(req.method==='POST'&&u.pathname==='/apply'){
+      let batch;try{batch=await req.json();}catch(_){return reply({error:'invalid_batch'},400);}
+      if(!batch||typeof batch!=='object')return reply({error:'invalid_batch'},400);
+      return reply(await this._apply(batch));
+    }
+    if(req.method==='POST'&&u.pathname==='/note-reject'){
+      this.meta.rejected_batches+=1;await this._persist();
+      return reply({rejected_batches:this.meta.rejected_batches});
+    }
+    if(req.method==='POST'&&u.pathname==='/adopt-base'){
+      const receipt=await this._adoptBase();await this._persist();
+      return reply({base_captured_at:receipt?receipt.captured_at||null:null});
+    }
+    if(req.method==='GET'&&u.pathname==='/state')return reply(this._view(Date.now()));
+    if(req.method==='GET'&&u.pathname==='/status')return reply(this._status(Date.now()));
+    return reply({error:'not_found'},404);
+  }
+  async webSocketMessage(ws,message){
+    if(message==='ping'){
+      try{ws.send(JSON.stringify({type:'state',state:this._view(Date.now())}));}
+      catch(_){/* socket already closed */}
+    }
+  }
+  async webSocketClose(){}
+}
 export default {
  async fetch(req,env){
   const u=new URL(req.url);
@@ -911,6 +1177,54 @@ export default {
   if(req.method==='GET'&&u.pathname==='/github-snapshot'){const data=await storeGetJson(env,'github-snapshot');return reply(data||{status:'unavailable',reason:'github_snapshot_not_yet_published'},200,'public,max-age=60');}
   if(req.method==='GET'&&u.pathname==='/training-snapshot'){const data=await storeGetJson(env,'training-report-20261112');return reply(data||{status:'unavailable'},200,'public,max-age=3600');}
   if(req.method==='GET'&&u.pathname==='/history'){const records=await storeGetJson(env,'metrics-series');return reply({source:'signed-github-actions',points:Array.isArray(records)?records:[]},200,'public,max-age=60');}
+  // Live stream relay (LIVE-RELAY-SPEC.md): the bot pushes signed delta
+  // batches here because nothing can connect inbound to it. The receipt
+  // path's GitHub OIDC cannot be reused (it is workflow-only; the bot
+  // has no GitHub identity), so batches carry an HMAC-SHA256 over the
+  // exact transmitted bytes, keyed by a secret the operator provisions
+  // on both sides. No secret configured = the stream stays dark (503),
+  // never an open endpoint. Rejections are counted inside BoardLiveDO
+  // and surfaced on /stream/status: a bot that cannot authenticate must
+  // be visible, not silent.
+  if(req.method==='POST'&&u.pathname==='/stream/ingest'){
+    if(!env.BOARD_LIVE)return reply({error:'stream_not_bound'},503);
+    const stub=env.BOARD_LIVE.get(env.BOARD_LIVE.idFromName('board'));
+    const noteReject=async()=>{try{await stub.fetch(new Request(
+      'https://board-live.internal/note-reject',{method:'POST'}));}catch(_){}};
+    const secret=env.RIVAL_STREAM_HMAC_SECRET;
+    if(!secret||typeof secret!=='string'||secret.length<32){
+      // Not counted as a bot rejection: nothing is provisioned yet, so
+      // there is no bot whose auth could have failed.
+      return reply({error:'stream_not_provisioned'},503);
+    }
+    const raw=await req.text();
+    let batch;try{batch=JSON.parse(raw);}catch(_){
+      await noteReject();return reply({error:'invalid_batch'},400);}
+    const sentAt=Date.parse(batch&&batch.sent_at||'');
+    if(!Number.isFinite(sentAt)||Math.abs(Date.now()-sentAt)>120000){
+      await noteReject();return reply({error:'stale_batch'},403);
+    }
+    const provided=(req.headers.get('X-Stream-Signature')||'').toLowerCase();
+    let verified=streamHexEqual(provided,await streamHmacHex(secret,raw));
+    if(!verified&&env.RIVAL_STREAM_HMAC_SECRET_PREVIOUS)
+      verified=streamHexEqual(provided,
+        await streamHmacHex(env.RIVAL_STREAM_HMAC_SECRET_PREVIOUS,raw));
+    if(!verified){await noteReject();return reply({error:'unverified_stream'},403);}
+    const res=await stub.fetch(new Request('https://board-live.internal/apply',
+      {method:'POST',headers:{'content-type':'application/json'},body:raw}));
+    return reply(await res.json(),res.status);
+  }
+  if(req.method==='GET'&&(u.pathname==='/stream/state'||u.pathname==='/stream/status'
+      ||u.pathname==='/stream/ws')){
+    if(!env.BOARD_LIVE)return reply({stream:{status:'unavailable',
+      reason:'board_live_not_bound'}},200,'no-store');
+    const stub=env.BOARD_LIVE.get(env.BOARD_LIVE.idFromName('board'));
+    const inner=u.pathname==='/stream/state'?'state'
+      :u.pathname==='/stream/status'?'status':'ws';
+    const res=await stub.fetch(new Request('https://board-live.internal/'+inner,req));
+    if(u.pathname==='/stream/ws')return res;
+    return reply(await res.json(),res.status,'no-store');
+  }
   // Durable alert dedupe for the board worker: worker isolates are
   // ephemeral, so the "already sent" record for an alert set cannot live
   // in the sender. Check-and-set on the alert set's identity: the same

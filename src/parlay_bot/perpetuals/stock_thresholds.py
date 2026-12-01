@@ -119,6 +119,33 @@ def is_snapshot_stamp(moment: datetime) -> bool:
     return local.minute % 5 == 0
 
 
+def current_stamp(moment: datetime) -> datetime | None:
+    """The latest grid stamp at or before ``moment`` (ET), or None.
+
+    The collector loop keys on this, not on landing exactly on a grid
+    second: a wake seconds after a stamp still captures that stamp
+    (once), and the stored snapshot_at is the stamp itself.
+    """
+    local = moment.astimezone(ET)
+    if not is_trading_day(local.date()):
+        return None
+    open_ = datetime.combine(local.date(), time(9, 30), ET)
+    close = datetime.combine(local.date(), session_close(local.date()), ET)
+    if local < open_:
+        return None
+    if local >= close:
+        return close
+    minutes = local.hour * 60 + local.minute
+    open_minutes = 9 * 60 + 30
+    late_start = 15 * 60
+    if minutes <= late_start:
+        floored = open_minutes + ((minutes - open_minutes) // 15) * 15
+    else:
+        floored = late_start + ((minutes - late_start) // 5) * 5
+    return datetime.combine(
+        local.date(), time(floored // 60, floored % 60), ET)
+
+
 def next_snapshot_delay(moment: datetime) -> float:
     """Seconds until the next grid stamp (scans at minute granularity)."""
     probe = moment.astimezone(ET).replace(second=0, microsecond=0)

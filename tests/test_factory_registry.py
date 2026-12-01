@@ -28,11 +28,15 @@ def _entry(method_id="M3", family="factory_x_v1", assets="[BTC]",
             f"    status: {status}\n")
 
 
-def test_default_registry_loads_with_m3_and_m7_active():
+def test_default_registry_loads_with_wave1_active():
     registry = factory.load_registry()
     assert registry.version == 1
     active = registry.active_entries()
-    assert {e.method_id for e in active} == {"M3", "M7"}
+    # M3/M7 from step 1; the M2A/M6 daily entries joined in step 7.
+    assert {e.method_id for e in active} == {"M3", "M7", "M2A", "M6"}
+    daily = [e for e in active if e.label == "daily_cross_section"]
+    assert {e.method_id for e in daily} == {"M2A", "M6"}
+    assert all(e.horizons == (1440,) for e in daily)
     m3 = registry.entry_for_family("factory_m3_btc_leads_alts_v1")
     assert m3 is not None and m3.assets == ("ETH", "SOL", "XRP")
     m7 = registry.entry_for_family("factory_m7_vol_compression_v1")

@@ -15,6 +15,7 @@ from parlay_bot.discord_app.home import _performance_cycles
 from parlay_bot.perpetuals.advance_forecasts import read_advance_receipt
 from parlay_bot.perpetuals.dashboard_forward_receipt import read_forward_calls
 from parlay_bot.perpetuals.family_quotes import SUPPORTED_QUOTE_SOURCES
+from parlay_bot.perpetuals.model_competition import RETIRED_SHADOW_FAMILIES
 from parlay_bot.perpetuals.multi_exchange import MultiExchangeResearch
 from parlay_bot.perpetuals.proof_progress import proof_progress
 from parlay_bot.perpetuals.xmarket_quote_receipt import read_xmarket_quotes
@@ -165,6 +166,15 @@ def _future_proof(store, now: datetime) -> dict:
                         xmarket_scopes.append(scoped)
                     candidate = item["candidate"]
                     if candidate is None or not candidate.get("valid"):
+                        continue
+                    # Retired designs (operator decision 2026-12-01)
+                    # are removed from the board entirely: their paper
+                    # evaluations leave the published snapshots, so
+                    # every published denominator counts active scopes
+                    # only. Stored evaluations are untouched — this is
+                    # a display exclusion, read from the module's
+                    # frozenset, never a copied list.
+                    if candidate.get("name") in RETIRED_SHADOW_FAMILIES:
                         continue
                     snapshot = {
                         "asset": asset, "venue": venue, "quote": currency,
@@ -404,6 +414,90 @@ def _actual_learning_progress(store, now: datetime) -> dict:
     }
 
 
+def _table_exists(store, conn, name: str) -> bool:
+    if store.database.backend == "postgres":
+        row = conn.execute(
+            "SELECT to_regclass(?) AS name", (name,)).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+            (name,)).fetchone()
+    return bool(row and row["name"])
+
+
+def _perp_contexts(store, now: datetime) -> dict:
+    """Per-venue perp market-context census (mark/oracle/funding/OI).
+
+    Counts and latest observation per venue over the last 24h, from
+    ``perp_market_contexts``. Every venue present in the table is
+    reported — there is no venue allowlist here, so a venue whose
+    collection lands later appears on its own. A missing table is
+    not_initialized, never a zero.
+    """
+    try:
+        with store.connect() as conn:
+            if not _table_exists(store, conn, "perp_market_contexts"):
+                return {"status": "not_initialized", "venues": []}
+            rows = conn.execute(
+                """SELECT venue, COUNT(*) AS rows_24h,
+                          MAX(observed_at) AS latest_observed_at,
+                          COUNT(DISTINCT contract || ':' || quote)
+                              AS contracts
+                   FROM perp_market_contexts
+                   WHERE observed_at>=? AND observed_at<=?
+                   GROUP BY venue ORDER BY venue""",
+                ((now - timedelta(days=1)).isoformat(), now.isoformat()),
+            ).fetchall()
+        return {
+            "status": "recorded" if rows else "no_records",
+            "venues": [{
+                "venue": row["venue"],
+                "rows_24h": int(row["rows_24h"]),
+                "contracts": int(row["contracts"]),
+                "latest_observed_at": row["latest_observed_at"],
+            } for row in rows],
+        }
+    except Exception:  # noqa: BLE001 - optional section by design
+        return {"status": "read_unavailable", "venues": []}
+
+
+def _venue_stream_coverage(store, now: datetime) -> dict:
+    """Per-venue 5-minute candle stream census over the last 24h.
+
+    This is where the geo-relay venues (binance, bybit) become visible:
+    their candles land in ``perp_market_candles`` like every other
+    venue's. Every venue present is reported — no allowlist — so a
+    venue added bot-side can never be silently dropped downstream.
+    """
+    try:
+        with store.connect() as conn:
+            if not _table_exists(store, conn, "perp_market_candles"):
+                return {"status": "not_initialized", "venues": []}
+            rows = conn.execute(
+                """SELECT venue,
+                          COUNT(DISTINCT contract || ':' || quote)
+                              AS streams,
+                          COUNT(*) AS candles_24h,
+                          MAX(first_observed_at) AS latest_observed_at
+                   FROM perp_market_candles
+                   WHERE interval_minutes=5
+                     AND first_observed_at>=? AND first_observed_at<=?
+                   GROUP BY venue ORDER BY venue""",
+                ((now - timedelta(days=1)).isoformat(), now.isoformat()),
+            ).fetchall()
+        return {
+            "status": "recorded" if rows else "no_records",
+            "venues": [{
+                "venue": row["venue"],
+                "streams": int(row["streams"]),
+                "candles_24h": int(row["candles_24h"]),
+                "latest_observed_at": row["latest_observed_at"],
+            } for row in rows],
+        }
+    except Exception:  # noqa: BLE001 - optional section by design
+        return {"status": "read_unavailable", "venues": []}
+
+
 def read_receipt() -> dict:
     settings = Settings()
     if settings.rival_storage_backend != "postgres" or settings.rival_database_url is None:
@@ -433,6 +527,8 @@ def read_receipt() -> dict:
             "recent_forward_calls": read_forward_calls(store, now),
             "advance_forecasts": read_advance_receipt(store, now),
             "forward_proof": forward_proof,
+            "perp_contexts": _perp_contexts(store, now),
+            "venue_streams": _venue_stream_coverage(store, now),
             "live_grading": _live_grading(store, now),
             "path_targets": _path_target_progress(store, now),
             "polymarket_contest": _contest_progress(store, now),

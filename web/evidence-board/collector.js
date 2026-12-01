@@ -155,6 +155,10 @@ function cleanPerformance(p) {
       within_target_candle_pairs:numberOrNull(s.within_target_candle_pairs,n),
       minimum_lead_seconds:typeof s.minimum_lead_seconds==='number'&&Number.isFinite(s.minimum_lead_seconds)&&s.minimum_lead_seconds>0&&s.minimum_lead_seconds<=7200?+s.minimum_lead_seconds.toFixed(3):null,
       outcome_clock:s.outcome_clock==='target_5m_candle_close'?s.outcome_clock:null,
+      market_gain:finiteOrNull(s.market_gain,1),
+      champion_family:typeof s.champion_family==='string'&&/^[a-z][a-z0-9_-]{1,79}$/.test(s.champion_family)?s.champion_family:null,
+      champion_promoted_at:isoOrNull(s.champion_promoted_at),
+      champion_market_gain:finiteOrNull(s.champion_market_gain,1),
       after_cost_qualified:false,sample_bounded:true};
   }).filter(Boolean);
   return out;
@@ -389,7 +393,6 @@ function cleanPaperScopeRow(v){
 function cleanPaperProof(p){
   const out={status:'unavailable',evaluated_scopes:null,fresh_scopes:null,qualified_paper_scopes:null,
     best_exact_source:null,
-    xmarket_v1:{status:'unavailable',evaluated_scopes:null,fresh_scopes:null,qualified_paper_scopes:null,scopes:[],scope_handoff:null},
     does_not_prove_real_fills:true};
   if(!p||typeof p!=='object')return out;
   if(['recorded','no_evaluations','unavailable'].includes(p.status))out.status=p.status;
@@ -397,63 +400,18 @@ function cleanPaperProof(p){
   out.fresh_scopes=numberOrNull(p.fresh_scopes);
   out.qualified_paper_scopes=numberOrNull(p.qualified_paper_scopes);
   out.best_exact_source=cleanPaperScopeRow(p.best_exact_source);
-  const xm=p.xmarket_v1;
-  if(xm&&typeof xm==='object'){
-    const x=out.xmarket_v1;
-    if(['recorded','no_evaluations','unavailable'].includes(xm.status))x.status=xm.status;
-    x.evaluated_scopes=numberOrNull(xm.evaluated_scopes);
-    x.fresh_scopes=numberOrNull(xm.fresh_scopes);
-    x.qualified_paper_scopes=numberOrNull(xm.qualified_paper_scopes);
-    const grouped={};
-    for(const r of Array.isArray(xm.scopes)?xm.scopes:[]){
-      if(!r||!['BTC','ETH','SOL','XRP'].includes(r.asset)||![5,15,60].includes(r.horizon_minutes)
-         ||typeof r.venue!=='string'||!/^[a-z0-9_-]{2,28}$/.test(r.venue)
-         ||!['recorded','invalid_saved_evidence'].includes(r.status)
-         ||typeof r.fresh!=='boolean'||typeof r.qualified_paper!=='boolean')continue;
-      const key=r.asset+':'+r.horizon_minutes;
-      const agg=grouped[key]||(grouped[key]={asset:r.asset,horizon:r.horizon_minutes,
-        sources_evaluated:0,fresh_valid_sources:0,qualified_sources:0,venue_count:0,
-        min_targets:null,min_days:null,min_coverage:null,failing_checks:{},_venues:new Set()});
-      agg.sources_evaluated+=1;agg._venues.add(r.venue);agg.venue_count=agg._venues.size;
-      if(r.status!=='recorded')continue;
-      if(r.fresh){
-        agg.fresh_valid_sources+=1;
-        if(r.qualified_paper)agg.qualified_sources+=1;
-        const checks=cleanPaperChecks(r.checks);
-        if(checks)for(const [name,passed] of Object.entries(checks))
-          if(!passed)agg.failing_checks[name]=(agg.failing_checks[name]||0)+1;
-      }
-      const t=numberOrNull(r.targets),d=numberOrNull(r.days);
-      if(t!==null)agg.min_targets=agg.min_targets===null?t:Math.min(agg.min_targets,t);
-      if(d!==null)agg.min_days=agg.min_days===null?d:Math.min(agg.min_days,d);
-      if(typeof r.quote_coverage==='number'&&Number.isFinite(r.quote_coverage)
-         &&r.quote_coverage>=0&&r.quote_coverage<=1)
-        agg.min_coverage=agg.min_coverage===null?r.quote_coverage:Math.min(agg.min_coverage,r.quote_coverage);
-    }
-    x.scopes=Object.values(grouped).map(a=>{const { _venues, ...rest }=a;return {...rest,
-      min_coverage:a.min_coverage===null?null:+a.min_coverage.toFixed(4)}})
-      .sort((a,b)=>a.asset.localeCompare(b.asset)||a.horizon-b.horizon).slice(0,12);
-    const ho=xm.scope_handoff;
-    if(ho&&typeof ho==='object'&&ho.status==='recorded'){
-      x.scope_handoff={fitted_scopes:numberOrNull(ho.fitted_scopes),
-        issuing_scopes:numberOrNull(ho.issuing_scopes),
-        issuing_scopes_with_fresh_source_evaluation:numberOrNull(ho.issuing_scopes_with_fresh_source_evaluation),
-        issuing_scopes_missing_supported_source_evaluation:numberOrNull(ho.issuing_scopes_missing_supported_source_evaluation),
-        does_not_prove_edge:true};
-    }
-  }
   return out;
 }
 function cleanModelArtifacts(v){
   // The publisher already reduced host lineage to sanitized identities;
   // the receiver only re-validates shape, never re-derives digests.
-  const out={status:'unavailable',incumbent:null,xmarket:[]};
+  const out={status:'unavailable',baseline_comparator:null,incumbent:null};
   if(!v||typeof v!=='object'||v.status!=='recorded')return out;
-  const inc=v.incumbent,sha=x=>typeof x==='string'&&/^[0-9a-f]{12}$/.test(x)?x:null;
+  const inc=v.baseline_comparator!=null?v.baseline_comparator:v.incumbent,sha=x=>typeof x==='string'&&/^[0-9a-f]{12}$/.test(x)?x:null;
   if(inc&&typeof inc==='object'){
     const lab=inc.lab&&typeof inc.lab==='object'?inc.lab:{};
     out.status='recorded';
-    out.incumbent={family:'prospective-logistic',
+    const cleaned={family:'prospective-logistic-persistent-v3 — baseline (unqualified)',
       model_version:typeof inc.model_version==='string'&&/^[a-z][a-z0-9-]{1,79}$/.test(inc.model_version)?inc.model_version:null,
       serving_status:['serving','unverified'].includes(inc.serving_status)?inc.serving_status:'unverified',
       lineage_status:['weight_updates_observed','no_recent_weight_change_proven','insufficient_comparable_snapshots','no_lineage'].includes(inc.lineage_status)?inc.lineage_status:'unknown',
@@ -468,16 +426,9 @@ function cleanModelArtifacts(v){
         streams_with_training_updates:numberOrNull(lab.streams_with_training_updates),
         latest_checkpoint_at:isoOrNull(lab.latest_checkpoint_at)},
       proves_improvement:false};
+    out.baseline_comparator=cleaned;
+    out.incumbent=cleaned;
   }
-  if(Array.isArray(v.xmarket))for(const r of v.xmarket.slice(0,12)){
-    if(!r||!['BTC','ETH','SOL','XRP'].includes(r.asset)||![5,15,60].includes(r.horizon))continue;
-    out.xmarket.push({asset:r.asset,horizon:r.horizon,
-      artifact_sha256_prefix:sha(r.artifact_sha256_prefix),
-      trained_through:isoOrNull(r.trained_through),
-      latest_imported_at:isoOrNull(r.latest_imported_at),
-      stored_artifacts:numberOrNull(r.stored_artifacts,100000)});
-  }
-  out.xmarket.sort((a,b)=>a.asset.localeCompare(b.asset)||a.horizon-b.horizon);
   return out;
 }
 function cleanResearchLoop(v){
@@ -490,6 +441,32 @@ function cleanResearchLoop(v){
     for(const [k,count] of Object.entries(v.recent_by_status).slice(0,16))
       if(/^[a-z][a-z0-9_-]{2,40}$/.test(k)&&Number.isSafeInteger(count)&&count>=0&&count<=16)out.recent_by_status[k]=count;
   out.recent_submitted_to_drive=numberOrNull(v.recent_submitted_to_drive);
+  return out;
+}
+function cleanPerpContexts(v){
+  const out={status:'unavailable',venues:[]};
+  if(!v||typeof v!=='object')return out;
+  if(['recorded','no_records','not_initialized','read_unavailable','unavailable'].includes(v.status))out.status=v.status;
+  for(const r of Array.isArray(v.venues)?v.venues.slice(0,12):[]){
+    if(!r||typeof r.venue!=='string'||!/^[a-z0-9_-]{2,28}$/.test(r.venue))continue;
+    out.venues.push({venue:r.venue,
+      rows_24h:numberOrNull(r.rows_24h,10000000),
+      contracts:numberOrNull(r.contracts,10000),
+      latest_observed_at:isoOrNull(r.latest_observed_at)});
+  }
+  return out;
+}
+function cleanVenueStreams(v){
+  const out={status:'unavailable',venues:[]};
+  if(!v||typeof v!=='object')return out;
+  if(['recorded','no_records','not_initialized','read_unavailable','unavailable'].includes(v.status))out.status=v.status;
+  for(const r of Array.isArray(v.venues)?v.venues.slice(0,24):[]){
+    if(!r||typeof r.venue!=='string'||!/^[a-z0-9_-]{2,28}$/.test(r.venue))continue;
+    out.venues.push({venue:r.venue,
+      streams:numberOrNull(r.streams,10000),
+      candles_24h:numberOrNull(r.candles_24h,10000000),
+      latest_observed_at:isoOrNull(r.latest_observed_at)});
+  }
   return out;
 }
 function cleanXmarketQuotes(v){
@@ -765,7 +742,6 @@ function build(payload,identity){
   if(captureAgeMs<-300000||captureAgeMs>86400000)throw Error('invalid_capture_timestamp');
   const h=payload.host||{},db=payload.database||{},d=payload.drive||{};
   const reports=Array.isArray(d.reports)?d.reports.slice(0,12):[];
-  const scopeProgress=cleanXmarketScopeProgress(h.xmarket_scope_progress);
   const cleanReports=reports.map(r=>{
     if(!['BTC','ETH','SOL','XRP'].includes(r.asset)||![5,15,60].includes(r.horizon))return null;
     const s=['blocked','fitted','rejected','accepted','unverified','not_recorded','unknown'];
@@ -804,13 +780,6 @@ function build(payload,identity){
       learning_status:oneOf(h.learning_status,['fresh','stale_or_clock_invalid','not_recorded','read_unavailable']),
       forecast_issued:numberOrNull(h.forecast_issued),
       learning_settled:numberOrNull(h.learning_settled),
-      xmarket_fresh_inputs:numberOrNull(h.xmarket_fresh_inputs,12),
-      xmarket_expected_inputs:numberOrNull(h.xmarket_expected_inputs,12),
-      xmarket_shadow_rows:numberOrNull(h.xmarket_shadow_rows),
-      xmarket_imported_scopes:numberOrNull(h.xmarket_imported_scopes,12),
-      xmarket_stage:oneOf(h.xmarket_stage,['not_initialized','waiting_for_inputs',
-        'waiting_for_completed_day_export','waiting_for_fit','imported_no_shadow_rows',
-        'shadow_issuing','read_unavailable']),
       live_call_delivery:{
         status:oneOf(h.live_call_delivery?.status,['recorded','unavailable']),
         active_channels:numberOrNull(h.live_call_delivery?.active_channels,100000),
@@ -852,14 +821,12 @@ function build(payload,identity){
         latest_short_history:numberOrNull(h.cycle_diagnostics?.latest_short_history,100000),
         latest_issued_forecasts:numberOrNull(h.cycle_diagnostics?.latest_issued_forecasts,100000),
       },
-      xmarket_exports:cleanXmarketExports(h.xmarket_exports),
-      xmarket_scope_progress:scopeProgress,
       recent_forward_calls:cleanForwardCalls(h.recent_forward_calls),
       model_artifacts:cleanModelArtifacts(h.model_artifacts),
       research_loop:cleanResearchLoop(h.research_loop),
       paper_proof:cleanPaperProof(h.paper_proof),
-      xmarket_quotes:cleanXmarketQuotes(h.xmarket_quotes),
-      xmarket_watchdog:cleanXmarketWatchdog(h.xmarket_watchdog)
+      perp_contexts:cleanPerpContexts(h.perp_contexts),
+      venue_streams:cleanVenueStreams(h.venue_streams)
     },
     database:{
       status:oneOf(db.status,['verified_read','unavailable']),

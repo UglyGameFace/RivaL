@@ -28,7 +28,11 @@ from __future__ import annotations
 import math
 from datetime import UTC, datetime, timedelta
 
-from parlay_bot.perpetuals import convergence_evaluation, fair_value_evaluation
+from parlay_bot.perpetuals import (
+    convergence_evaluation,
+    fair_value_evaluation,
+    late_window_evaluation,
+)
 from parlay_bot.perpetuals.forward_audit import MODEL as LIVE_MODEL
 
 _EPS = 1e-6
@@ -277,8 +281,8 @@ def _live_model_block(store, now: datetime) -> dict:
                     group["targets"].add((row["asset"], row["target_opened_at"]))
     return {
         "id": "live_model",
-        "title": "Live model (per-stream logistic) — baseline "
-                 "(unqualified), rolling grade",
+        "title": "Baseline (unqualified) — per-stream logistic, "
+                 "rolling grade",
         "role": "baseline",
         "qualified": False,
         "kind": "live_model",
@@ -297,6 +301,76 @@ def _live_model_block(store, now: datetime) -> dict:
                  "clocks; counts do not prove independent outcomes. "
                  "Negative deltas are better. No after-cost edge is "
                  "established by this probability score."),
+    }
+
+
+def _late_window_block(store, now: datetime) -> dict:
+    """Interim state of the frozen late-window mechanics test.
+
+    Shaped like the convergence block: floors as have/need pairs and
+    the frozen legs as interim states. While accrual is open the
+    block labels its numbers standing, not a verdict — the frozen
+    evaluator (``late_window_evaluation``) is the only verdict source.
+    """
+    report = late_window_evaluation.evaluate_late_window(
+        fair_value_evaluation.load_windows(store), now=now)
+    standing = report["standing"]
+    floors = report["floors"]
+    mean_net = standing.get("mean_net")
+    ci = standing.get("mean_net_ci95") or {}
+    first = standing.get("first_half_mean_net")
+    second = standing.get("second_half_mean_net")
+    legs = {
+        "mean_net_per_call": {
+            "value": _round(mean_net, 4), "ci95": ci,
+            "passing_now": bool(
+                mean_net is not None and mean_net > 0
+                and ci.get("lower") is not None and ci["lower"] > 0),
+            "rule": "mean net per call > 0 with the day-cluster 95% "
+                    "CI entirely above 0"},
+        "both_halves_net": {
+            "first": _round(first, 4), "second": _round(second, 4),
+            "first_n": floors["calls_first_half"]["have"],
+            "second_n": floors["calls_second_half"]["have"],
+            "passing_now": bool(
+                first is not None and first > 0
+                and second is not None and second > 0),
+            "rule": "mean net > 0 in both chronological halves"},
+    }
+    frozen_legs = report.get("legs") or {}
+    if "adverse_share_within_cap" in frozen_legs:
+        legs["adverse_share"] = {
+            "value": _round(standing.get("adverse_share"), 4),
+            "bar": late_window_evaluation.ADVERSE_MAX,
+            "passing_now": bool(frozen_legs["adverse_share_within_cap"]),
+            "rule": "share of calls at or below the adverse net "
+                    "threshold stays within the registered cap"}
+    preliminary = bool(standing.get("preliminary"))
+    deadline = late_window_evaluation.ACCRUAL_DEADLINE
+    return {
+        "id": "late_window",
+        "title": "Late-window settlement mechanics (Polymarket 15m)",
+        "kind": "late_window",
+        "venue": "polymarket",
+        "status": report["status"],
+        "verdict": report["verdict"],
+        "floors": {
+            "graded_calls": floors["calls"],
+            "distinct_days": floors["distinct_days"],
+            "calls_first_half": floors["calls_first_half"],
+            "calls_second_half": floors["calls_second_half"],
+        },
+        "legs": legs,
+        "accrual_deadline": deadline.isoformat(),
+        "days_to_deadline": max(0, (deadline.date() - now.date()).days),
+        "note": (
+            "Standing, not a verdict: these are the interim numbers "
+            "of the frozen late-window test while it accrues. The "
+            "frozen evaluator issues the verdict once, when its "
+            "floors are met."
+            if preliminary else
+            "The frozen late-window evaluator has issued its verdict "
+            "at its registered floors."),
     }
 
 
@@ -328,6 +402,17 @@ def read_live_grading(store, now: datetime | None = None) -> dict:
         out["tests"].append(_convergence_block(conv, clock))
     except Exception:  # noqa: BLE001
         out["tests"].append({"id": "convergence", "kind": "convergence",
+                             "status": "read_unavailable"})
+    try:
+        late = _late_window_block(store, clock)
+        # Same rule as fair-value: a test whose frozen evaluator has
+        # issued its verdict is finished, not in flight.
+        if late["status"] == "EVALUATED" and late["verdict"] is not None:
+            out["completed_tests"].append(late)
+        else:
+            out["tests"].append(late)
+    except Exception:  # noqa: BLE001
+        out["tests"].append({"id": "late_window", "kind": "late_window",
                              "status": "read_unavailable"})
     out["tests"].append({
         "id": "n3", "title": "N3 — post-determination band (PM crypto)",
@@ -371,6 +456,9 @@ def _candidates_block(store) -> dict:
     grading detail intact; counts still cover every candidate.
     """
     from parlay_bot.perpetuals import replay_generation
+    from parlay_bot.perpetuals.model_competition import (
+        RETIRED_SHADOW_FAMILIES,
+    )
 
     record = replay_generation.read_results_for_board(store)
     candidates = []
@@ -379,6 +467,13 @@ def _candidates_block(store) -> dict:
               "not_measurable": 0, "data_blocked": 0, "evaluated": 0}
     snapshot_at = None
     for cand in record.get("candidates") or []:
+        # Retired designs (operator decision 2026-12-01) are removed
+        # from the board entirely: they leave the published lists and
+        # every published count. Their stored rows are untouched —
+        # this is a display exclusion only, read from the module's
+        # frozenset, never a copied list.
+        if cand.get("candidate_id") in RETIRED_SHADOW_FAMILIES:
+            continue
         counts["total"] += 1
         if cand.get("status") == "EVALUATED":
             # Counted independently of the verdict buckets below: an

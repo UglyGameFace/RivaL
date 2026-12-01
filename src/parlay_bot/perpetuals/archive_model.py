@@ -322,10 +322,12 @@ import os
 
 from parlay_bot.research import archive_features as _features_v1
 from parlay_bot.research import archive_features_v2 as _features_v2
+from parlay_bot.research import archive_features_v3 as _features_v3
 
 KNOWN_CONTRACT_DIGESTS = {
     _features_v1.FEATURE_DIGEST: _features_v1,
     _features_v2.FEATURE_DIGEST: _features_v2,
+    _features_v3.FEATURE_DIGEST: _features_v3,
 }
 
 

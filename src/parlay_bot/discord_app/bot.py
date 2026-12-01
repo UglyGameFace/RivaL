@@ -46,6 +46,10 @@ from parlay_bot.discord_app.signals import signal_embed
 from parlay_bot.discord_app.sports_discovery import sports_discovery_embed
 from parlay_bot.discord_app.stale_dashboards import build_stale_dashboard_views
 from parlay_bot.discord_app.status_card import StatusFacts, build_embed
+from parlay_bot.discord_app.stock_panel import (
+    build_stock_embed,
+    read_stock_panel,
+)
 from parlay_bot.discord_app.targeting import DirectionTargetService, DirectionTargetStore
 from parlay_bot.jurisdiction.catalog_us import verified_us_sportsbooks
 from parlay_bot.jurisdiction.onboarding import LocationOnboardingService
@@ -851,6 +855,35 @@ class RivalDiscordClient(discord.Client):
             await interaction.edit_original_response(
                 embed=await home.render(), view=home,
             )
+
+        @self.tree.command(
+            name="stocks",
+            description="Show today's stock prediction markets and the baseline's PROVING record.",
+        )
+        async def stocks(interaction: discord.Interaction) -> None:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            try:
+                data = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        read_stock_panel, self.store,
+                        datetime.now(UTC)),
+                    timeout=10)
+                embed = build_stock_embed(data)
+            except Exception:  # noqa: BLE001 - never reveal backend details
+                _LOG.exception("RivaL stock panel rendering failed")
+                embed = discord.Embed(
+                    title="⏳ Stock panel temporarily unavailable",
+                    description=(
+                        "Today's stock prediction-market evidence could "
+                        "not be verified. No trade instruction was "
+                        "issued."
+                    ),
+                    color=discord.Color.orange(),
+                )
+            try:
+                await interaction.edit_original_response(embed=embed)
+            except (discord.NotFound, discord.HTTPException):
+                _LOG.warning("RivaL stock panel response expired")
 
         @self.tree.command(
             name="rival-signal",

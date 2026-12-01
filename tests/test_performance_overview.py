@@ -128,7 +128,7 @@ async def test_page_sections_carry_verdict_scoreboard_trials_and_health(tmp_path
         assert "too few to judge — 7 graded" in measured and "(3 of 7)" in measured
         assert "These numbers don't add up" in measured
         assert "vs a base-rate forecast: behind (0.310 vs 0.240)" in measured
-        assert "7 of 8 predictions checked" in measured and "main model only" in measured
+        assert "7 of 8 predictions checked" in measured and "baseline model only" in measured
 
         # Models: the workbench states its empty fixture plainly, and
         # the trials leader/how-to-read lines render.
@@ -277,7 +277,9 @@ async def test_every_model_on_trial_is_one_row_from_the_hourly_check(tmp_path, m
         block = value.split("```")[1].strip().splitlines()
         assert max(len(line) for line in block) <= 35   # one line per model on a phone
         # Plain group headings, not bare symbols, above each status.
-        assert "▲ Ahead of the main model" in value
+        # Step 4.5: pre-rework evidence folds on the baseline basis, so
+        # the group heading names the baseline model, not the main model.
+        assert "▲ Ahead of the baseline model" in value
         assert "⏳ Too early to judge" in value
         assert '✂ Cut for losing' not in value
         # The leader line lives in the Models embed's description, and

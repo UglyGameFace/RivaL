@@ -4,7 +4,7 @@ The Performance page used to show five hand-picked trial rows, each its own
 sentence, read with five separate 7-day queries. The authoritative trial
 state already exists: the hourly promotion check stores, per exchange and
 timeframe, every test model's days, independent results and paired gain
-over the main model (``rival_family_promotion``), and early stop records
+over the market (``rival_family_promotion``), and early stop records
 which models were cut (``rival_family_early_stop``). This reads both (two
 small point reads) and folds the exchanges into one row per model.
 
@@ -80,7 +80,9 @@ class TrialRow:
     name: str
     days: int
     results: int
-    gain: float | None          # result-weighted Brier gain over the main model
+    gain: float | None          # result-weighted Brier gain over the market price
+                                # at issuance (over the baseline model for
+                                # evidence written before the Step 4.5 rework)
     ahead: int                  # exchanges where it is ahead
     exchanges: int              # exchanges it is scored on
     stopped: int                # exchanges where early stop cut it
@@ -89,6 +91,7 @@ class TrialRow:
     family: str = ""              # the family behind this row (most advanced version)
     calls: int = 0                # graded up/down calls, last HIT_DAYS days
     right: int = 0                # of those, how many came true
+    gain_basis: str = "market"    # "market" | "baseline": what gain compares to
 
     @property
     def hit_rate(self) -> float | None:
@@ -142,31 +145,56 @@ def fold(evidence_rows, stops, *, retired=frozenset()) -> list[TrialRow]:
             families.setdefault(str(family), []).append((str(venue), str(contract), info))
     rows: dict[str, TrialRow] = {}
     for family, scopes in families.items():
-        weighted = weight = 0.0
-        ahead = 0
+        # Step 4.5: the headline gain is vs the market price at issuance.
+        # Evidence written before the rework has no "market_gain" key at
+        # all; only those scopes fall back to forward_gain (vs the
+        # baseline model), and the row is labeled with that basis — the
+        # two bases are never blended into one number. A post-rework
+        # scope whose market_gain is None has no market reference and
+        # contributes no gain at all.
+        market_weighted = market_weight = 0.0
+        market_ahead = 0
+        base_weighted = base_weight = 0.0
+        base_ahead = 0
         fees_sum = fees_weight = 0.0
         for _venue, _contract, info in scopes:
-            gain = _finite(info.get("forward_gain"))
             n = int(info.get("targets") or 0)
-            if gain is not None and n:
-                weighted += gain * n
-                weight += n
-                ahead += gain > LEVEL_WITHIN
+            if "market_gain" in info:
+                gain = _finite(info.get("market_gain"))
+                if gain is not None and n:
+                    market_weighted += gain * n
+                    market_weight += n
+                    market_ahead += gain > LEVEL_WITHIN
+            else:
+                gain = _finite(info.get("forward_gain"))
+                if gain is not None and n:
+                    base_weighted += gain * n
+                    base_weight += n
+                    base_ahead += gain > LEVEL_WITHIN
             severe = ((info.get("cost_proof") or {}).get("severe") or {})
             bps, windows = _finite(severe.get("paired_gain_bps")), int(severe.get("windows") or 0)
             if bps is not None and windows:
                 fees_sum += bps * windows
                 fees_weight += windows
+        if market_weight:
+            gain = market_weighted / market_weight
+            ahead, basis = market_ahead, "market"
+        elif base_weight:
+            gain = base_weighted / base_weight
+            ahead, basis = base_ahead, "baseline"
+        else:
+            gain, ahead, basis = None, 0, "market"
         cut = len(stopped.get(family, set()) & {(v, c) for v, c, _ in scopes})
         row = TrialRow(
             name=short_name(family),
             days=max(int(info["days"]) for _, _, info in scopes),
             results=max(int(info["targets"]) for _, _, info in scopes),
-            gain=weighted / weight if weight else None,
+            gain=gain,
             ahead=ahead, exchanges=len(scopes), stopped=cut,
             passed=any(bool(info.get("qualified")) for _, _, info in scopes),
             after_fees_bps=fees_sum / fees_weight if fees_weight else None,
             family=family,
+            gain_basis=basis,
         )
         key = family if family.startswith("lab_") else row.name
         best = rows.get(key)
@@ -209,13 +237,32 @@ def _count(n: int) -> str:
 PHONE_WIDTH = 34
 GROUP_LABELS = {
     "PASSED": "✅ Passed every test",
-    "ahead": "▲ Ahead of the main model",
-    "level": "= Level with the main model",
+    "ahead": "▲ Ahead of the market",
+    "level": "= Level with the market",
     "early": "⏳ Too early to judge",
-    "behind": "▼ Behind the main model",
+    "behind": "▼ Behind the market",
     "cut": "✂ Cut for losing",
 }
-# The contest is judged against Polymarket's own odds, not the main model,
+# Evidence written before the Step 4.5 rework carries no market gain;
+# rows folded from it are labeled against the baseline model instead, so
+# a table never silently mixes the two comparisons.
+BASELINE_GROUP_LABELS = {
+    "PASSED": "✅ Passed every test",
+    "ahead": "▲ Ahead of the baseline model",
+    "level": "= Level with the baseline model",
+    "early": "⏳ Too early to judge",
+    "behind": "▼ Behind the baseline model",
+    "cut": "✂ Cut for losing",
+}
+
+
+def labels_for(rows: list[TrialRow]) -> dict[str, str]:
+    """The group labels matching the rows' gain basis: market wording
+    unless any gain-bearing row still rests on pre-rework evidence."""
+    if any(r.gain is not None and r.gain_basis == "baseline" for r in rows):
+        return BASELINE_GROUP_LABELS
+    return GROUP_LABELS
+# The contest is judged against Polymarket's own odds, not the baseline model,
 # so its headings say so (the old shared labels read "behind the main
 # model" on a contest table, which was never what the rows meant).
 CONTEST_GROUP_LABELS = {
@@ -275,7 +322,8 @@ def table(rows: list[TrialRow]) -> str:
         line = model_line(row.name, day, _tiny_count(row.results), rate, edge,
                           expanded=row.family.startswith("lab_"))
         items.append((row.status, line))
-    text = grouped(f"{'Model':<11} {'Day':>5} {'Res':>4} {'Right':>5} {'Edge':>5}", items)
+    text = grouped(f"{'Model':<11} {'Day':>5} {'Res':>4} {'Right':>5} {'Edge':>5}",
+                   items, labels=labels_for(rows))
     if len(rows) > MAX_ROWS:
         text = text[:-4] + f"\n… and {len(rows) - MAX_ROWS} more\n```\n"
     return text
@@ -284,10 +332,12 @@ def table(rows: list[TrialRow]) -> str:
 def proving_table(rows: list[TrialRow]) -> str:
     """The proving tier: each live challenger's prospective record as
     progress toward the qualification floors — graded results out of
-    MIN_RESULTS, days out of MIN_DAYS, and the paired edge over the main
-    model. A qualified row is not proving and never appears here; under
-    TOO_FEW results the edge reads "few", never a number. Empty when no
-    live challenger is left proving."""
+    MIN_RESULTS, days out of MIN_DAYS, and the paired edge over the
+    market price at issuance (over the baseline model for evidence
+    written before the Step 4.5 rework, labeled as such). A qualified
+    row is not proving and never appears here; under TOO_FEW results
+    the edge reads "few", never a number. Empty when no live challenger
+    is left proving."""
     contenders = [r for r in rows if not r.passed]
     items = []
     for row in contenders[:MAX_ROWS]:
@@ -306,7 +356,7 @@ def proving_table(rows: list[TrialRow]) -> str:
     if not items:
         return ""
     text = grouped(f"{'Model':<11} {'Res/' + str(MIN_RESULTS):>8} "
-                   f"{'Day':>5} {'Edge':>5}", items)
+                   f"{'Day':>5} {'Edge':>5}", items, labels=labels_for(rows))
     if len(contenders) > MAX_ROWS:
         text = text[:-4] + f"\n… and {len(contenders) - MAX_ROWS} more\n```\n"
     return text
@@ -314,7 +364,7 @@ def proving_table(rows: list[TrialRow]) -> str:
 
 def best(rows: list[TrialRow]) -> TrialRow | None:
     """The top model here: a passed one first, else the biggest edge among
-    those ahead of the main model, discounted for few results (an edge on
+    those ahead of the market, discounted for few results (an edge on
     41 results counts for about a fifth of one on 700) so a small lucky
     sample does not outrank a long record. None when nobody is ahead."""
     passed = [r for r in rows if r.status == "PASSED"]
@@ -329,10 +379,12 @@ def leader_line(rows: list[TrialRow]) -> str:
     """The one sentence a trader wants: who is closest, and what is left."""
     passed = [r for r in rows if r.status == "PASSED"]
     if passed:
-        return f"✅ **{passed[0].name}** passed every test and can replace the main model."
+        return f"✅ **{passed[0].name}** passed every test and can become champion here."
     ahead = [r for r in rows if r.status == "ahead"]
     if not ahead:
-        return "No test model is beating the main model here yet."
+        if any(r.gain is not None and r.gain_basis == "baseline" for r in rows):
+            return "No test model is beating the baseline model here yet."
+        return "No test model is beating the market here yet."
     lead = max(ahead, key=lambda r: (r.days, r.results))
     left = []
     if lead.days < MIN_DAYS:

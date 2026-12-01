@@ -180,7 +180,7 @@ def test_the_page_answers_how_it_works_how_accurate_and_whats_left(store):
     assert embed.title == "🧪 Trend-only · BTC · model detail"
     assert "only speaks when the market is trending" in embed.description
     assert "🟢 **Ahead so far**, not proven." in embed.description
-    assert "5-minute: day 12/21 · 300/150 results (best single exchange) · ahead of the main model on 1 of 2" \
+    assert "5-minute: day 12/21 · 300/150 results (best single exchange) · ahead of the baseline model on 1 of 2" \
         in embed.description
     timeframes = fields["🏆 Winning? — accuracy by timeframe"].split("```")[1].strip().splitlines()
     assert timeframes[1].split() == ["5m", "75.0%", "50.0%", "+2.5", "300", "12/21"]
@@ -201,7 +201,7 @@ def test_the_page_answers_how_it_works_how_accurate_and_whats_left(store):
     # baselines, quotes and records pass on this scope's numbers.
     legs = fields["🏁 Edge real? — qualification checks (best scope)"]
     assert "⬜ Outcomes: 300/150 independent targets · day 12 (21 required)" in legs
-    assert "✅ Baselines: paired error gain +4.0 vs the main model · calibration passed" in legs
+    assert "✅ Baselines: paired error gain +4.0 vs the baseline model · calibration passed" in legs
     assert "✅ Quotes: 280/150 eligible · 260/150 with matched exits" in legs
     assert "⬜ Cost:" in legs
     assert "✅ Records: 0 invalid rows (needs 0)" in legs
@@ -317,7 +317,7 @@ def test_the_page_explains_why_a_model_is_ahead_or_behind(store):
     text = model_detail.why(report)
     # 40 calls at 58%: 30 came true (quiet), 10 did not (turbulent); the main
     # model was right on 20 of them.
-    assert text.startswith("On its 5-minute calls it is **ahead of** the main model")
+    assert text.startswith("On its 5-minute calls it is **ahead of** the baseline model")
     assert "Most of that comes from **calm markets**" in text
     assert "a lead to watch, not proof" in text
     fields = {f.name: f.value for f in model_embed(report, asset="BTC",

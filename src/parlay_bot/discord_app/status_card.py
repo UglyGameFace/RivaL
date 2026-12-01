@@ -97,7 +97,7 @@ LEVEL_WITHIN = 0.0005
 SHOWN_CLOSEST = 3
 # Test models the shared name table does not cover yet.
 _FAMILY_WORDS = {
-    "calib_incumbent_v1": "calibrated main model",
+    "calib_incumbent_v1": "calibrated baseline",
     "liq_v1": "liquidity test",
     "flow_v1": "order-flow test 1",
     "flow_v2": "order-flow test 2",
@@ -134,8 +134,8 @@ def _verdict(targets: int, gain: str | None) -> str:
     if value > LEVEL_WITHIN:
         return "ahead on raw score; qualification pending"
     if value < -LEVEL_WITHIN:
-        return "behind the main model on raw score"
-    return "level with the main model"
+        return "behind the market reference on raw score"
+    return "level with the market reference"
 
 
 def prediction_lines(research) -> list[str]:

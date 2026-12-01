@@ -808,6 +808,8 @@ def run_shadow_promotion(store, experiment_id: str, *, family: str,
         "quote_coverage": family_evidence.get("quote_coverage"),
         "ece": family_evidence.get("ece"),
         "forward_gain": family_evidence.get("forward_gain"),
+        "market_gain": family_evidence.get("market_gain"),
+        "champion_gain": family_evidence.get("champion_gain"),
         "evaluation_status": evaluation.get("status"),
         "selected_family": evaluation.get("selected_family"),
     }

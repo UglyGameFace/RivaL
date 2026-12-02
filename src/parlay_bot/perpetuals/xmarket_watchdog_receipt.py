@@ -14,6 +14,9 @@ from parlay_bot.perpetuals.runtime_health import REGRESSION_STALE, _age
 
 _STATUSES = frozenset({
     "invalid_import_clock", "import_grace", "insufficient_incumbents", "issuing", "silent",
+    # Issuance off by the forward_audit issuance switch (owner waste-stop
+    # 2026-11-30): the scope is shelved, neither issuing nor silent.
+    "issuance_off",
 })
 _BASE = {"read_only": True, "does_not_prove_prediction_edge": True}
 

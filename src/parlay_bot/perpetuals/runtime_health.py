@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from parlay_bot.observability import health_alert_scope
 from parlay_bot.perpetuals import shadow_score_hours
+from parlay_bot.perpetuals.forward_audit import ISSUE_XMARKET_V1_CHALLENGERS
 from parlay_bot.perpetuals.live_quotes import SUPPORTED_QUOTE_SOURCES
 from parlay_bot.storage.hot import RelationalHotStore
 
@@ -46,6 +47,16 @@ BINANCE_BLOCKED_PREFIX = "feed:binance:"
 # the five scopes on 2026-12-01). REVISIT: if XMarket shadow issuance
 # resumes, remove this exemption in the same change — silence from these
 # keys would then mean issuance is genuinely broken and must alert again.
+# EXTENDED 2026-12-02: quieting the alert was not enough — the incidents
+# themselves kept opening on every warm watchdog pass and resolving on
+# every cold one, flapping the ledger across restarts (95+ occurrences
+# per scope). _xmarket_issuance_faults now reads the SAME issuance
+# switch that gates issuance in forward_audit
+# (ISSUE_XMARKET_V1_CHALLENGERS): while it is off, fitted scopes are
+# recorded in the census as "issuance_off" and no incident opens at all;
+# any already-open incident resolves through the normal publish path.
+# There is no second flag: flipping the issuance switch back on restores
+# the silence fault (and this alert exemption is then revisited above).
 XMARKET_NO_SHADOWS_PREFIX = "xmarket:no_shadows:"
 # A challenger counts as in use if it issued a forecast this recently.
 BACKLOG_GRACE = timedelta(minutes=10)
@@ -484,6 +495,13 @@ class RuntimeHealthMonitor:
             shadow_count = shadow_by_scope.get(scope, 0)
             if imported_age is None:
                 status = "invalid_import_clock"
+            elif not ISSUE_XMARKET_V1_CHALLENGERS:
+                # Issuance is off by the same switch that gates it in
+                # forward_audit (owner waste-stop 2026-11-30): missing
+                # shadows are the intended state, never a silence fault.
+                # The scope stays in the census with its real counts so
+                # the watchdog receipt keeps its execution evidence.
+                status = "issuance_off"
             elif imported_age < XMARKET_IMPORT_GRACE:
                 status = "import_grace"
             elif count < XMARKET_MIN_INCUMBENT:

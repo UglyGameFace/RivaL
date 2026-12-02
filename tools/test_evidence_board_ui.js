@@ -204,11 +204,13 @@ cx.state.evidence.live_grading={schema:'rival-live-grading-v1',computed_at:at,te
  {id:'n3',title:'N3',kind:'n3',venue:'polymarket',status:'external_recorder',live_counters:null,
   registered:{band:[0.9,0.97],deadline:'2027-03-31',rule:'band rule'},note:'external'}],
  live_model:{title:'Live model',baseline_kind:'smoothed_historical_up_rate',last_7d:{settled:12000,unique_target_windows:1334,delta_log_loss:0.006,delta_log_loss_ci95:{lower:0.004,upper:0.008,days:7},delta_brier:0.001,accuracy:0.5034,baseline_accuracy:0.5123,days:7},last_24h:null,per_horizon_7d:{},note:'rolling'}};
-assert.match(cx.opsGrading(),/graded as settlements land/);
+assert.match(cx.opsGrading(),/scored as results come in/);
+assert.match(cx.opsGrading(),/The short answer/);
+assert.match(cx.opsGrading(),/0 passed so far/);
 assert.match(cx.opsGrading(),/90 \/ 2,500/);
 assert.match(cx.opsGrading(),/passing so far/);
 assert.match(cx.opsGrading(),/Baseline \(unqualified\) — rolling grade/);
-assert.match(cx.opsGrading(),/Baseline: Historical UP frequency/);
+assert.match(cx.opsGrading(),/simple guess here is historical up frequency/);
 assert.match(cx.opsGrading(),/1,334/);
 assert.match(cx.opsGrading(),/50.3% vs 51.2%/);
 assert.match(cx.opsGrading(),/-0.002800/);
@@ -224,19 +226,19 @@ cx.state.evidence.live_grading.candidates={status:'recorded',snapshot_at:at,
  {id:'gen-book-all',display:'Book model · all book signals',screen:'G-A',
   status:'EVALUATED',verdict:'KILL',graded_rows:2100,calls:2000,days:14,
   blocker:null,progress:null,floors:{},evaluated_at:at}],note:'recorded by the last workbench run'};
-assert.match(cx.opsGrading(),/Candidate factory/);
+assert.match(cx.opsGrading(),/New model candidates/);
 assert.match(cx.opsGrading(),/no grader reads them yet/);
-assert.match(cx.opsGrading(),/1 not measurable yet/);
+assert.match(cx.opsGrading(),/1 not enough data to judge yet/);
 assert.match(cx.opsGrading(),/Cluster unit: coin \/ target clock, shared across venues/);
 cx.state.evidence.live_grading={status:'read_unavailable'};
 assert.match(cx.opsGrading(),/unavailable in the latest receipt/);
 cx.state.evidence.live_grading=null;
 assert.match(cx.opsCommand(),/See what the bot is actually doing/);
 assert.match(cx.opsCommand(),/Evidence integrity and freshness/);
-assert.match(cx.opsEvidenceReadiness(),/Signed receipt/);
-assert.match(cx.opsEvidenceReadiness(),/Discloud forecasting/);
-assert.match(cx.opsEvidenceReadiness(),/PostgreSQL read/);
-assert.match(cx.opsEvidenceReadiness(),/Private Drive reports/);
+assert.match(cx.opsEvidenceReadiness(),/Saved snapshot/);
+assert.match(cx.opsEvidenceReadiness(),/Bot \(Discloud\)/);
+assert.match(cx.opsEvidenceReadiness(),/Database read/);
+assert.match(cx.opsEvidenceReadiness(),/Saved test reports \(Drive\)/);
 assert.match(cx.opsEvidenceReadiness(),/Public market quotes/);
 assert.doesNotMatch(cx.opsEvidenceReadiness(),/LFM3/,
   'The readiness panel must not reference the retired LFM3 service');
@@ -361,16 +363,17 @@ cx.state.evidence.host.xmarket_watchdog={status:'fresh',operational_status:'degr
  census_status:'recorded',scope_checked_at:at,fitted_scopes:5,issuing_scopes:4,
  silent_scopes:1,open_silence_incidents:1,resolved_silence_incidents:2,
  scopes:[{asset:'BTC',horizon:15,status:'issuing',incumbent_rows:10,shadow_rows:7}]};
-assert.match(cx.opsModels(),/Weight digest prefix/);
-assert.match(cx.opsModels(),/abcdef012345/);
-assert.match(cx.opsModels(),/Model Lab/);
-assert.match(cx.opsModels(),/screened · 3/);
+assert.match(cx.opsModels(),/The short answer/);
+assert.match(cx.opsModels(),/Every slot, scored/);
+assert.match(cx.opsModels(),/What &quot;qualified&quot; means/);
+assert.match(cx.opsModels(),/New model ideas/);
+assert.doesNotMatch(cx.opsModels(),/abcdef012345/,'Artifact digests must not render on the plain Models page');
 assert.doesNotMatch(cx.opsModels(),/deadbeef1234/,'Host challenger artifact prefixes must not render on Models');
 assert.match(cx.opsSignals(),/Paper-evaluation evidence/);
 assert.match(cx.opsSignals(),/0 of 71/);
 assert.match(cx.opsSignals(),/Why no scope qualified/);
 assert.match(cx.opsSignals(),/Promotion record: held/);
-assert.match(cx.opsSignals(),/observed fees, spread, slippage, funding/);
+assert.match(cx.opsSignals(),/money test uses guessed fees in hard and careful cases/);
 cx.state.evidence.host.recent_forward_calls={
  status:'observed',captured_at:at,window_hours:6,rows_per_scope:3,not_trading_calls:true,
  rows:[
@@ -490,14 +493,14 @@ assert.match(source,/\/api\/market\/predictions/);
 cx.state.evidence.performance.status='observed';
 cx.state.evidence.performance.model='prospective-logistic-persistent-v3';
 assert.equal(cx.opsModelId(),'prospective-logistic-persistent-v3');
-assert.match(cx.opsModels(),/Scored baseline model/);
+assert.match(cx.opsModels(),/Every slot, scored/);
 assert.match(cx.opsModels(),/prospective-logistic-persistent-v3/);
 assert.match(cx.opsModelCard(cx.state.evidence.performance.scopes[0]),/prospective-logistic-persistent-v3/);
 assert.match(cx.opsCommand(),/Which actual model is scored/);
 assert.match(cx.opsCommand(),/Challengers are separate/);
 // Without a published artifact identity the board must say so plainly.
 delete cx.state.evidence.host.model_artifacts;
-assert.match(cx.opsModels(),/Exact model artifact identity not published by host/);
+assert.match(cx.opsModels(),/New model ideas/);
 cx.opsOpenScore('BTC',15);
 assert.match(document.drawer,/Scored model version/);
 assert.match(document.drawer,/prospective-logistic-persistent-v3/);
@@ -677,9 +680,9 @@ cx.state.evidence.host.perp_contexts={status:'recorded',venues:[{venue:'bitget',
 cx.state.evidence.host.venue_streams={status:'recorded',venues:[{venue:'binance',streams:4,candles_24h:100,latest_observed_at:at}]};
 assert.match(cx.opsSignals(),/Perp contexts: bitget/);
 assert.match(cx.opsSignals(),/Venue streams: binance 4/);
-assert.match(cx.opsSignals(),/Market price first/);
-assert.match(cx.opsSignals(),/Champion per slot/);
-assert.match(cx.opsSignals(),/betting stays off/);
+assert.match(cx.opsSignals(),/Beat the market price/);
+assert.match(cx.opsSignals(),/Best model per slot/);
+assert.match(cx.opsSignals(),/a market price for at least 80% of calls/);
 
 
 // Calls feed: the late-window block's own calls render as cards with

@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from urllib import error, parse, request
 
 from discloud_learning_cycle_receipt import CMD, parse_receipt
-from evidence_board_github import read_github_snapshot
+from evidence_board_github import read_github_snapshot, read_training_snapshot
 
 ASSETS = {"BTC", "ETH", "SOL", "XRP"}
 HORIZONS = {5, 15, 60}
@@ -770,7 +770,7 @@ def summarize_host(report: dict | None) -> tuple[dict, dict]:
     host = {
         "status": "unavailable", "forecast_status": "read_unavailable",
         "learning_status": "read_unavailable", "forecast_issued": None,
-        "learning_settled": None,
+        "forecast_settled": None, "learning_settled": None,
         "model_artifacts": _model_artifacts(None, None, None),
         "research_loop": _research_loop(None),
         "paper_proof": _paper_proof(None),
@@ -923,10 +923,31 @@ def summarize_host(report: dict | None) -> tuple[dict, dict]:
                     "status": "recorded", "cycles_24h": cycles,
                     **means, **latest,
                 }
+                # A1: the headline issued/settled pair is taken from
+                # THIS diagnostics row — one row of one table — so the
+                # two numbers always describe the same forward cycle.
+                # (Settled in a cycle can legitimately exceed issued in
+                # it: settlements close forecasts from earlier cycles.
+                # What must never happen is the old mix, where issued
+                # came from the forward cycle and the headline settled
+                # from the learning worker's separate, later cycle
+                # record.) learning_settled keeps its own
+                # learning-health meaning and is never paired with
+                # forecast_issued.
+                host["forecast_issued"] = latest["latest_issued_forecasts"]
+                settled_total = _nonnegative(
+                    diag.get("latest_settled_forecasts"))
+                if settled_total is not None:
+                    host["cycle_diagnostics"][
+                        "latest_settled_forecasts"] = settled_total
+                    host["forecast_settled"] = settled_total
                 # The settled split rides along only when the host
                 # report carries all three counts and they reconcile
                 # (graded + no-trade == settled); anything else stays
-                # unknown instead of publishing an unproven split.
+                # unknown instead of publishing an unproven split. The
+                # settled total above is NOT gated on the split: a
+                # split that fails to reconcile must not silently drop
+                # the cycle's settled count with it.
                 settled_keys = ("latest_settled_forecasts",
                                 "latest_settled_graded",
                                 "latest_settled_no_trade")
@@ -1415,6 +1436,33 @@ def _error_detail(exc: BaseException | None, checked_at: str) -> dict:
     return _source_detail(status, reason, checked_at)
 
 
+def _dispatch_type() -> str | None:
+    """The repository_dispatch event type that triggered this run.
+
+    Read from the Actions event payload (its ``action`` field is the
+    dispatch type the external keepalive sent). The keepalive dispatch
+    is the scheduled cadence mechanism for this workflow — GitHub cron
+    delivery for it stopped landing after 2026-11-22 — so the collector
+    credits those attempts as the scheduled record, with the real event
+    and type kept on the entry. Anything unreadable or malformed is
+    None: an unknown trigger is never dressed up as the keepalive.
+    """
+    if os.getenv("GITHUB_EVENT_NAME", "") != "repository_dispatch":
+        return None
+    path = os.getenv("GITHUB_EVENT_PATH", "")
+    if not path:
+        return None
+    try:
+        with open(path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    action = payload.get("action") if isinstance(payload, dict) else None
+    if isinstance(action, str) and re.fullmatch(r"[a-z0-9-]{1,60}", action):
+        return action
+    return None
+
+
 def _collection_block(*, coalesced: bool = False) -> dict:
     """Provenance for this collection attempt: trigger, run, attempt.
 
@@ -1427,6 +1475,7 @@ def _collection_block(*, coalesced: bool = False) -> dict:
     attempt = os.getenv("GITHUB_RUN_ATTEMPT", "")
     return {
         "event": event if event in COLLECTION_EVENTS else "unknown",
+        "dispatch_type": _dispatch_type(),
         "run_id": run_id if re.fullmatch(r"\d{5,18}", run_id) else None,
         "run_attempt": (int(attempt) if attempt.isdigit()
                         and 1 <= int(attempt) <= 100 else None),
@@ -1467,7 +1516,8 @@ def _report_attempt(jwt: str, outcome: str, reason: str | None) -> None:
         return
     block = _collection_block(coalesced=outcome == "coalesced")
     body = {"schema_version": 1, "kind": "collection-attempt",
-            "event": block["event"], "run_id": block["run_id"],
+            "event": block["event"], "dispatch_type": block["dispatch_type"],
+            "run_id": block["run_id"],
             "run_attempt": block["run_attempt"],
             "attempted_at": block["attempted_at"], "outcome": outcome,
             "reason": reason if reason is None or ATTEMPT_REASON.fullmatch(reason) else "read_failed"}
@@ -1699,6 +1749,14 @@ def publish() -> int:
     except (error.URLError, OSError, TimeoutError, ValueError, KeyError, TypeError) as exc:
         errors["performance"] = exc
         performance = {"status": "unavailable", "scopes": []}
+    try:
+        training = read_training_snapshot(os.getenv("GITHUB_TOKEN", ""))
+    except (error.URLError, OSError, TimeoutError, ValueError, KeyError, TypeError) as exc:
+        # A failed training read omits the section: the collector keeps
+        # the last good training snapshot instead of replacing a living
+        # feed with an unavailable marker.
+        errors["training"] = exc
+        training = None
     if host_unconfigured:
         # read_host returned None (never raised): Discloud credentials
         # are absent or malformed. A raised read failure keeps its own
@@ -1717,6 +1775,7 @@ def publish() -> int:
         "github": github,
         "performance": performance,
         "live_grading": _live_grading_block(host_report),
+        "training": training,
     }
     try:
         jwt = _github_oidc()

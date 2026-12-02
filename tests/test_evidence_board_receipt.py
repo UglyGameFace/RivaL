@@ -1440,3 +1440,101 @@ class LiveGradingBlockTests(unittest.TestCase):
                          {"status": "read_unavailable"})
         self.assertEqual(_live_grading_block({}),
                          {"status": "read_unavailable"})
+
+
+class HeadlinePairTests(unittest.TestCase):
+    """A1: the headline issued/settled pair comes from ONE row of the
+    forward-cycle diagnostics table, never from two workers' records."""
+
+    _DIAG = {
+        "status": "recorded", "cycles_24h": 288,
+        "mean_selected_streams_24h": 33.6,
+        "mean_target_expired_24h": 0.5,
+        "mean_duplicate_forecasts_24h": 1.0,
+        "mean_insufficient_training_24h": 1.5,
+        "mean_stale_last_candle_24h": 0.5,
+        "mean_short_history_24h": 1.0,
+        "latest_selected_streams": 34, "latest_target_expired": 0,
+        "latest_duplicate_forecasts": 0, "latest_insufficient_training": 3,
+        "latest_stale_last_candle": 0, "latest_short_history": 2,
+        "latest_issued_forecasts": 96,
+        "latest_settled_forecasts": 103, "latest_settled_graded": 88,
+        "latest_settled_no_trade": 15,
+    }
+
+    def _report(self, diag: dict) -> dict:
+        return {
+            "outcome": "verified",
+            "forecast": {"status": "fresh", "issued": 50},
+            "learning": {"status": "fresh", "settled": 999,
+                         "math_ok": True, "model_review_ok": True},
+            "path_targets": {"cycle_diagnostics": diag},
+        }
+
+    def test_pair_comes_from_the_diagnostics_row(self) -> None:
+        host, _ = summarize_host(self._report(dict(self._DIAG)))
+        # Not the forecast section's 50 and not the learning record's
+        # 999: both headline numbers are the diagnostics row's own.
+        self.assertEqual(host["forecast_issued"], 96)
+        self.assertEqual(host["forecast_settled"], 103)
+        # learning_settled keeps its separate learning-health meaning.
+        self.assertEqual(host["learning_settled"], 999)
+
+    def test_settled_total_survives_a_split_that_does_not_reconcile(
+            self) -> None:
+        host, _ = summarize_host(self._report(
+            {**self._DIAG, "latest_settled_graded": 80}))
+        self.assertEqual(host["forecast_settled"], 103)
+        self.assertEqual(
+            host["cycle_diagnostics"]["latest_settled_forecasts"], 103)
+        self.assertIsNone(
+            host["cycle_diagnostics"].get("latest_settled_graded"))
+
+    def test_no_diagnostics_row_leaves_the_pair_unknown(self) -> None:
+        host, _ = summarize_host({
+            "forecast": {"status": "fresh", "issued": 50},
+            "learning": {"status": "fresh", "settled": 999,
+                         "math_ok": True, "model_review_ok": True},
+        })
+        self.assertEqual(host["forecast_issued"], 50)
+        self.assertIsNone(host["forecast_settled"])
+
+
+class DispatchTypeTests(unittest.TestCase):
+    """A5: a repository_dispatch run records the dispatch type from the
+    Actions event payload, so the collector can credit the keepalive —
+    the scheduled cadence mechanism — as the scheduled attempt."""
+
+    def _block(self, env: dict) -> dict:
+        with patch.dict(os.environ, env, clear=False):
+            return _collection_block()
+
+    def test_keepalive_dispatch_type_is_recorded(self) -> None:
+        import tempfile
+        with tempfile.NamedTemporaryFile(
+                "w", suffix=".json", delete=False) as handle:
+            json.dump({"action": "evidence-receipt-keepalive"}, handle)
+            path = handle.name
+        block = self._block({
+            "GITHUB_EVENT_NAME": "repository_dispatch",
+            "GITHUB_EVENT_PATH": path,
+            "GITHUB_RUN_ID": "123456789", "GITHUB_RUN_ATTEMPT": "1",
+        })
+        self.assertEqual(block["event"], "repository_dispatch")
+        self.assertEqual(block["dispatch_type"], "evidence-receipt-keepalive")
+
+    def test_non_dispatch_events_have_no_dispatch_type(self) -> None:
+        block = self._block({"GITHUB_EVENT_NAME": "schedule"})
+        self.assertIsNone(block["dispatch_type"])
+
+    def test_malformed_payload_is_unknown_not_the_keepalive(self) -> None:
+        import tempfile
+        with tempfile.NamedTemporaryFile(
+                "w", suffix=".json", delete=False) as handle:
+            handle.write("{not json")
+            path = handle.name
+        block = self._block({
+            "GITHUB_EVENT_NAME": "repository_dispatch",
+            "GITHUB_EVENT_PATH": path,
+        })
+        self.assertIsNone(block["dispatch_type"])

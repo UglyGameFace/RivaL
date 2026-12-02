@@ -85,3 +85,41 @@ class GithubSnapshotTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TrainingSnapshotTests(unittest.TestCase):
+    """A5: the training snapshot is the archive training workflow's own
+    newest completed run — a living feed replacing the frozen seed."""
+
+    _RUN = {
+        "id": 46769850756, "name": "RivaL archive model weekly training",
+        "event": "workflow_dispatch", "status": "completed",
+        "conclusion": "success", "head_sha": "a" * 40,
+        "created_at": "2026-12-01T18:30:00Z",
+        "updated_at": "2026-12-01T18:34:00Z", "run_attempt": 1,
+        "logs_url": "secret-log-url", "actor": {"login": "private"},
+    }
+
+    def test_verified_at_is_the_newest_completed_runs_own_stamp(self) -> None:
+        from evidence_board_github import read_training_snapshot
+        running = {**self._RUN, "id": 46770000000, "status": "in_progress",
+                   "conclusion": None, "updated_at": "2026-12-01T19:00:00Z"}
+        with patch("evidence_board_github._github_json",
+                   return_value={"workflow_runs": [running, self._RUN]}):
+            snap = read_training_snapshot("short-lived-token")
+        # The in-progress run is newer but proves nothing finished; the
+        # verified stamp is the completed run's own updated_at.
+        self.assertEqual(snap["verified_at"], "2026-12-01T18:34:00Z")
+        self.assertEqual(snap["latest_run"]["id"], 46769850756)
+        self.assertEqual(len(snap["recent_runs"]), 2)
+        self.assertNotIn("secret", json.dumps(snap))
+        self.assertNotIn("actor", snap["latest_run"])
+
+    def test_missing_runs_raise_instead_of_fabricating(self) -> None:
+        from evidence_board_github import read_training_snapshot
+        with patch("evidence_board_github._github_json",
+                   return_value={"workflow_runs": []}):
+            with self.assertRaises(ValueError):
+                read_training_snapshot("short-lived-token")
+        with self.assertRaises(ValueError):
+            read_training_snapshot("")

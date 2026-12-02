@@ -124,6 +124,26 @@ class Settings(BaseSettings):
     # against the market price frozen at issuance and the gate's
     # verdict has no promotion effect anywhere.
     rival_pmus_issuance_enabled: bool = Field(default=True)
+    # Polymarket US weather lane, slice 4 wiring (2026-12-01): the
+    # weather modules (recorder / baseline calls / outcome settler /
+    # evaluation-only gate) shipped unwired in the slice-4 build PR;
+    # this flag spawns their one worker loop in the bot. Public
+    # unauthenticated reads only (gateway + NWS) -- no credentials
+    # exist for this lane. The cadence defaults to 300 s (bounds
+    # 60-3600), longer than the Up/Down lane's 30 s: one weather
+    # capture cycle reads ~173 markets and the recorder carries no
+    # internal request pacing, so the slower loop cadence is the
+    # burst control against gateway 429s. Snapshots keep 35 days via
+    # retention.AGED_TABLES (registered with the recorder).
+    rival_pmus_weather_enabled: bool = Field(default=True)
+    rival_pmus_weather_collection_seconds: int = Field(
+        default=300, ge=60, le=3600)
+    # Weather baseline issuance (pmus-weather-baseline-v1) + venue-
+    # published grading, driven inside the weather collection loop.
+    # Issuance is shadow-recorded: calls are graded against the
+    # market price frozen at issuance and the gate's verdict has no
+    # promotion effect anywhere.
+    rival_pmus_weather_issuance_enabled: bool = Field(default=True)
     # Self-learning challenger (stock-learner-v1, 2026-12-01): shadow
     # issuance alongside the baseline plus online updates from the
     # baseline's venue grades. Shadow only -- no live behavior, panel

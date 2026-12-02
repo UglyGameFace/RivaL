@@ -101,6 +101,12 @@ from parlay_bot.perpetuals.pmus_calls import PmusCalls
 from parlay_bot.perpetuals.pmus_gate import PmusGate
 from parlay_bot.perpetuals.pmus_outcomes import PmusOutcomeSettler
 from parlay_bot.perpetuals.pmus_updown import PmusUpDownRecorder
+from parlay_bot.perpetuals.pmus_weather import PmusWeatherRecorder
+from parlay_bot.perpetuals.pmus_weather_calls import PmusWeatherCalls
+from parlay_bot.perpetuals.pmus_weather_gate import PmusWeatherGate
+from parlay_bot.perpetuals.pmus_weather_outcomes import (
+    PmusWeatherOutcomeSettler,
+)
 from parlay_bot.perpetuals.polybolt_twap import PolyBoltTWAP
 from parlay_bot.perpetuals.polymarket_research import PolymarketResearch
 from parlay_bot.perpetuals.pooled_model import PooledModelSet
@@ -755,6 +761,17 @@ class RivalDiscordClient(discord.Client):
         self.pmus_calls = PmusCalls(self.store)
         self.pmus_outcomes = PmusOutcomeSettler(self.store)
         self.pmus_gate = PmusGate(self.store)
+        # Polymarket US weather lane, slice 4 wiring (2026-12-01):
+        # daily high/low collection (gateway + NWS forecasts), baseline
+        # issuance (pmus-weather-baseline-v1, 07:00-11:00 ET the day
+        # before the market's local date), venue-published grading, and
+        # the evaluation-only weather gate (no promotion effect).
+        # Driven inside the weather collection loop below.
+        self.pmus_weather = PmusWeatherRecorder(self.store)
+        self.pmus_weather_calls = PmusWeatherCalls(self.store)
+        self.pmus_weather_outcomes = PmusWeatherOutcomeSettler(self.store)
+        self.pmus_weather_gate = PmusWeatherGate(self.store)
+        self._pmus_weather_collection_task: asyncio.Task[None] | None = None
         self.kalshi_forward = KalshiForwardResearch(self.store)
         self.kalshi_browser = KalshiCryptoBrowser(forward=self.kalshi_forward)
         # Owner-triggered personal-only reference; never feed to AI,
@@ -1824,6 +1841,16 @@ class RivalDiscordClient(discord.Client):
                 "RivaL Polymarket US Up/Down shadow collection started "
                 "(public-API snapshots on rolling windows; silent)"
             )
+        if self.settings.rival_pmus_weather_enabled \
+                and self._pmus_weather_collection_task is None:
+            self._pmus_weather_collection_task = self._spawn_worker(
+                self._pmus_weather_collection_loop(),
+                name="rival-pmus-weather-collection",
+            )
+            _LOG.info(
+                "RivaL Polymarket US weather shadow collection started "
+                "(public-API snapshots + NWS forecasts; silent)"
+            )
         if (self.current_collector is not None or self.oddspapi_collector is not None or self.the_odds_api_collector is not None) and self._sports_task is None:
             self._sports_task = self._spawn_worker(
                 self._sports_loop(), name="rival-sports-current-refresh",
@@ -2851,6 +2878,84 @@ class RivalDiscordClient(discord.Client):
                         _LOG.exception("RivaL PMUS outcome cycle failed")
                 await asyncio.sleep(
                     self.settings.rival_pmus_collection_seconds)
+
+    async def _pmus_weather_collection_loop(self) -> None:
+        """Shadow collection for the Polymarket US weather lane.
+
+        Slice 4 wiring (2026-12-01): the weather modules shipped
+        unwired; this loop drives them. Every iteration re-discovers
+        the daily high/low markets, snapshots their top of book, and
+        records the NWS station forecasts; baseline issuance runs in
+        its own 07:00-11:00 ET day-before window (eligibility is per
+        market inside issue()); venue settlement runs whenever due
+        markets exist. Collection + shadow issuance only and silent;
+        every step is failure-isolated so a lane failure can never
+        touch the bot's other work.
+
+        Pacing note: one capture cycle reads ~173 markets and the
+        recorder carries no internal request pacing (unlike the
+        Up/Down recorder, which paces gateway reads at 0.25 s after
+        its 429 fix). The burst control here is the loop cadence --
+        RIVAL_PMUS_WEATHER_COLLECTION_SECONDS defaults to 300 s --
+        and capture() itself failure-isolates per kind, so a 429-
+        thinned cycle degrades one iteration, not the lane.
+        """
+        await self.wait_until_ready()
+        await asyncio.to_thread(self.pmus_weather.initialize)
+        await asyncio.to_thread(self.pmus_weather_calls.initialize)
+        await asyncio.to_thread(self.pmus_weather_outcomes.initialize)
+        await asyncio.to_thread(self.pmus_weather_gate.initialize)
+        async with httpx.AsyncClient(
+                timeout=httpx.Timeout(30.0)) as client:
+            while not self.is_closed():
+                now = datetime.now(UTC)
+                try:
+                    receipt = await self.pmus_weather.capture(
+                        client, now=now)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - collection only
+                    _LOG.exception(
+                        "RivaL PMUS weather collection cycle failed")
+                else:
+                    _LOG.info(
+                        "RivaL PMUS weather snapshot cycle receipt=%s",
+                        receipt)
+                # Lane steps, each failure-isolated like the collection
+                # step above: baseline issuance, then venue settlement
+                # whenever due markets exist.
+                if self.settings.rival_pmus_weather_issuance_enabled:
+                    try:
+                        receipt = await self.pmus_weather_calls.issue(
+                            now=now)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001 - lane-local
+                        _LOG.exception(
+                            "RivaL PMUS weather issuance cycle failed")
+                    else:
+                        if receipt.get("issued"):
+                            _LOG.info(
+                                "RivaL PMUS weather issuance receipt=%s",
+                                receipt)
+                    try:
+                        due = await asyncio.to_thread(
+                            self.pmus_weather_outcomes.due_count, now)
+                        if due:
+                            receipt = \
+                                await self.pmus_weather_outcomes.settle(
+                                    client, now=now)
+                            if receipt.get("graded"):
+                                _LOG.info(
+                                    "RivaL PMUS weather outcome "
+                                    "receipt=%s", receipt)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001 - lane-local
+                        _LOG.exception(
+                            "RivaL PMUS weather outcome cycle failed")
+                await asyncio.sleep(
+                    self.settings.rival_pmus_weather_collection_seconds)
 
     async def _convergence_quote_loop(self) -> None:
         """Read-only executable book snapshots for the PM-lag re-measurement.

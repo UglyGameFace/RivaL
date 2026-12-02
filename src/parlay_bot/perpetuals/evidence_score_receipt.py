@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 
@@ -244,11 +245,52 @@ def read_scores() -> dict:
         store.close()
 
 
+def _stream_scopes(report: dict) -> None:
+    """Live stream relay (LIVE-RELAY-SPEC.md): this reader computes the
+    per-scope grading/promotion state, so it is the scopes emit owner.
+    One-shot flush before exit; env-gated and dark by default; a stream
+    failure never touches the report this process exists to print.
+
+    The stream cache keys a scope by its ``id`` (the collector's
+    BoardLiveDO uses the same rule), and the printed report's scope
+    shape carries no id — so each emitted payload is a copy with the
+    stable ``asset|horizon`` id attached. The printed report is never
+    mutated.
+    """
+    try:
+        from parlay_bot.perpetuals import live_stream
+
+        streamer = live_stream.build_from_env(spool=False)
+        if streamer is None:
+            return
+        live_stream.configure(streamer)
+        for scope in report.get("scopes") or []:
+            if not isinstance(scope, dict):
+                continue
+            asset, horizon = scope.get("asset"), scope.get("horizon")
+            if not asset or horizon is None:
+                continue
+            live_stream.emit(
+                "scopes", scope={**scope, "id": f"{asset}|{horizon}"})
+        streamer.flush_once()
+    except Exception:  # noqa: BLE001 - the printed report is the
+        # product; a stream failure is noted on stderr only, never in it
+        print("live stream scopes emit failed", file=sys.stderr)
+    finally:
+        try:
+            from parlay_bot.perpetuals import live_stream
+
+            live_stream.configure(None)
+        except Exception:  # noqa: BLE001
+            print("live stream cleanup failed", file=sys.stderr)
+
+
 def main() -> int:
     try:
         report = read_scores()
     except Exception:  # noqa: BLE001
         report = {"status": "unavailable", "scopes": []}
+    _stream_scopes(report)
     print(MARKER + json.dumps(report, sort_keys=True))
     return 0
 

@@ -1202,6 +1202,29 @@ def _stream_live_grading(report: dict) -> None:
                 grading.get("completed_tests") or []):
             if isinstance(block, dict) and block.get("id"):
                 live_stream.emit("live_grading", block=block)
+        # The perp-context census rides the same one-shot flush, in the
+        # exact summary shape the receipt publishes (status + bounded
+        # per-venue counts), so the stream and the snapshot can never
+        # describe the census differently.
+        contexts = report.get("perp_contexts")
+        if isinstance(contexts, dict):
+            venues = []
+            for row in list(contexts.get("venues") or [])[:12]:
+                if isinstance(row, dict) and isinstance(
+                        row.get("venue"), str):
+                    venues.append({
+                        "venue": row["venue"],
+                        "rows_24h": row.get("rows_24h"),
+                        "contracts": row.get("contracts"),
+                        "latest_observed_at": row.get("latest_observed_at"),
+                    })
+            status = contexts.get("status")
+            live_stream.emit("contexts", block={
+                "status": status if status in (
+                    "recorded", "no_records", "not_initialized",
+                    "read_unavailable") else "read_unavailable",
+                "venues": venues,
+            })
         streamer.flush_once()
     except Exception:  # noqa: BLE001 - the printed report is the
         # product; a stream failure is noted on stderr only, never in it

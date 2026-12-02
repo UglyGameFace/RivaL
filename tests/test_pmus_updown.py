@@ -208,6 +208,164 @@ def test_record_underlyings_sources(tmp_path):
         ("BTC", "coinbase_spot"), ("WTI", "yahoo_chart")}
 
 
+# -- collector pacing / 429 / rotation (fix 2026-12-01) -----------------------
+#
+# Measured cause (production diagnosis 2026-12-01): unpaced BBO fan-out
+# trips the gateway's 429 partway through each cycle and the fixed
+# series order starves the tail. The fake transport below 429s BBO
+# calls after a per-cycle budget, like the venue did in production.
+
+import httpx  # noqa: E402
+
+_INDEX = {"BTC": "BRTI", "ETH": "ETHUSD_RTI", "SOL": "SOLUSD_RTI",
+          "XRP": "XRPUSD_RTI"}
+_ASSETS = ("BTC", "ETH", "SOL", "XRP", "WTI", "NATGAS")
+
+
+def _slug(asset):
+    return f"fake-{asset.lower()}-updown-15m"
+
+
+def _search_payload(asset):
+    spec = SPEC[asset]
+    return {"events": [{
+        "slug": f"{asset.lower()}-updown-15m-event",
+        "seriesSlug": f"{asset.lower()}-updown-15m",
+        "category": spec.category,
+        "markets": [{"id": f"id-{asset}", "slug": _slug(asset)}],
+    }]}
+
+
+def _detail_payload(asset):
+    return {"market": {
+        "id": f"id-{asset}", "slug": _slug(asset),
+        "description": f"{asset} up or down",
+        "feeCoefficient": 0.11,
+        "assetPriceTerms": {
+            "indexSymbol": _INDEX.get(asset),
+            "horizon": "15m",
+            "windowStart": "2026-12-01T23:15:00Z",
+            "windowEnd": "2026-12-01T23:30:00Z",
+            "priceToBeat": {"value": "100.0", "currency": "USD"},
+            "asset": {"symbol": asset},
+            "priceDecimals": 2,
+        }}}
+
+
+def _bbo_payload():
+    return {"marketData": {
+        "bestBid": {"value": "0.40", "currency": "USD"},
+        "bestAsk": {"value": "0.45", "currency": "USD"},
+        "lastTradePx": {"value": "0.42", "currency": "USD"},
+        "state": "MARKET_STATE_OPEN"}}
+
+
+class _FakeResponse:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return self._payload
+
+
+class _FakeGateway:
+    """One market per series; BBO calls 429 once the budget is spent."""
+
+    def __init__(self, *, bbo_budget, retry_after="0"):
+        self.bbo_budget = bbo_budget
+        self.retry_after = retry_after
+        self.bbo_attempts = 0
+        self._by_query = {spec.query: spec.asset for spec in SERIES_SPECS}
+        self._by_slug = {_slug(asset): asset for asset in _ASSETS}
+
+    def reset_cycle(self):
+        self.bbo_attempts = 0
+
+    async def get(self, url, params=None, headers=None):
+        params = params or {}
+        if url.endswith("/v1/search"):
+            return _FakeResponse(_search_payload(self._by_query[params["query"]]))
+        if "/v1/market/slug/" in url:
+            return _FakeResponse(_detail_payload(self._by_slug[url.rsplit("/", 1)[-1]]))
+        if url.endswith("/bbo"):
+            self.bbo_attempts += 1
+            if self.bbo_attempts > self.bbo_budget:
+                request = httpx.Request("GET", url)
+                response = httpx.Response(
+                    429, headers={"Retry-After": self.retry_after},
+                    request=request)
+                raise httpx.HTTPStatusError(
+                    "429 Too Many Requests", request=request,
+                    response=response)
+            return _FakeResponse(_bbo_payload())
+        raise AssertionError(f"unexpected url {url}")
+
+
+def _paced_recorder(tmp_path, sleeps):
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    recorder = PmusUpDownRecorder(
+        _store(tmp_path), request_delay_seconds=0.01, sleep=fake_sleep)
+
+    async def no_underlyings(client, *, now):
+        return {"assets": 0, "rows": 0}
+
+    recorder.capture_underlyings = no_underlyings
+    return recorder
+
+
+async def test_rotation_lets_tail_series_land_snapshots_across_cycles(tmp_path):
+    from datetime import timedelta
+
+    sleeps = []
+    recorder = _paced_recorder(tmp_path, sleeps)
+    gateway = _FakeGateway(bbo_budget=4)
+    # Cycle 1 starts at BTC: BTC/ETH/SOL/XRP land, WTI/NATGAS throttle.
+    receipt1 = await recorder.capture(gateway, now=T0)
+    assert receipt1["WTI"].get("throttled") is True
+    gateway.reset_cycle()
+    # Cycle 2 rotates the start to ETH, so WTI is inside the budget.
+    await recorder.capture(gateway, now=T0 + timedelta(seconds=30))
+    keys = {row["market_key"]: row["slug"] for row in recorder.markets()}
+    snapped = {keys[row["market_key"]] for row in recorder.snapshots()}
+    # Later series that starved under the fixed order now have rows.
+    assert _slug("SOL") in snapped
+    assert _slug("XRP") in snapped
+    assert _slug("WTI") in snapped
+
+
+async def test_429_cycle_completes_and_keeps_fetched_rows(tmp_path):
+    sleeps = []
+    recorder = _paced_recorder(tmp_path, sleeps)
+    gateway = _FakeGateway(bbo_budget=1, retry_after="2")
+    receipt = await recorder.capture(gateway, now=T0)  # must not raise
+    assert len(recorder.snapshots()) == 1
+    assert receipt["BTC"]["rows"] == 1
+    assert receipt["NATGAS"].get("throttled") is True
+    # Retry-After was honoured (2s, under the 5s cap) via the sleeper.
+    assert 2.0 in sleeps
+    # Pacing delays were applied between gateway requests.
+    assert 0.01 in sleeps
+
+
+def test_bbo_priority_orders_in_window_before_far_future():
+    from parlay_bot.perpetuals.pmus_updown import bbo_priority
+
+    now = datetime(2026, 12, 1, 23, 20, 0, tzinfo=UTC)
+    in_window = {"window_start": "2026-12-01T23:15:00Z",
+                 "window_end": "2026-12-01T23:30:00Z"}
+    near = {"window_start": "2026-12-01T23:21:00Z",
+            "window_end": "2026-12-01T23:36:00Z"}
+    far = {"window_start": "2026-12-02T23:15:00Z",
+           "window_end": "2026-12-02T23:30:00Z"}
+    assert bbo_priority(in_window, now=now) < bbo_priority(near, now=now)
+    assert bbo_priority(near, now=now) < bbo_priority(far, now=now)
+
+
 def test_config_flags():
     settings = Settings()
     assert settings.rival_pmus_lane_enabled is True

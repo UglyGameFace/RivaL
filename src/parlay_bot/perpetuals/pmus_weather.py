@@ -30,6 +30,20 @@ Scope (verified live on the gateway 2026-12-01, public httpx reads):
 - Top of book via ``GET /v1/markets/{slug}/bbo``. Far-date buckets
   routinely have EMPTY books: null bid/ask is stored as NULL, never 0.
 
+Collector pacing (fix 2026-12-02): this lane shipped without the
+gateway pacing the Up/Down lane gained in its 429 fix. Measured in
+the production container on 2026-12-02: sequential unpaced gateway
+reads succeed ~45 times, then the gateway answers HTTP 429
+(Retry-After: 10, Cloudflare access-denied body) -- so a ~350-read
+weather cycle failed nearly every market after the first few dozen
+(8,171 per-market failure rows from 01:00Z to 05:30Z, against ~337
+snapshots landed). The capture cycle now paces gateway requests
+(0.25 s, the Up/Down/catalog value), treats a 429 as cycle-level
+information (back off honouring Retry-After up to a cap, keep the
+rows already fetched, skip the rest of the cycle's gateway reads)
+instead of per-market noise, and shares one throttle state across
+both kinds in a cycle.
+
 Underlying = the forecast itself: NWS gridpoint hourly forecasts
 (``api.weather.gov``, free, no key) resolved per station from the
 station's coordinates; each capture stores the forecast daily
@@ -103,6 +117,53 @@ SEARCH_QUERIES: tuple[tuple[str, str], ...] = (
     ("high", "daily high temperature"),
     ("low", "lowest temperature"),
 )
+
+# Collector pacing (see module docstring): gateway reads are spread
+# 0.25 s apart, the value proven by the Up/Down and catalog lanes on
+# this gateway, instead of firing back-to-back, which is what tripped
+# the 429s.
+WEATHER_REQUEST_DELAY_SECONDS = 0.25
+# A 429's Retry-After is honoured up to this cap: the rest of the
+# cycle is skipped anyway, and the bot loop's own collection interval
+# supplies the remaining cooldown, so a long venue backoff must not
+# stall the lane steps that share the loop iteration.
+WEATHER_MAX_429_BACKOFF_SECONDS = 5.0
+WEATHER_DEFAULT_429_BACKOFF_SECONDS = 1.0
+
+
+def _is_rate_limited(exc: BaseException) -> bool:
+    response = getattr(exc, "response", None)
+    return getattr(response, "status_code", None) == 429
+
+
+def _retry_after_seconds(exc: BaseException) -> float | None:
+    """The 429's Retry-After delay in seconds, when it is numeric."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None) or {}
+    raw = None
+    for key in ("Retry-After", "retry-after"):
+        try:
+            raw = headers.get(key)
+        except Exception:  # noqa: BLE001 - exotic header mapping
+            raw = None
+        if raw is not None:
+            break
+    if raw is None:
+        return None
+    try:
+        seconds = float(str(raw).strip())
+    except ValueError:
+        return None  # HTTP-date form: fall back to the default backoff
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+
+
+@dataclass
+class _CycleState:
+    """Per-cycle gateway pacing/throttle state, shared across kinds."""
+
+    throttled: bool = False
+    gateway_requests: int = 0
+
 
 _SLUG_RE = re.compile(
     r"^tc-temp-([a-z]+?)(high|low)-(\d{4}-\d{2}-\d{2})-"
@@ -358,10 +419,18 @@ class PmusWeatherRecorder:
     series/station inside a cycle is failure-isolated.
     """
 
-    def __init__(self, store):
+    def __init__(self, store, *,
+                 request_delay_seconds: float =
+                 WEATHER_REQUEST_DELAY_SECONDS,
+                 max_backoff_seconds: float =
+                 WEATHER_MAX_429_BACKOFF_SECONDS,
+                 sleep=None):
         self.store = store
         self._lock = threading.RLock()
         self._ready = False
+        self._request_delay_seconds = max(0.0, float(request_delay_seconds))
+        self._max_backoff_seconds = max(0.0, float(max_backoff_seconds))
+        self._sleep = sleep if sleep is not None else asyncio.sleep
         self._hourly_urls: dict[str, str] = {}
 
     # -- schema ------------------------------------------------------------
@@ -490,33 +559,81 @@ CREATE TABLE IF NOT EXISTS rival_pmus_weather_forecast_snapshots (
 
     # -- venue reads -------------------------------------------------------------
 
+    async def _pace(self, state: _CycleState) -> None:
+        """Spread gateway requests out; the first call of a cycle is free."""
+        if state.gateway_requests > 0 and self._request_delay_seconds > 0:
+            await self._sleep(self._request_delay_seconds)
+        state.gateway_requests += 1
+
+    async def _note_rate_limited(self, state: _CycleState,
+                                 exc: BaseException) -> None:
+        """Mark the cycle throttled and back off (Retry-After, capped)."""
+        state.throttled = True
+        backoff = _retry_after_seconds(exc)
+        if backoff is None:
+            backoff = WEATHER_DEFAULT_429_BACKOFF_SECONDS
+        backoff = min(backoff, self._max_backoff_seconds)
+        _LOG.warning("pmus weather gateway 429: backing off %.2fs, "
+                     "skipping the rest of this cycle's gateway fetches",
+                     backoff)
+        if backoff > 0:
+            await self._sleep(backoff)
+
     async def _search(self, client: httpx.AsyncClient,
-                      kind: str, query: str) -> list[dict]:
+                      kind: str, query: str, *,
+                      state: _CycleState | None = None) -> list[dict]:
+        if state is not None:
+            await self._pace(state)
         response = await client.get(
             PMUS_BASE + "/v1/search", params={"query": query, "limit": 50})
         response.raise_for_status()
         payload = response.json()
         return discover_markets(payload, kind)
 
-    async def _detail(self, client: httpx.AsyncClient, slug: str) -> dict | None:
+    async def _detail(self, client: httpx.AsyncClient, slug: str, *,
+                      state: _CycleState | None = None) -> dict | None:
+        if state is not None:
+            await self._pace(state)
         response = await client.get(PMUS_BASE + f"/v1/market/slug/{slug}")
         response.raise_for_status()
         payload = response.json()
         return payload if isinstance(payload, dict) else None
 
-    async def _bbo(self, client: httpx.AsyncClient, slug: str) -> dict | None:
+    async def _bbo(self, client: httpx.AsyncClient, slug: str, *,
+                   state: _CycleState | None = None) -> dict | None:
+        if state is not None:
+            await self._pace(state)
         response = await client.get(PMUS_BASE + f"/v1/markets/{slug}/bbo")
         response.raise_for_status()
         return parse_bbo(response.json())
 
     async def capture_kind(self, client: httpx.AsyncClient, kind: str,
-                           query: str, *, now: datetime) -> dict:
-        discovered = await self._search(client, kind, query)
-        receipt: dict = {"discovered": len(discovered), "rows": 0,
-                         "skipped": 0}
-        for item in discovered:
+                           query: str, *, now: datetime,
+                           _state: _CycleState | None = None) -> dict:
+        state = _state if _state is not None else _CycleState()
+        receipt: dict = {"discovered": 0, "rows": 0, "skipped": 0}
+        if state.throttled:
+            receipt["throttled"] = True
+            return receipt
+        try:
+            discovered = await self._search(client, kind, query,
+                                            state=state)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if _is_rate_limited(exc):
+                await self._note_rate_limited(state, exc)
+                receipt["throttled"] = True
+                return receipt
+            raise
+        receipt["discovered"] = len(discovered)
+        for index, item in enumerate(discovered):
+            if state.throttled:
+                receipt["skipped"] += len(discovered) - index
+                break
             try:
-                detail = await self._detail(client, item["slug"])
+                detail = await self._detail(client, item["slug"],
+                                            state=state)
                 row = market_row(item, detail) if detail else None
                 if row is None:
                     receipt["skipped"] += 1
@@ -526,7 +643,7 @@ CREATE TABLE IF NOT EXISTS rival_pmus_weather_forecast_snapshots (
                 if key is None:
                     receipt["skipped"] += 1
                     continue
-                bbo = await self._bbo(client, item["slug"])
+                bbo = await self._bbo(client, item["slug"], state=state)
                 if bbo is None:
                     receipt["skipped"] += 1
                     continue
@@ -536,9 +653,16 @@ CREATE TABLE IF NOT EXISTS rival_pmus_weather_forecast_snapshots (
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - one market stays local
+                if _is_rate_limited(exc):
+                    await self._note_rate_limited(state, exc)
+                    receipt["skipped"] += 1
+                    receipt["skipped"] += len(discovered) - index - 1
+                    break
                 _LOG.warning("pmus weather capture failed slug=%s error=%s",
                              item["slug"], type(exc).__name__)
                 receipt["skipped"] += 1
+        if state.throttled:
+            receipt["throttled"] = True
         return receipt
 
     # -- NWS forecasts -----------------------------------------------------------
@@ -598,10 +722,11 @@ CREATE TABLE IF NOT EXISTS rival_pmus_weather_forecast_snapshots (
                       now: datetime) -> dict:
         """One snapshot cycle: re-discover both kinds, then forecasts."""
         receipt: dict = {}
+        state = _CycleState()
         for kind, query in SEARCH_QUERIES:
             try:
                 receipt[kind] = await self.capture_kind(
-                    client, kind, query, now=now)
+                    client, kind, query, now=now, _state=state)
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - one kind stays local
@@ -623,6 +748,9 @@ __all__ = [
     "PMUS_BASE",
     "SEARCH_QUERIES",
     "SETTLEMENT_SOURCE",
+    "WEATHER_DEFAULT_429_BACKOFF_SECONDS",
+    "WEATHER_MAX_429_BACKOFF_SECONDS",
+    "WEATHER_REQUEST_DELAY_SECONDS",
     "PmusWeatherCitySpec",
     "PmusWeatherRecorder",
     "daily_forecast_values",

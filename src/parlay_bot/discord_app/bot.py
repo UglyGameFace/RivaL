@@ -2955,13 +2955,15 @@ class RivalDiscordClient(discord.Client):
         every step is failure-isolated so a lane failure can never
         touch the bot's other work.
 
-        Pacing note: one capture cycle reads ~173 markets and the
-        recorder carries no internal request pacing (unlike the
-        Up/Down recorder, which paces gateway reads at 0.25 s after
-        its 429 fix). The burst control here is the loop cadence --
+        Pacing note: one capture cycle reads ~173 markets; since
+        the 2026-12-02 capture fix the recorder paces its gateway
+        reads internally at 0.25 s (the Up/Down value) and treats a
+        429 as cycle-level (back off, keep fetched rows, skip the
+        rest of the cycle). The loop cadence --
         RIVAL_PMUS_WEATHER_COLLECTION_SECONDS defaults to 300 s --
-        and capture() itself failure-isolates per kind, so a 429-
-        thinned cycle degrades one iteration, not the lane.
+        is the second control, and capture() failure-isolates per
+        kind, so a thinned cycle degrades one iteration, not the
+        lane.
         """
         await self.wait_until_ready()
         await asyncio.to_thread(self.pmus_weather.initialize)
@@ -3033,21 +3035,21 @@ class RivalDiscordClient(discord.Client):
         issuance only and silent; every step is failure-isolated so
         a lane failure can never touch the bot's other work.
 
-        Pacing: a full recorder capture() bursts ~200 gateway
+        Pacing: a full recorder capture() reads ~200 gateway
         detail/BBO reads and the gateway rate-limits rapid reads
-        (errors after ~40 rapid reads; the Up/Down lane paces its
-        gateway reads at 0.25 s). The recorder's capture() is
-        monolithic, so this loop instead drives its per-series
-        capture_series() and per-asset capture_surface_asset()
-        methods directly and sleeps _PMUS_TARGETS_PACE_SECONDS
-        (0.35 s) between them. Limitation, stated plainly: pacing
-        applies BETWEEN series/assets only -- the reads inside one
-        capture_series() call are not paced, because that would
-        require changing recorder internals. The hourly loop cadence
-        (RIVAL_PMUS_TARGETS_COLLECTION_SECONDS defaults to 3600 s)
-        is the second burst control, and capture_series()
-        failure-isolates per market, so a 429-thinned series
-        degrades one iteration, not the lane. Surface assets are
+        (errors after ~40 rapid reads). Since the 2026-12-02
+        capture fix the recorder paces the reads INSIDE
+        capture_series() at 0.25 s (the Up/Down value) and treats
+        a 429 as series-level (back off, keep fetched rows, skip
+        the rest of the series); this loop additionally drives the
+        per-series capture_series() and per-asset
+        capture_surface_asset() methods directly and sleeps
+        _PMUS_TARGETS_PACE_SECONDS (0.35 s) between them. The
+        hourly loop cadence (RIVAL_PMUS_TARGETS_COLLECTION_SECONDS
+        defaults to 3600 s) is the third burst control, and
+        capture_series() failure-isolates per market, so a
+        429-thinned series degrades one iteration, not the lane.
+        Surface assets are
         captured with payload=None, so SOL and XRP each fetch the
         shared USDC Deribit book themselves (one extra Deribit read
         per cycle, no gateway cost) instead of sharing one fetch.

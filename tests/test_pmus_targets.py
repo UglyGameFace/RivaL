@@ -15,8 +15,11 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 
+import httpx
+
 from parlay_bot.perpetuals.pmus_targets import (
     SERIES_SPECS,
+    PmusTargetSeriesSpec,
     PmusTargetsRecorder,
     deribit_currency,
     discover_markets,
@@ -210,3 +213,146 @@ def test_recorder_round_trip_and_first_discovery_only(tmp_path):
     rows, _ = surface_rows(_fixture("deribit_btc_summary.json"), asset="BTC")
     assert recorder.record_surface(rows, snapshot_at=T0) == len(rows)
     assert len(recorder.surface_snapshots(asset="BTC")) == len(rows)
+
+
+# -- collector pacing / 429 (fix 2026-12-02) ---------------------------------
+#
+# Measured cause (production diagnosis 2026-12-02): the reads inside
+# one capture_series() fired back-to-back (the bot loop paced only
+# BETWEEN series); the gateway answers ~45 rapid reads, then HTTP
+# 429 (Retry-After: 10) for the rest -- 1,773 per-market failure
+# rows in ~3 h against 88 snapshots. The fake gateway below 429s
+# BBO calls after a budget, like the venue did in production.
+
+_TG_SLUGS = ("cpc-btc-hit-l-m-2026-12-50000",
+             "cpc-btc-hit-l-m-2026-12-55000",
+             "cpc-btc-hit-l-m-2026-12-60000")
+_TG_SPEC = PmusTargetSeriesSpec("Bitcoin hit", "BTC")
+
+
+def _tg_search_payload():
+    return {"events": [{
+        "seriesSlug": "btc-hit-monthly", "category": "crypto",
+        "markets": [{"id": f"tg-{slug}", "slug": slug}
+                    for slug in _TG_SLUGS],
+    }]}
+
+
+def _tg_detail_payload(slug):
+    strike = slug.rsplit("-", 1)[-1]
+    return {"market": {
+        "id": f"tg-{slug}", "slug": slug,
+        "description": ("One-touch target. The trimmed mean is "
+                        "rounded to the nearest 2 decimal places."),
+        "feeCoefficient": 0.11,
+        "assetPriceTerms": {
+            "marketType": "ASSET_PRICE_MARKET_TYPE_ONE_TOUCH",
+            "strike": {"value": strike, "currency": "USD"},
+            "direction": "DIRECTION_DOWN",
+            "windowStart": "2026-12-01T00:00:00Z",
+            "windowEnd": "2027-01-01T00:00:00Z",
+            "indexSymbol": "BRTI",
+            "horizon": "monthly",
+        }}}
+
+
+def _tg_bbo_payload():
+    return {"marketData": {
+        "bestBid": {"value": "0.40", "currency": "USD"},
+        "bestAsk": {"value": "0.45", "currency": "USD"},
+        "lastTradePx": {"value": "0.42", "currency": "USD"},
+        "state": "MARKET_STATE_OPEN"}}
+
+
+class _TgFakeResponse:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return self._payload
+
+
+def _tg_status_error(status, url, retry_after=None):
+    request = httpx.Request("GET", url)
+    headers = {"Retry-After": retry_after} if retry_after else {}
+    response = httpx.Response(status, headers=headers, request=request)
+    return httpx.HTTPStatusError(
+        f"{status} error", request=request, response=response)
+
+
+class _TgFakeGateway:
+    """Three BTC hit markets; BBO (or search) 429s on demand."""
+
+    def __init__(self, *, bbo_budget=99, retry_after="0",
+                 search_429=False):
+        self.bbo_budget = bbo_budget
+        self.retry_after = retry_after
+        self.search_429 = search_429
+        self.bbo_attempts = 0
+
+    async def get(self, url, params=None, headers=None):
+        if url.endswith("/v1/search"):
+            if self.search_429:
+                raise _tg_status_error(429, url,
+                                       retry_after=self.retry_after)
+            return _TgFakeResponse(_tg_search_payload())
+        if "/v1/market/slug/" in url:
+            return _TgFakeResponse(
+                _tg_detail_payload(url.rsplit("/", 1)[-1]))
+        if url.endswith("/bbo"):
+            self.bbo_attempts += 1
+            if self.bbo_attempts > self.bbo_budget:
+                raise _tg_status_error(429, url,
+                                       retry_after=self.retry_after)
+            return _TgFakeResponse(_tg_bbo_payload())
+        raise AssertionError(f"unexpected url {url}")
+
+
+def _tg_paced_recorder(tmp_path, sleeps):
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    return PmusTargetsRecorder(
+        SQLiteHotStore(tmp_path / "pmus_targets.sqlite"),
+        request_delay_seconds=0.01, sleep=fake_sleep)
+
+
+async def test_target_capture_paces_and_lands_every_market(tmp_path):
+    sleeps = []
+    recorder = _tg_paced_recorder(tmp_path, sleeps)
+    receipt = await recorder.capture_series(
+        _TgFakeGateway(), _TG_SPEC, now=T0)
+    assert receipt["discovered"] == len(_TG_SLUGS)
+    assert receipt["rows"] == len(_TG_SLUGS)
+    assert len(recorder.snapshots()) == len(_TG_SLUGS)
+    # Pacing delays were applied between gateway requests.
+    assert 0.01 in sleeps
+
+
+async def test_target_429_throttles_series_and_keeps_fetched_rows(tmp_path):
+    sleeps = []
+    recorder = _tg_paced_recorder(tmp_path, sleeps)
+    gateway = _TgFakeGateway(bbo_budget=1, retry_after="2")
+    receipt = await recorder.capture_series(
+        gateway, _TG_SPEC, now=T0)  # must not raise
+    assert receipt["rows"] == 1
+    assert receipt.get("throttled") is True
+    assert receipt["skipped"] == len(_TG_SLUGS) - 1
+    assert len(recorder.snapshots()) == 1
+    # Retry-After was honoured (2s, under the 5s cap) via the sleeper.
+    assert 2.0 in sleeps
+
+
+async def test_target_search_429_throttles_without_raising(tmp_path):
+    sleeps = []
+    recorder = _tg_paced_recorder(tmp_path, sleeps)
+    gateway = _TgFakeGateway(search_429=True, retry_after="3")
+    receipt = await recorder.capture_series(
+        gateway, _TG_SPEC, now=T0)  # must not raise
+    assert receipt.get("throttled") is True
+    assert receipt["discovered"] == 0
+    assert recorder.snapshots() == []
+    assert 3.0 in sleeps

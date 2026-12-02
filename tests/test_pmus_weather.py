@@ -13,6 +13,8 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 
+import httpx
+
 from parlay_bot.perpetuals.pmus_weather import (
     CITY_SPECS,
     PmusWeatherRecorder,
@@ -181,3 +183,155 @@ def test_recorder_round_trip_and_first_discovery_only(tmp_path):
           "value_f": 55.0, "source": "nws_gridpoint"}], snapshot_at=T0)
     assert written == 1
     assert recorder.forecast_snapshots()[0]["value_f"] == 55.0
+
+
+# -- collector pacing / 429 (fix 2026-12-02) ---------------------------------
+#
+# Measured cause (production diagnosis 2026-12-02): this lane shipped
+# without the Up/Down lane's gateway pacing, so a ~350-read cycle
+# fired back-to-back; the gateway answers ~45 rapid reads, then HTTP
+# 429 (Retry-After: 10) for the rest -- 8,171 per-market failure rows
+# in 4.5 h against ~337 snapshots. The fake gateway below 429s BBO
+# calls after a budget, like the venue did in production.
+
+
+_HIGH_SLUGS = ("tc-temp-nychigh-2026-12-02-lt46f",
+               "tc-temp-nychigh-2026-12-02-gte46lt47f",
+               "tc-temp-nychigh-2026-12-02-gte48f")
+_LOW_SLUGS = ("tc-temp-nyclow-2026-12-02-lt30f",)
+
+
+def _wx_search_payload(kind, slugs):
+    series = f"weather-daily-{kind}-nyc"
+    return {"events": [{
+        "seriesSlug": series,
+        "markets": [{"id": f"wx-{slug}", "slug": slug} for slug in slugs],
+    }]}
+
+
+def _wx_detail_payload(slug):
+    kind = "highest" if "high" in slug else "lowest"
+    return {"market": {
+        "id": f"wx-{slug}", "slug": slug,
+        "description": (
+            f"Will the {kind} temperature in New York City on "
+            "December 2 fall in this range? Settlement is based on "
+            "the NWS Climatological Report (Daily) for Central Park "
+            "(KNYC)."),
+        "feeCoefficient": 0.11,
+        "title": f"NYC {kind} temperature, December 2",
+    }}
+
+
+def _wx_bbo_payload():
+    return {"marketData": {
+        "bestBid": {"value": "0.40", "currency": "USD"},
+        "bestAsk": {"value": "0.45", "currency": "USD"},
+        "lastTradePx": {"value": "0.42", "currency": "USD"},
+        "state": "MARKET_STATE_OPEN"}}
+
+
+class _WxFakeResponse:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return self._payload
+
+
+def _wx_status_error(status, url, retry_after=None):
+    request = httpx.Request("GET", url)
+    headers = {"Retry-After": retry_after} if retry_after else {}
+    response = httpx.Response(status, headers=headers, request=request)
+    return httpx.HTTPStatusError(
+        f"{status} error", request=request, response=response)
+
+
+class _WxFakeGateway:
+    """NYC high+low weather markets; BBO 429s once the budget is spent."""
+
+    def __init__(self, *, bbo_budget=99, retry_after="0", fail_detail=None):
+        self.bbo_budget = bbo_budget
+        self.retry_after = retry_after
+        self.fail_detail = fail_detail
+        self.bbo_attempts = 0
+        self.search_queries = []
+
+    async def get(self, url, params=None, headers=None):
+        params = params or {}
+        if "api.weather.gov" in url:
+            if "/points/" in url:
+                return _WxFakeResponse({"properties": {
+                    "forecastHourly": "https://api.weather.gov/fake-hourly"}})
+            return _WxFakeResponse({"properties": {"periods": []}})
+        if url.endswith("/v1/search"):
+            query = params["query"]
+            self.search_queries.append(query)
+            if "high" in query:
+                return _WxFakeResponse(
+                    _wx_search_payload("high", _HIGH_SLUGS))
+            return _WxFakeResponse(_wx_search_payload("low", _LOW_SLUGS))
+        if "/v1/market/slug/" in url:
+            slug = url.rsplit("/", 1)[-1]
+            if slug == self.fail_detail:
+                raise _wx_status_error(500, url)
+            return _WxFakeResponse(_wx_detail_payload(slug))
+        if url.endswith("/bbo"):
+            self.bbo_attempts += 1
+            if self.bbo_attempts > self.bbo_budget:
+                raise _wx_status_error(429, url,
+                                       retry_after=self.retry_after)
+            return _WxFakeResponse(_wx_bbo_payload())
+        raise AssertionError(f"unexpected url {url}")
+
+
+def _wx_paced_recorder(tmp_path, sleeps):
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    return PmusWeatherRecorder(
+        _store(tmp_path), request_delay_seconds=0.01, sleep=fake_sleep)
+
+
+async def test_weather_capture_paces_and_lands_every_market(tmp_path):
+    sleeps = []
+    recorder = _wx_paced_recorder(tmp_path, sleeps)
+    gateway = _WxFakeGateway()
+    receipt = await recorder.capture(gateway, now=T0)
+    assert receipt["high"]["rows"] == len(_HIGH_SLUGS)
+    assert receipt["low"]["rows"] == len(_LOW_SLUGS)
+    assert len(recorder.snapshots()) == len(_HIGH_SLUGS) + len(_LOW_SLUGS)
+    # Pacing delays were applied between gateway requests.
+    assert 0.01 in sleeps
+
+
+async def test_weather_429_throttles_cycle_and_keeps_fetched_rows(tmp_path):
+    sleeps = []
+    recorder = _wx_paced_recorder(tmp_path, sleeps)
+    gateway = _WxFakeGateway(bbo_budget=1, retry_after="2")
+    receipt = await recorder.capture(gateway, now=T0)  # must not raise
+    assert receipt["high"]["rows"] == 1
+    assert receipt["high"].get("throttled") is True
+    assert receipt["high"]["skipped"] == len(_HIGH_SLUGS) - 1
+    # The throttle state is shared across kinds: the low cycle never
+    # touches the gateway once the high cycle is throttled.
+    assert receipt["low"].get("throttled") is True
+    assert receipt["low"]["discovered"] == 0
+    assert gateway.search_queries == ["daily high temperature"]
+    assert len(recorder.snapshots()) == 1
+    # Retry-After was honoured (2s, under the 5s cap) via the sleeper.
+    assert 2.0 in sleeps
+
+
+async def test_weather_non_429_failure_stays_per_market(tmp_path):
+    sleeps = []
+    recorder = _wx_paced_recorder(tmp_path, sleeps)
+    gateway = _WxFakeGateway(fail_detail=_HIGH_SLUGS[1])
+    receipt = await recorder.capture(gateway, now=T0)
+    assert receipt["high"].get("throttled") is not True
+    assert receipt["high"]["rows"] == len(_HIGH_SLUGS) - 1
+    assert receipt["high"]["skipped"] == 1
+    assert receipt["low"]["rows"] == len(_LOW_SLUGS)

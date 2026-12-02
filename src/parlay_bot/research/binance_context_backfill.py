@@ -255,6 +255,42 @@ def build_rows(*, asset: str, month: str,
     return rows, stats
 
 
+async def existing_backfill_days(drive) -> set[str]:
+    """UTC days whose records file is already landed in the history folder.
+
+    Day files are append-only (a saved day is never rewritten -- the
+    stored gzip bytes carry their original run's header, so regenerating
+    a landed day can never match its batch checksum). Re-runs skip
+    landed days and convert only the missing ones.
+    """
+    await drive._verify_folder_boundary()
+    folder = drive.folders.history
+    prefix = f"rival-records__{TABLE}__"
+    q = (f"'{drive._escape_query(folder)}' in parents and trashed = false "
+         f"and name contains '{drive._escape_query(prefix)}'")
+    days: set[str] = set()
+    page = None
+    for _ in range(12):
+        params = {"q": q, "spaces": "drive", "pageSize": 1000,
+                  "fields": "nextPageToken,files(name,parents,trashed)"}
+        if page:
+            params["pageToken"] = page
+        response = await drive._client.get(
+            f"{drive.DRIVE_URL}/files", params=params,
+            headers=await drive._headers())
+        if response.status_code != 200:
+            raise HistoryImportError("backfill day inventory unavailable")
+        doc = response.json()
+        for f in doc.get("files") or ():
+            name = str(f.get("name") or "")
+            if name.startswith(prefix) and name.endswith(".ndjson.gz"):
+                days.add(name[len(prefix):-len(".ndjson.gz")])
+        page = doc.get("nextPageToken")
+        if page is None:
+            return days
+    raise HistoryImportError("backfill day inventory exceeded bounded pages")
+
+
 async def _fetch_monthly(client: httpx.AsyncClient, asset: str, family: str,
                          month: str) -> tuple[bytes, str]:
     """One checksum-verified monthly original. Returns (zip bytes, sha256)."""
@@ -278,6 +314,7 @@ async def collect(*, drive, client: httpx.AsyncClient, out_dir: Path,
     # archived; conversion downloads are checksum-verified against the
     # provider either way, so bytes are identical to the archived ones.
     already = await aux.existing(drive)
+    landed_days = await existing_backfill_days(drive)
     manifest: dict = {
         "schema_version": "rival-binance-context-backfill-v1",
         "venue": "binance", "source": SOURCE, "table": TABLE,
@@ -296,6 +333,7 @@ async def collect(*, drive, client: httpx.AsyncClient, out_dir: Path,
         "monthly_originals_already_in_drive": [],
         "per_day": {}, "day_files": {}, "asset_months": [],
         "metrics_originals_preserved": 0,
+        "days_already_landed": sorted(landed_days),
     }
     for asset in ASSETS:
         for family in ("mark", "index", "funding"):
@@ -336,11 +374,14 @@ async def collect(*, drive, client: httpx.AsyncClient, out_dir: Path,
                     manifest["source_original_sha256"][
                         f"metrics/{asset}USDT-{day.isoformat()}"] = meta["zip_sha256"]
                     # Preserve the original in Drive (binance-metrics
-                    # pattern) before converting from it.
-                    await metrics_mod.publish_day(
-                        drive, root=out_dir / "metrics-originals", asset=asset,
-                        day=day, raw=raw, checksum=checksum_raw, meta=meta)
-                    manifest["metrics_originals_preserved"] += 1
+                    # pattern) before converting from it. Days already
+                    # landed were preserved by the run that landed them.
+                    if day.isoformat() not in landed_days:
+                        await metrics_mod.publish_day(
+                            drive, root=out_dir / "metrics-originals",
+                            asset=asset, day=day, raw=raw,
+                            checksum=checksum_raw, meta=meta)
+                        manifest["metrics_originals_preserved"] += 1
                     csv_name = f"{asset}USDT-metrics-{day.isoformat()}.csv"
                     metrics_by_day[day] = parse_metrics(
                         _zip_csv(raw, expected_name=csv_name), asset=asset, day=day)
@@ -357,11 +398,19 @@ async def collect(*, drive, client: httpx.AsyncClient, out_dir: Path,
             # Land the month's day files only once ALL assets are in, so
             # each day file holds every asset's rows for that UTC day.
             for day_iso, day_rows in sorted(by_day.items()):
+                if day_iso in landed_days:
+                    manifest["per_day"][day_iso] = {
+                        "rows": len(day_rows), "sha256": None,
+                        "already_landed": True}
+                    continue
                 day_rows.sort(key=lambda r: (r["observed_at"], r["contract"]))
                 path = out_dir / f"rival-records__{TABLE}__{day_iso}.ndjson.gz"
-                with gzip.open(path, "wt", encoding="utf-8") as handle:
-                    for row in day_rows:
-                        handle.write(json.dumps(row, sort_keys=True) + "\n")
+                # Deterministic gzip (mtime=0): a re-run must reproduce the
+                # stored day file byte-for-byte, or ensure_history_file's
+                # batch check rejects it as a checksum mismatch.
+                text = "".join(json.dumps(row, sort_keys=True) + "\n"
+                               for row in day_rows)
+                path.write_bytes(gzip.compress(text.encode(), mtime=0))
                 artifact = _artifact(path, len(day_rows))
                 stored = await drive.ensure_history_file(
                     artifact=artifact,

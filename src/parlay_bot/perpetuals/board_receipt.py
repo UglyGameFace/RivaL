@@ -28,9 +28,14 @@ Faithfulness rules:
   reader never runs in this process.
 - A failed read is published as unavailable with its real reason,
   never as a zero and never silently dropped (the training section is
-  the one exception, mirroring the publisher: it needs a GitHub token
-  the bot does not hold, so it is omitted and the collector keeps the
-  last good training snapshot).
+  the one exception, mirroring the publisher: on a failed read it is
+  omitted and the collector keeps the last good training snapshot).
+- The github and training sections are read by ``board_github`` from
+  the repository's public API. The bot holds no GitHub token and
+  needs none: the repo is public, the endpoints are public metadata,
+  and the closed pinned PRs are cached per process to stay inside
+  the unauthenticated rate budget. A ``GITHUB_TOKEN`` is honored if
+  one is ever provisioned, but it is not required.
 - The job is env-gated and lands dark: without
   ``RIVAL_BOARD_RECEIPT_ENABLED`` the loop never starts; without
   ``RIVAL_BOARD_RECEIPT_PUSH`` every cycle is shadow -- the payload is
@@ -46,7 +51,7 @@ import re
 from datetime import UTC, datetime
 from urllib import error, parse, request
 
-from parlay_bot.perpetuals import board_feed, live_stream
+from parlay_bot.perpetuals import board_feed, board_github, live_stream
 
 _LOG = logging.getLogger(__name__)
 
@@ -1207,18 +1212,33 @@ def build_receipt_payload(now: datetime | None = None) -> tuple[dict, dict]:
         errors["drive"] = exc
         drive = {"status": "unavailable", "reports_considered": None,
                  "latest_report_at": None, "reports": []}
-    # No GitHub token is provisioned in the bot's environment, so the
-    # github section is unavailable and its source detail resolves to
-    # not_configured -- exactly what the Actions publisher reported
-    # whenever it ran without a token. The collector keeps the last
-    # verified github snapshot either way.
-    github = {"status": "unavailable", "fetched_at": None,
-              "prs": [], "runs": []}
+    # The github and training sections come from the repo's public
+    # API (board_github): no token is provisioned in the bot's
+    # environment and none is required, because the repository is
+    # public. Failure semantics mirror the Actions publisher exactly:
+    # a failed github read publishes unavailable with its error (the
+    # collector keeps the last verified github snapshot) and a failed
+    # training read omits the section (the collector keeps the last
+    # good training snapshot). Because a failure always records its
+    # error here, the source detail never needs the publisher's
+    # no-token not_configured branch for these sections.
+    github_token = os.getenv("GITHUB_TOKEN", "")
+    try:
+        github = board_github.read_github_snapshot(github_token)
+    except Exception as exc:  # noqa: BLE001 - per-source honesty
+        errors["github"] = exc
+        github = {"status": "unavailable", "fetched_at": None,
+                  "prs": [], "runs": []}
     try:
         performance = evidence_score_receipt.read_scores()
     except Exception as exc:  # noqa: BLE001 - per-source honesty
         errors["performance"] = exc
         performance = {"status": "unavailable", "scopes": []}
+    try:
+        training = board_github.read_training_snapshot(github_token)
+    except Exception as exc:  # noqa: BLE001 - section omitted on failure
+        errors["training"] = exc
+        training = None
     sources = build_source_details(
         host, db, drive, github, performance, errors, checked_at)
     payload = {
@@ -1229,7 +1249,7 @@ def build_receipt_payload(now: datetime | None = None) -> tuple[dict, dict]:
         "github": github,
         "performance": performance,
         "live_grading": _live_grading_block(report),
-        "training": None,
+        "training": training,
     }
     parts = {
         "live_grading": (report or {}).get("live_grading"),
@@ -1376,6 +1396,9 @@ class BoardReceiptFeed:
             "host": (payload.get("host") or {}).get("status"),
             "database": (payload.get("database") or {}).get("status"),
             "drive": (payload.get("drive") or {}).get("status"),
+            "github": (payload.get("github") or {}).get("status"),
+            "training": ("present" if payload.get("training")
+                         else "omitted"),
             "performance": (payload.get("performance") or {}).get("status"),
             "grading_blocks": sorted(
                 str(b.get("id")) for b in (

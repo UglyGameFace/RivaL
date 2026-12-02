@@ -29,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import evidence_board_receipt as publisher
 
 from parlay_bot.perpetuals import (
+    board_github,
     board_receipt,
     evidence_score_receipt,
     learning_health_receipt,
@@ -121,6 +122,39 @@ DRIVE = {
 
 GITHUB_DOWN = {"status": "unavailable", "fetched_at": None,
                "prs": [], "runs": []}
+
+GITHUB_OK = {
+    "status": "verified", "fetched_at": CHECKED,
+    "prs": [{"number": 939, "title": "Just merged", "state": "closed",
+             "merged_at": "2026-12-02T09:00:00Z",
+             "merge_commit_sha": "c" * 40,
+             "created_at": "2026-12-02T08:00:00Z",
+             "updated_at": "2026-12-02T09:00:00Z",
+             "html_url": "https://github.com/UglyGameFace/RivaL/pull/939",
+             "head_sha": "d" * 40, "base_sha": "e" * 40}],
+    "runs": [{"id": 46850000001, "name": "CI", "event": "push",
+              "status": "completed", "conclusion": "success",
+              "head_sha": "f" * 40,
+              "created_at": "2026-12-02T11:00:00Z",
+              "updated_at": "2026-12-02T11:05:00Z",
+              "html_url": "https://github.com/UglyGameFace/RivaL/actions/runs/46850000001",
+              "run_attempt": 1}],
+}
+
+TRAINING_OK = {
+    "version": 2, "source": "github_actions_archive_model_training",
+    "workflow": "archive-model-training.yml",
+    "verified_at": "2026-12-02T00:13:13Z", "captured_at": CHECKED,
+    "latest_run": {"id": 46770998266,
+                   "name": "RivaL archive model weekly training",
+                   "event": "workflow_dispatch", "status": "completed",
+                   "conclusion": "success", "head_sha": "a" * 40,
+                   "created_at": "2026-12-01T23:34:02Z",
+                   "updated_at": "2026-12-02T00:13:13Z",
+                   "html_url": "https://github.com/UglyGameFace/RivaL/actions/runs/46770998266",
+                   "run_attempt": 1},
+    "recent_runs": [],
+}
 
 PERFORMANCE = {
     "status": "observed", "captured_at": CHECKED, "window_hours": 24,
@@ -250,13 +284,23 @@ class ReadReceiptSeamTests(unittest.TestCase):
 
 
 class PayloadAssemblyTests(unittest.TestCase):
-    def _payload(self, report=REPORT, drive=DRIVE, performance=PERFORMANCE):
+    def _payload(self, report=REPORT, drive=DRIVE, performance=PERFORMANCE,
+                 github=GITHUB_OK, training=TRAINING_OK):
+        github_patch = patch.object(
+            board_github, "read_github_snapshot",
+            side_effect=github if isinstance(github, BaseException)
+            else None, return_value=github)
+        training_patch = patch.object(
+            board_github, "read_training_snapshot",
+            side_effect=training if isinstance(training, BaseException)
+            else None, return_value=training)
         with patch.object(learning_health_receipt, "read_receipt",
                           return_value=report) as read_mock, \
                 patch.object(evidence_score_receipt, "read_scores",
                              return_value=performance), \
                 patch.object(board_receipt, "read_drive",
-                             return_value=drive):
+                             return_value=drive), \
+                github_patch, training_patch:
             payload, parts = board_receipt.build_receipt_payload(NOW)
         # The feed must inject its lean reader into the host report.
         kwargs = read_mock.call_args.kwargs
@@ -272,8 +316,9 @@ class PayloadAssemblyTests(unittest.TestCase):
         self.assertEqual(payload["collection"]["dispatch_type"],
                          "in-bot-board-feed")
         self.assertIsNone(payload["collection"]["run_id"])
-        self.assertEqual(payload["github"], GITHUB_DOWN)
-        self.assertIsNone(payload["training"])
+        self.assertEqual(payload["github"], GITHUB_OK)
+        self.assertEqual(payload["training"], TRAINING_OK)
+        self.assertEqual(payload["sources"]["github"]["status"], "ok")
         self.assertEqual(payload["live_grading"]["tests"][0]["id"],
                          "late-window")
         self.assertEqual(set(payload["sources"]),
@@ -282,13 +327,39 @@ class PayloadAssemblyTests(unittest.TestCase):
         self.assertLessEqual(len(body), board_receipt.RECEIPT_MAX_BYTES)
         self.assertEqual(parts["errors"], [])
 
+    def test_github_failure_degrades_like_the_publisher(self) -> None:
+        payload, parts = self._payload(
+            github=ValueError("github_pulls_empty"))
+        self.assertEqual(payload["github"], GITHUB_DOWN)
+        self.assertEqual(parts["errors"], ["github"])
+        self.assertEqual(payload["sources"]["github"]["status"],
+                         "failed_read")
+        # The shared classifier's fixed vocabulary: an unrecognized
+        # ValueError label publishes as invalid_response, never hidden.
+        self.assertEqual(payload["sources"]["github"]["reason"],
+                         "invalid_response")
+        # The training section is unaffected by the github failure.
+        self.assertEqual(payload["training"], TRAINING_OK)
+
+    def test_training_failure_omits_the_section(self) -> None:
+        payload, parts = self._payload(
+            training=ValueError("github_training_runs_missing"))
+        self.assertIsNone(payload["training"])
+        self.assertEqual(parts["errors"], ["training"])
+        # The github section is unaffected by the training failure.
+        self.assertEqual(payload["github"], GITHUB_OK)
+
     def test_host_failure_degrades_not_hides(self) -> None:
         with patch.object(learning_health_receipt, "read_receipt",
                           side_effect=RuntimeError("db down")), \
                 patch.object(evidence_score_receipt, "read_scores",
                              return_value=PERFORMANCE), \
                 patch.object(board_receipt, "read_drive",
-                             return_value=DRIVE):
+                             return_value=DRIVE), \
+                patch.object(board_github, "read_github_snapshot",
+                             return_value=GITHUB_OK), \
+                patch.object(board_github, "read_training_snapshot",
+                             return_value=TRAINING_OK):
             payload, parts = board_receipt.build_receipt_payload(NOW)
         self.assertEqual(parts["errors"], ["host"])
         self.assertEqual(payload["host"]["status"], "unavailable")

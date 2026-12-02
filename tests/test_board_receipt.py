@@ -342,9 +342,9 @@ class TransportTests(unittest.TestCase):
         self.assertNotIn("x-receipt-mode", captured["headers"])
 
     def test_missing_secret_and_oversize_fail_loudly(self) -> None:
-        with patch.dict("os.environ", {}, clear=True):
-            with self.assertRaises(ValueError):
-                board_receipt.post_receipt({"schema_version": 1})
+        with patch.dict("os.environ", {}, clear=True), \
+                self.assertRaises(ValueError):
+            board_receipt.post_receipt({"schema_version": 1})
         with self._env():
             big = {"blob": "x" * (board_receipt.RECEIPT_MAX_BYTES + 1)}
             with self.assertRaises(ValueError):
@@ -391,7 +391,7 @@ class FeedCycleTests(unittest.TestCase):
         self.assertEqual(len(emitted), 1)
 
     def test_push_cycle_without_acceptance_echoes_nothing(self) -> None:
-        summary, posts, emitted = self._run(
+        summary, _posts, emitted = self._run(
             True, {"status": "stale_ignored", "_http_status": 200})
         self.assertFalse(summary["published"])
         self.assertEqual(emitted, [])

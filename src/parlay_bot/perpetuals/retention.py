@@ -179,6 +179,13 @@ AGED_TABLES = (
     # window. The markets dimension and calls/grades are permanent.
     ("rival_pmus_weather_market_snapshots", "snapshot_at", 35),
     ("rival_pmus_weather_forecast_snapshots", "snapshot_at", 35),
+    # PMUS full-catalog warehouse snapshots (record-only lane,
+    # 2026-12-01): same 35-day rule, registered in the same change
+    # that created the table. Projected accrual is ~80k rows/day
+    # (~10 MB/day), so the steady-state footprint is ~2.8M rows; the
+    # catalog markets dimension (with venue outcomes) is permanent
+    # and deliberately absent here.
+    ("rival_pmus_catalog_snapshots", "snapshot_at", 35),
 )
 
 # A shadow row is folded when a score-hours bucket exists on exactly the

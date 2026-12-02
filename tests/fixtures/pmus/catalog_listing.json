@@ -1,0 +1,432 @@
+{
+ "markets": [
+  {
+   "id": "7974",
+   "question": "Major League Soccer Champion",
+   "slug": "tec-mls-winner-2026-11-07-vwh",
+   "endDate": "2027-01-01T21:20:09Z",
+   "category": "sports",
+   "startDate": "2026-03-19T21:25:04Z",
+   "image": "https://polymarket-upload.s3.us-east-2.amazonaws.com/us-logos/MLS/Team%3DVancouver+Whitecaps.png",
+   "description": "Will Vancouver Whitecaps FC win the 2026 MLS Cup, scheduled to conclude December 18, 2026? If the event is postponed, delayed, or rescheduled, the expiration date will be amended to align with the new event date. If the event is not rescheduled within two weeks of the originally scheduled date, the instrument may settle at last fair market prices. If the event is canceled, the instrument may settle at last fair market prices. If the team is eliminated from contention, the instrument will settle to $0.00. If multiple teams are declared as having attained victory, holders receive $1.00 divided by the number of such teams, rounded down to the nearest tick.",
+   "active": true,
+   "marketType": "futures",
+   "closed": false,
+   "createdAt": "2026-03-19T21:31:54Z",
+   "updatedAt": "2026-12-01T08:53:20Z",
+   "archived": false,
+   "orderPriceMinTickSize": 0.001,
+   "gameStartTime": "2026-02-21T00:00:00Z",
+   "manualActivation": false,
+   "sportsMarketType": "futures",
+   "marketSides": [
+    {
+     "id": "15947",
+     "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+     "identifier": "tec-mls-winner-2026-11-07-vwh",
+     "createdAt": "2026-03-19T21:31:54Z",
+     "updatedAt": "2026-03-19T21:31:54Z",
+     "description": "Yes",
+     "price": "0.3400",
+     "marketId": 7974,
+     "long": true,
+     "teamId": 2282,
+     "team": {
+      "id": 2282,
+      "name": "Vancouver Whitecaps FC",
+      "abbreviation": "vwh",
+      "league": "mls",
+      "record": "",
+      "logo": "https://polymarket-upload.s3.us-east-2.amazonaws.com/us-logos/MLS/Team%3DVancouver+Whitecaps.png",
+      "alias": "Caps",
+      "safeName": "Vancouver Whitecaps FC",
+      "colorPrimary": "#00245E",
+      "providerId": 713,
+      "ordering": "home",
+      "longIcon": "https://polymarket-upload.s3.us-east-2.amazonaws.com/us-logos/MLS/Team%3DVancouver+Whitecaps.png",
+      "shortIcon": "https://polymarket-upload.s3.us-east-2.amazonaws.com/us-logos/MLS/Team%3DVancouver+Whitecaps.png",
+      "displayAbbreviation": "VWH",
+      "providerIds": [
+       {
+        "provider": "PROVIDER_SPORTRADAR",
+        "providerId": "sr:competitor:22010"
+       },
+       {
+        "provider": "PROVIDER_SPORTSDATAIO",
+        "providerId": "713"
+       }
+      ],
+      "longIconDark": "https://polymarket-upload.s3.us-east-2.amazonaws.com/us-logos/MLS/Team%3DVancouver+Whitecaps.png",
+      "shortIconDark": "https://polymarket-upload.s3.us-east-2.amazonaws.com/us-logos/MLS/Team%3DVancouver+Whitecaps.png",
+      "color": {
+       "light": "#00245E",
+       "dark": "#00245E"
+      },
+      "imageDisplayType": "IMAGE_DISPLAY_TYPE_LOGO"
+     },
+     "quote": {
+      "value": "0.3400",
+      "currency": "USD"
+     },
+     "tradable": true
+    },
+    {
+     "id": "15948",
+     "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+     "identifier": "tec-mls-winner-2026-11-07-vwh",
+     "createdAt": "2026-03-19T21:31:54Z",
+     "updatedAt": "2026-03-19T21:31:54Z",
+     "description": "No",
+     "price": "0.661",
+     "marketId": 7974,
+     "long": false,
+     "teamId": 2282,
+     "team": {
+      "id": 2282,
+      "name": "Vancouver Whitecaps FC",
+      "abbreviation": "vwh",
+      "league": "mls",
+      "record": "",
+      "logo": "https://polymarket-upload.s3.us-east-2.amazonaws.com/us-logos/MLS/Team%3DVancouver+Whitecaps.png",
+      "alias": "Caps",
+      "safeName": "Vancouver Whitecaps FC",
+      "colorPrimary": "#00245E",
+      "providerId": 713,
+      "ordering": "away",
+      "longIcon": "https://polymarket-upload.s3.us-east-2.amazonaws.com/us-logos/MLS/Team%3DVancouver+Whitecaps.png",
+      "shortIcon": "https://polymarket-upload.s3.us-east-2.amazonaws.com/us-logos/MLS/Team%3DVancouver+Whitecaps.png",
+      "displayAbbreviation": "VWH",
+      "providerIds": [
+       {
+        "provider": "PROVIDER_SPORTRADAR",
+        "providerId": "sr:competitor:22010"
+       },
+       {
+        "provider": "PROVIDER_SPORTSDATAIO",
+        "providerId": "713"
+       }
+      ],
+      "longIconDark": "https://polymarket-upload.s3.us-east-2.amazonaws.com/us-logos/MLS/Team%3DVancouver+Whitecaps.png",
+      "shortIconDark": "https://polymarket-upload.s3.us-east-2.amazonaws.com/us-logos/MLS/Team%3DVancouver+Whitecaps.png",
+      "color": {
+       "light": "#00245E",
+       "dark": "#00245E"
+      },
+      "imageDisplayType": "IMAGE_DISPLAY_TYPE_LOGO"
+     },
+     "quote": {
+      "value": "0.661",
+      "currency": "USD"
+     },
+     "tradable": true
+    }
+   ],
+   "outcomes": "[\"No\",\"Yes\"]",
+   "outcomePrices": "[\"0.3400\",\"0.661\"]",
+   "ep3Status": "OPEN",
+   "status": "MARKET_STATUS_OPEN",
+   "assetPriceTerms": null,
+   "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_FUTURE",
+   "hidden": false,
+   "tags": [],
+   "title": "Vancouver Whitecaps FC",
+   "subtitle": "10-2-2",
+   "color": "#00245E",
+   "feeCoefficient": 0.11,
+   "bestBidQuote": {
+    "value": "0.3390",
+    "currency": "USD"
+   },
+   "bestAskQuote": {
+    "value": "0.3400",
+    "currency": "USD"
+   },
+   "titleShort": "Vancouver Whitecaps FC",
+   "ep3SyncedAt": "2026-10-29T12:04:57Z",
+   "minimumTradeQty": 1,
+   "comboEnabled": false,
+   "politics": null,
+   "eventSubcategory": "SOCCER",
+   "singlesRfqConfig": {
+    "enabled": true,
+    "midpointDeviation": 0.2,
+    "minOrderValueUsd": 500,
+    "maxQuoteAgeSeconds": 30,
+    "quoteWindows": [
+     {
+      "windowMs": "400"
+     }
+    ],
+    "ruleName": "singles-rfq-half-markets",
+    "version": "singles-half-markets-v3"
+   },
+   "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TEC.pdf"
+  },
+  {
+   "id": "49051",
+   "question": "Spotify Top Global Artist 2026",
+   "slug": "ccrc-sptfy-1-artst-glbl-yr-2026-tayswi",
+   "endDate": "2026-12-17T04:00:00Z",
+   "category": "culture",
+   "startDate": "2026-06-05T22:52:34Z",
+   "description": "If Taylor Swift is ranked the top artist globally on Spotify in 2026, this market will settle to Yes. Outcome verified by Spotify.\n\nThe relevant ranking is the 2026 edition of the Spotify Top Artists Globally ranking released as part of the annual Spotify Wrapped campaign (see past edition: https://newsroom.spotify.com/2025-12-03/wrapped-top-artists-songs-albums-podcasts-audiobooks/). This ranking will be used for resolution even if it is released before the end of calendar year 2026.",
+   "active": true,
+   "marketType": "futures",
+   "closed": false,
+   "createdAt": "2026-06-05T22:59:15Z",
+   "updatedAt": "2026-12-02T04:24:41Z",
+   "archived": false,
+   "orderPriceMinTickSize": 0.01,
+   "gameStartTime": "2026-12-02T17:00:00Z",
+   "manualActivation": false,
+   "sportsMarketType": "futures",
+   "marketSides": [
+    {
+     "id": "98066",
+     "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+     "identifier": "ccrc-sptfy-1-artst-glbl-yr-2026-tayswi",
+     "createdAt": "2026-06-05T22:59:15Z",
+     "updatedAt": "2026-06-05T22:59:15Z",
+     "description": "Yes",
+     "price": "0.0100",
+     "marketId": 49051,
+     "long": true,
+     "quote": {
+      "value": "0.0100",
+      "currency": "USD"
+     },
+     "tradable": true
+    },
+    {
+     "id": "98067",
+     "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+     "identifier": "ccrc-sptfy-1-artst-glbl-yr-2026-tayswi",
+     "createdAt": "2026-06-05T22:59:15Z",
+     "updatedAt": "2026-06-05T22:59:15Z",
+     "description": "No",
+     "marketId": 49051,
+     "long": false,
+     "tradable": true
+    }
+   ],
+   "outcomes": "[\"Yes\",\"No\"]",
+   "outcomePrices": "[\"0.0100\"]",
+   "ep3Status": "OPEN",
+   "status": "MARKET_STATUS_OPEN",
+   "assetPriceTerms": null,
+   "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_FUTURE",
+   "hidden": false,
+   "tags": [],
+   "title": "Taylor Swift",
+   "feeCoefficient": 0.11,
+   "bestAskQuote": {
+    "value": "0.0100",
+    "currency": "USD"
+   },
+   "titleShort": "Taylor Swift",
+   "ep3SyncedAt": "2026-10-29T12:04:57Z",
+   "minimumTradeQty": 1,
+   "comboEnabled": false,
+   "politics": null,
+   "eventSubcategory": "MUSIC",
+   "singlesRfqConfig": {
+    "enabled": true,
+    "midpointDeviation": 0.2,
+    "minOrderValueUsd": 500,
+    "maxQuoteAgeSeconds": 30,
+    "quoteWindows": [
+     {
+      "windowMs": "400"
+     }
+    ],
+    "ruleName": "singles-rfq-half-markets",
+    "version": "singles-half-markets-v3"
+   },
+   "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/CCRC.pdf"
+  },
+  {
+   "id": "54798",
+   "question": "US Confirms That Aliens Exist By",
+   "slug": "usgcc-aliens-12-31-2026",
+   "endDate": "2027-01-15T04:00:00Z",
+   "category": "politics",
+   "startDate": "2026-06-09T00:53:03Z",
+   "description": "If the President of the United States, any member of the Cabinet of the United States, any member of the Joint Chiefs of Staff, or any U.S. federal agency definitively states that extraterrestrial life or technology exists by December 31, 2026, 11:59 PM ET, this market will settle to Yes. Outcome verified by the Executive Branch of the United States Government.\n\nThe Cabinet includes the heads of the 15 executive departments, as well as the Administrator of the EPA, the President's Chief of Staff, the Director of National Intelligence, the Director of the OMB, the Director of the CIA, the United States Trade Representative, the Ambassador to the UN, the Chair of the Council of Economic Advisers, the Administrator of the SBA, and the Director of the OSTP.",
+   "active": true,
+   "marketType": "futures",
+   "closed": false,
+   "createdAt": "2026-06-09T01:00:02Z",
+   "updatedAt": "2026-12-02T04:25:46Z",
+   "archived": false,
+   "orderPriceMinTickSize": 0.01,
+   "gameStartTime": "2026-12-31T17:00:00Z",
+   "manualActivation": false,
+   "sportsMarketType": "futures",
+   "marketSides": [
+    {
+     "id": "109560",
+     "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+     "identifier": "usgcc-aliens-12-31-2026",
+     "createdAt": "2026-06-09T01:00:02Z",
+     "updatedAt": "2026-06-09T01:00:02Z",
+     "description": "Yes",
+     "price": "0.0200",
+     "marketId": 54798,
+     "long": true,
+     "quote": {
+      "value": "0.0200",
+      "currency": "USD"
+     },
+     "tradable": true
+    },
+    {
+     "id": "109561",
+     "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+     "identifier": "usgcc-aliens-12-31-2026",
+     "createdAt": "2026-06-09T01:00:02Z",
+     "updatedAt": "2026-06-09T01:00:02Z",
+     "description": "No",
+     "price": "0.99",
+     "marketId": 54798,
+     "long": false,
+     "quote": {
+      "value": "0.99",
+      "currency": "USD"
+     },
+     "tradable": true
+    }
+   ],
+   "outcomes": "[\"No\",\"Yes\"]",
+   "outcomePrices": "[\"0.0200\",\"0.99\"]",
+   "ep3Status": "OPEN",
+   "status": "MARKET_STATUS_OPEN",
+   "assetPriceTerms": null,
+   "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_FUTURE",
+   "hidden": false,
+   "tags": [],
+   "title": "December 31, 2026",
+   "feeCoefficient": 0.11,
+   "sortOrder": 2,
+   "bestBidQuote": {
+    "value": "0.0100",
+    "currency": "USD"
+   },
+   "bestAskQuote": {
+    "value": "0.0200",
+    "currency": "USD"
+   },
+   "titleShort": "December 31, 2026",
+   "ep3SyncedAt": "2026-10-29T12:04:56Z",
+   "minimumTradeQty": 1,
+   "comboEnabled": false,
+   "politics": null,
+   "eventSubcategory": "USFEDGOV",
+   "singlesRfqConfig": {
+    "enabled": true,
+    "midpointDeviation": 0.2,
+    "minOrderValueUsd": 500,
+    "maxQuoteAgeSeconds": 30,
+    "quoteWindows": [
+     {
+      "windowMs": "400"
+     }
+    ],
+    "ruleName": "singles-rfq-half-markets",
+    "version": "singles-half-markets-v3"
+   },
+   "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/USGCC.pdf"
+  },
+  {
+   "id": "65552",
+   "question": "Which Companies Will Confirm an IPO in 2026",
+   "slug": "ipcc-2026ipos-revolut",
+   "endDate": "2027-01-15T04:00:00Z",
+   "category": "finance",
+   "startDate": "2026-06-11T02:29:12Z",
+   "image": "https://polymarket-upload.s3.us-east-2.amazonaws.com/revolut-3e63f164ab.png",
+   "description": "If Revolut confirms an IPO by December 31, 2026, 11:59 PM ET, this market will settle to Yes. Outcome verified by Revolut, the relevant IPO regulatory authority, and the IPOs primary listing exchange.\n\nAn IPO is confirmed when i) the SEC declares the specified companys Form S-1 or equivalent registration statement effective, or an equivalent filing with an alternative recognized national securities regulator is approved and made public ii) the IPO is priced (e.g., through a final pricing press release or submission of SEC Form 424B4) or iii) a public securities exchange assigns the specified company a ticker symbol and announces that the company has been approved for initial listing pursuant to an IPO. The occurrence of any of these events qualifies, regardless of when the specified companys equity shares begin public trading.",
+   "active": true,
+   "marketType": "futures",
+   "closed": false,
+   "createdAt": "2026-06-11T02:29:12Z",
+   "updatedAt": "2026-12-01T22:25:35Z",
+   "archived": false,
+   "orderPriceMinTickSize": 0.01,
+   "gameStartTime": "2027-01-01T04:59:00Z",
+   "manualActivation": false,
+   "sportsMarketType": "futures",
+   "marketSides": [
+    {
+     "id": "131068",
+     "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+     "identifier": "ipcc-2026ipos-revolut",
+     "createdAt": "2026-06-11T02:29:12Z",
+     "updatedAt": "2026-06-11T02:29:12Z",
+     "description": "Yes",
+     "price": "0.0200",
+     "marketId": 65552,
+     "long": true,
+     "quote": {
+      "value": "0.0200",
+      "currency": "USD"
+     },
+     "tradable": true
+    },
+    {
+     "id": "131069",
+     "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+     "identifier": "ipcc-2026ipos-revolut",
+     "createdAt": "2026-06-11T02:29:12Z",
+     "updatedAt": "2026-06-11T02:29:12Z",
+     "description": "No",
+     "price": "0.99",
+     "marketId": 65552,
+     "long": false,
+     "quote": {
+      "value": "0.99",
+      "currency": "USD"
+     },
+     "tradable": true
+    }
+   ],
+   "outcomes": "[\"No\",\"Yes\"]",
+   "outcomePrices": "[\"0.0200\",\"0.99\"]",
+   "ep3Status": "OPEN",
+   "status": "MARKET_STATUS_OPEN",
+   "assetPriceTerms": null,
+   "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_FUTURE",
+   "hidden": false,
+   "tags": [],
+   "title": "Revolut",
+   "feeCoefficient": 0.11,
+   "bestBidQuote": {
+    "value": "0.0100",
+    "currency": "USD"
+   },
+   "bestAskQuote": {
+    "value": "0.0200",
+    "currency": "USD"
+   },
+   "titleShort": "Revolut",
+   "ep3SyncedAt": "2026-10-29T12:04:57Z",
+   "minimumTradeQty": 1,
+   "comboEnabled": false,
+   "politics": null,
+   "eventSubcategory": "IPO",
+   "singlesRfqConfig": {
+    "enabled": true,
+    "midpointDeviation": 0.2,
+    "minOrderValueUsd": 500,
+    "maxQuoteAgeSeconds": 30,
+    "quoteWindows": [
+     {
+      "windowMs": "400"
+     }
+    ],
+    "ruleName": "singles-rfq-half-markets",
+    "version": "singles-half-markets-v3"
+   },
+   "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/IPCC.pdf"
+  }
+ ]
+}

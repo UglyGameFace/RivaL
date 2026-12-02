@@ -98,6 +98,7 @@ from parlay_bot.perpetuals.options_surface import OptionsSurfaceRecorder
 from parlay_bot.perpetuals.paper_ledger import PaperLedger
 from parlay_bot.perpetuals.phemex_history_recovery import PhemexHistoryRecovery
 from parlay_bot.perpetuals.pmus_calls import PmusCalls
+from parlay_bot.perpetuals.pmus_catalog import PmusCatalogRecorder
 from parlay_bot.perpetuals.pmus_gate import PmusGate
 from parlay_bot.perpetuals.pmus_outcomes import PmusOutcomeSettler
 from parlay_bot.perpetuals.pmus_target_calls import PmusTargetCalls
@@ -799,6 +800,14 @@ class RivalDiscordClient(discord.Client):
         self.pmus_target_outcomes = PmusTargetOutcomeSettler(self.store)
         self.pmus_target_gate = PmusTargetGate(self.store)
         self._pmus_targets_collection_task: asyncio.Task[None] | None = None
+        # Polymarket US full-catalog recorder (record-only warehouse,
+        # 2026-12-01): hourly listing sweeps snapshot every open
+        # market the lanes above do not already cover, tiered by
+        # time to end, plus venue-published outcome read-back. No
+        # calls, no issuance, no grading, no gate, no Discord output.
+        # Driven inside the catalog collection loop below.
+        self.pmus_catalog = PmusCatalogRecorder(self.store)
+        self._pmus_catalog_collection_task: asyncio.Task[None] | None = None
         self.kalshi_forward = KalshiForwardResearch(self.store)
         self.kalshi_browser = KalshiCryptoBrowser(forward=self.kalshi_forward)
         # Owner-triggered personal-only reference; never feed to AI,
@@ -1893,6 +1902,17 @@ class RivalDiscordClient(discord.Client):
                 "RivaL Polymarket US price-targets shadow collection "
                 "started (public-API snapshots + Deribit surface; "
                 "silent)"
+            )
+        if self.settings.rival_pmus_catalog_enabled \
+                and self._pmus_catalog_collection_task is None:
+            self._pmus_catalog_collection_task = self._spawn_worker(
+                self._pmus_catalog_collection_loop(),
+                name="rival-pmus-catalog-collection",
+            )
+            _LOG.info(
+                "RivaL Polymarket US full-catalog recorder started "
+                "(hourly listing sweeps, tiered snapshots, record "
+                "only; silent)"
             )
         if (self.current_collector is not None or self.oddspapi_collector is not None or self.the_odds_api_collector is not None) and self._sports_task is None:
             self._sports_task = self._spawn_worker(
@@ -3114,6 +3134,43 @@ class RivalDiscordClient(discord.Client):
                             "RivaL PMUS targets outcome cycle failed")
                 await asyncio.sleep(
                     self.settings.rival_pmus_targets_collection_seconds)
+
+    async def _pmus_catalog_collection_loop(self) -> None:
+        """Record-only warehouse for the rest of Polymarket US.
+
+        Every iteration sweeps the venue's full open-catalog listing
+        (pages of 500, paced) and snapshots the side prices of every
+        market the live PMUS lanes do not already cover -- politics,
+        macro, culture, tech, geopolitics, sports games and futures
+        -- on a cadence tiered by time to that market's end (1h /
+        6h / 24h / 48h), then reads back venue-published outcomes
+        for recorded markets past their end date (bounded per
+        cycle). Projected accrual ~80k rows/day (~10 MB/day) at the
+        catalog measured 2026-12-01 (60,894 open markets); snapshot
+        rows keep 35 days via retention. Record only and silent:
+        no calls, no issuance, no grading, no gate; every step is
+        failure-isolated so a warehouse failure can never touch the
+        bot's other work.
+        """
+        await self.wait_until_ready()
+        await asyncio.to_thread(self.pmus_catalog.initialize)
+        async with httpx.AsyncClient(
+                timeout=httpx.Timeout(60.0)) as client:
+            while not self.is_closed():
+                now = datetime.now(UTC)
+                try:
+                    receipt = await self.pmus_catalog.capture(
+                        client, now=now)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - collection only
+                    _LOG.exception(
+                        "RivaL PMUS catalog collection cycle failed")
+                else:
+                    _LOG.info(
+                        "RivaL PMUS catalog cycle receipt=%s", receipt)
+                await asyncio.sleep(
+                    self.settings.rival_pmus_catalog_collection_seconds)
 
     async def _convergence_quote_loop(self) -> None:
         """Read-only executable book snapshots for the PM-lag re-measurement.

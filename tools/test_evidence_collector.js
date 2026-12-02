@@ -578,7 +578,10 @@ async function main(){
    dispatch_type:'evidence-receipt-keepalive',run_id:'123456789',
    run_attempt:2,attempted_at:new Date().toISOString(),coalesced:false},
   host:{...payload.host,forecast_issued:96,forecast_settled:103,
-   learning_settled:999},
+   learning_settled:999,
+   cycle_diagnostics:{...payload.host.cycle_diagnostics,
+    latest_settled_forecasts:103,latest_settled_graded:88,
+    latest_settled_no_trade:15}},
   training:{version:2,source:'github_actions_archive_model_training',
    workflow:'archive-model-training.yml',
    verified_at:'2026-12-01T18:34:00Z',captured_at:now,
@@ -586,6 +589,10 @@ async function main(){
  assert.equal((await cx.worker.fetch(make(valid,ws1Payload),env)).status,202);
  const ws1Receipt=JSON.parse(records.get('latest'));
  assert.equal(ws1Receipt.host.forecast_settled,103);
+ assert.equal(ws1Receipt.host.cycle_diagnostics.latest_settled_forecasts,103,
+  'the cycle diagnostics block carries its settled total through the receiver');
+ assert.equal(ws1Receipt.host.cycle_diagnostics.latest_settled_graded,88);
+ assert.equal(ws1Receipt.host.cycle_diagnostics.latest_settled_no_trade,15);
  assert.equal(ws1Receipt.host.learning_settled,999,
   'learning_settled keeps its own meaning beside the headline pair');
  assert.equal(ws1Receipt.collection.dispatch_type,'evidence-receipt-keepalive');

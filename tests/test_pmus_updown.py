@@ -11,6 +11,7 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 
+import httpx
 import pytest
 
 from parlay_bot.config import Settings
@@ -214,8 +215,6 @@ def test_record_underlyings_sources(tmp_path):
 # trips the gateway's 429 partway through each cycle and the fixed
 # series order starves the tail. The fake transport below 429s BBO
 # calls after a per-cycle budget, like the venue did in production.
-
-import httpx  # noqa: E402
 
 _INDEX = {"BTC": "BRTI", "ETH": "ETHUSD_RTI", "SOL": "SOLUSD_RTI",
           "XRP": "XRPUSD_RTI"}

@@ -183,7 +183,7 @@ def _parse_window(value) -> datetime | None:
     if not isinstance(value, str) or not value:
         return None
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(value)
     except ValueError:
         return None
     return parsed if parsed.utcoffset() is not None else None
@@ -616,7 +616,7 @@ CREATE TABLE IF NOT EXISTS rival_pmus_underlying_snapshots (
             discovered = await self._search(client, spec, state=state)
         except asyncio.CancelledError:
             raise
-        except Exception as exc:  # noqa: BLE001 - series stays local
+        except Exception as exc:
             if _is_rate_limited(exc):
                 await self._note_rate_limited(state, exc)
                 receipt["throttled"] = True
@@ -791,12 +791,12 @@ __all__ = [
     "PMUS_BBO_NEAR_WINDOW_SECONDS",
     "PMUS_MAX_429_BACKOFF_SECONDS",
     "PMUS_REQUEST_DELAY_SECONDS",
-    "bbo_priority",
     "ROUNDING_DP",
     "SERIES_SPECS",
     "UNDERLYING_ASSETS",
     "PmusSeriesSpec",
     "PmusUpDownRecorder",
+    "bbo_priority",
     "discover_markets",
     "horizon_of",
     "market_row",

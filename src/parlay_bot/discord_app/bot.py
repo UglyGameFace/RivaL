@@ -3408,7 +3408,7 @@ class RivalDiscordClient(discord.Client):
                         supervised = window_start
                         continue
 
-                    async def fetch_spot():
+                    async def fetch_spot(window_start=window_start):
                         start_iso = datetime.fromtimestamp(
                             window_start, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
                         end_iso = datetime.fromtimestamp(
@@ -3425,14 +3425,15 @@ class RivalDiscordClient(discord.Client):
                             raise RuntimeError("Coinbase returned no candles")
                         return data
 
-                    async def fetch_book(token_id):
+                    async def fetch_book(token_id,
+                                         _condition_id=notice.condition_id):
                         res = await http.get(
                             f"{_CLOB}/book", params={"token_id": token_id})
                         res.raise_for_status()
                         book = res.json()
                         if (not isinstance(book, dict)
                                 or book.get("asset_id") != token_id
-                                or book.get("market") != notice.condition_id):
+                                or book.get("market") != _condition_id):
                             raise RuntimeError("book identity")
                         mid_res = await http.get(
                             f"{_CLOB}/midpoint",

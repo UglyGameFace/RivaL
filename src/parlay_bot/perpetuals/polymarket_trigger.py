@@ -36,8 +36,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
-import math
 import threading
 import time
 from datetime import UTC, datetime
@@ -443,7 +441,8 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                     other_ask = book_snapshot(
                         other_book, _other_mid, now_epoch=now)["best_ask"]
                 except Exception:  # noqa: BLE001 - context only, as the Desk
-                    pass
+                    log("other-side book unavailable at fire; baseline "
+                        "ask for that side stays unknown")
                 up_ask = poll["best_ask"] if direction == "Up" else other_ask
                 down_ask = other_ask if direction == "Up" \
                     else poll["best_ask"]

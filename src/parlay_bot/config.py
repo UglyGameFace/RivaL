@@ -118,6 +118,18 @@ class Settings(BaseSettings):
     # keep 35 days via retention.AGED_TABLES.
     rival_pmus_lane_enabled: bool = Field(default=True)
     rival_pmus_collection_seconds: int = Field(default=30, ge=15, le=3600)
+    # Polymarket US full-catalog recorder (record-only, 2026-12-01):
+    # hourly listing sweeps snapshot the price history of every open
+    # market the live PMUS lanes do NOT already cover (politics,
+    # macro, culture, tech, geopolitics, sports games + futures),
+    # tiered by time to end (1h / 6h / 24h / 48h) at a projected
+    # ~80k rows/day (~10 MB/day, inside the owner's 50 MB/day cap),
+    # plus venue-published outcome read-back once markets close.
+    # No calls, no issuance, no grading, no gate, no Discord output.
+    # Snapshots keep 35 days via retention.AGED_TABLES.
+    rival_pmus_catalog_enabled: bool = Field(default=True)
+    rival_pmus_catalog_collection_seconds: int = Field(
+        default=3600, ge=900, le=86400)
     # Slice 2: baseline issuance (pmus-baseline-v1) + venue-published
     # grading + the evaluation-only PMUS gate, driven inside the PMUS
     # collection loop. Issuance is shadow-recorded: calls are graded

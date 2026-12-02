@@ -6,6 +6,7 @@ import os
 import sys
 import unittest
 from pathlib import Path
+from typing import ClassVar
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -1446,7 +1447,7 @@ class HeadlinePairTests(unittest.TestCase):
     """A1: the headline issued/settled pair comes from ONE row of the
     forward-cycle diagnostics table, never from two workers' records."""
 
-    _DIAG = {
+    _DIAG: ClassVar[dict] = {
         "status": "recorded", "cycles_24h": 288,
         "mean_selected_streams_24h": 33.6,
         "mean_target_expired_24h": 0.5,

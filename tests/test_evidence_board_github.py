@@ -5,6 +5,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from typing import ClassVar
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -91,7 +92,7 @@ class TrainingSnapshotTests(unittest.TestCase):
     """A5: the training snapshot is the archive training workflow's own
     newest completed run — a living feed replacing the frozen seed."""
 
-    _RUN = {
+    _RUN: ClassVar[dict] = {
         "id": 46769850756, "name": "RivaL archive model weekly training",
         "event": "workflow_dispatch", "status": "completed",
         "conclusion": "success", "head_sha": "a" * 40,
@@ -118,8 +119,8 @@ class TrainingSnapshotTests(unittest.TestCase):
     def test_missing_runs_raise_instead_of_fabricating(self) -> None:
         from evidence_board_github import read_training_snapshot
         with patch("evidence_board_github._github_json",
-                   return_value={"workflow_runs": []}):
-            with self.assertRaises(ValueError):
-                read_training_snapshot("short-lived-token")
+                   return_value={"workflow_runs": []}), \
+                self.assertRaises(ValueError):
+            read_training_snapshot("short-lived-token")
         with self.assertRaises(ValueError):
             read_training_snapshot("")

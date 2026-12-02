@@ -668,16 +668,25 @@ assert.doesNotMatch(freshSignals,/XMarket/,'Signals must not render the removed 
 assert.doesNotMatch(staleSignals,/Incumbent/);
 assert.doesNotMatch(staleSignals,/XMarket/);
 
-// Restyle 2026-12-02: one freshness rule for every status label — the live
-// strip's 12-minute data-age bar — and the main-site skin values.
+// Freshness rule for every status label, aligned to the in-bot
+// publisher's measured ~660 s cadence: fresh under 25 min (two missed
+// cycles), DELAYED on Signals from 15 min, STALE past 25 min. The old
+// 12-minute bar sat inside the healthy cadence envelope and labelled a
+// working feed stale at the tail of every cycle.
 cx.state.evidence.captured_at=new Date(Date.now()-15*60000).toISOString();
-assert.equal(cx.snapshotFresh(),false,'A 15-minute-old snapshot is not fresh under the 12-minute rule');
-assert.match(cx.opsSourceBanner(),/Saved snapshot is stale/,'The banner must call a 15-minute-old snapshot stale, never recent or current');
+assert.equal(cx.snapshotFresh(),true,'A 15-minute-old snapshot is fresh under the 25-minute rule');
+assert.match(cx.opsSourceBanner(),/Saved snapshot is current/,'The banner must call a 15-minute-old snapshot current');
+assert.match(cx.opsSignals(),/DELAYED/,'A 15-minute-old snapshot renders DELAYED on Signals');
+assert.doesNotMatch(cx.opsSignals(),/STALE/,'A 15-minute-old snapshot must not render STALE');
+cx.state.evidence.captured_at=new Date(Date.now()-26*60000).toISOString();
+assert.equal(cx.snapshotFresh(),false,'A 26-minute-old snapshot is not fresh under the 25-minute rule');
+assert.match(cx.opsSourceBanner(),/Saved snapshot is stale/,'The banner must call a 26-minute-old snapshot stale, never recent or current');
 assert.match(cx.opsSourceBanner(),/still updates live from the bot/,'The stale banner must name the live strip as the part that still updates');
-assert.match(cx.opsSignals(),/STALE/,'A 15-minute-old snapshot renders the Signals STALE strip under the unified rule');
+assert.match(cx.opsSignals(),/STALE/,'A 26-minute-old snapshot renders the Signals STALE strip under the unified rule');
 cx.state.evidence.captured_at=new Date(Date.now()-11*60000).toISOString();
-assert.equal(cx.snapshotFresh(),true,'An 11-minute-old verified snapshot is still inside the 12-minute bar');
-assert.match(cx.opsSignals(),/DELAYED/,'An 11-minute-old snapshot renders DELAYED on Signals, not STALE');
+assert.equal(cx.snapshotFresh(),true,'An 11-minute-old verified snapshot is inside the 25-minute bar');
+assert.doesNotMatch(cx.opsSignals(),/DELAYED/,'An 11-minute-old snapshot is a normal cadence tail: no DELAYED strip');
+assert.doesNotMatch(cx.opsSignals(),/STALE/,'An 11-minute-old snapshot must not render STALE');
 cx.state.evidence.captured_at=new Date(Date.now()-5*60000).toISOString();
 assert.equal(cx.snapshotFresh(),true,'A 5-minute-old verified snapshot is fresh');
 assert.match(cx.opsSourceBanner(),/Saved snapshot is current/,'A fresh snapshot banner says current');

@@ -144,6 +144,26 @@ class Settings(BaseSettings):
     # market price frozen at issuance and the gate's verdict has no
     # promotion effect anywhere.
     rival_pmus_weather_issuance_enabled: bool = Field(default=True)
+    # Polymarket US crypto price-targets lane, slice 5 wiring
+    # (2026-12-01): the target modules (recorder / baseline calls /
+    # outcome settler / evaluation-only gate) shipped unwired in the
+    # slice-5 build PR; this flag spawns their one worker loop in
+    # the bot. Public unauthenticated reads only (gateway + Deribit)
+    # -- no credentials exist for this lane. The cadence defaults to
+    # 3600 s (bounds 300-86400), hourly like the Deribit options
+    # surface cadence the baseline calibrates from; the loop also
+    # paces its per-series / per-asset captures (see the loop's
+    # docstring). Snapshots keep 35 days via retention.AGED_TABLES
+    # (registered with the recorder).
+    rival_pmus_targets_enabled: bool = Field(default=True)
+    rival_pmus_targets_collection_seconds: int = Field(
+        default=3600, ge=300, le=86400)
+    # Target baseline issuance (pmus-target-baseline-v1) + venue-
+    # published grading, driven inside the targets collection loop.
+    # Issuance is shadow-recorded: calls are graded against the
+    # market price frozen at issuance and the gate's verdict has no
+    # promotion effect anywhere.
+    rival_pmus_targets_issuance_enabled: bool = Field(default=True)
     # Self-learning challenger (stock-learner-v1, 2026-12-01): shadow
     # issuance alongside the baseline plus online updates from the
     # baseline's venue grades. Shadow only -- no live behavior, panel

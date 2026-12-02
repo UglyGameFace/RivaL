@@ -75,8 +75,13 @@ SPAN_END = date(2026, 11, 30)
 MONTHS = ("2026-05", "2026-06", "2026-07", "2026-08",
           "2026-09", "2026-10", "2026-11")
 STEP = timedelta(minutes=5)
-OI_UNIT_TOLERANCE = 0.02  # sampled value/price vs sum_open_interest agreement
-OI_UNIT_SAMPLE_EVERY = 48  # ~4h cadence plus first/last row of each file
+OI_UNIT_TOLERANCE = 0.05  # MEDIAN value/price vs sum_open_interest agreement
+# Per-row agreement is noisy: Binance snapshots sum_open_interest_value at
+# a slightly different instant than the 5m bar close, so single rows can
+# disagree by several percent in fast moves (measured XRPUSDT 2026-08-22:
+# median 0.34%, p99 2.8%, max 7.6%). A wrong UNIT disagrees systematically
+# -- by ~the price (quote-denominated) or exactly 2x (both-sides sum) --
+# so the median over the whole file is the fail-closed statistic.
 
 
 def month_days(month: str) -> list[date]:
@@ -174,28 +179,24 @@ def verify_oi_units(metrics: dict[datetime, tuple[float, float]],
     reproduce sum_open_interest within tolerance. A quote-denominated or
     doubled series disagrees by orders of magnitude / a factor of two.
     """
-    stamps = sorted(metrics)
-    sample = stamps[::OI_UNIT_SAMPLE_EVERY]
-    if stamps[-1] not in sample:
-        sample.append(stamps[-1])
-    checked = 0
-    worst = 0.0
-    for when in sample:
+    errors = []
+    for when in sorted(metrics):
         oi, value = metrics[when]
         price = mark_closes.get(when - STEP)
         if price is None or oi <= 0:
             continue
-        rel = abs(value / price - oi) / oi
-        worst = max(worst, rel)
-        checked += 1
-        if rel > OI_UNIT_TOLERANCE:
-            raise HistoryImportError(
-                f"OI unit check failed for {asset} {day}: value/price disagrees "
-                f"with sum_open_interest by {rel:.3f} at {when.isoformat()}")
-    if checked == 0:
+        errors.append(abs(value / price - oi) / oi)
+    if not errors:
         raise HistoryImportError(f"OI unit check had no samples for {asset} {day}")
-    return {"asset": asset, "day": day.isoformat(), "samples_checked": checked,
-            "worst_relative_error": round(worst, 6),
+    errors.sort()
+    median = errors[len(errors) // 2]
+    if median > OI_UNIT_TOLERANCE:
+        raise HistoryImportError(
+            f"OI unit check failed for {asset} {day}: median value/price "
+            f"disagreement with sum_open_interest is {median:.3f}")
+    return {"asset": asset, "day": day.isoformat(), "samples_checked": len(errors),
+            "median_relative_error": round(median, 6),
+            "p99_relative_error": round(errors[int(len(errors) * 0.99)], 6),
             "unit": "base", "tolerance": OI_UNIT_TOLERANCE}
 
 
@@ -254,6 +255,42 @@ def build_rows(*, asset: str, month: str,
     return rows, stats
 
 
+async def existing_backfill_days(drive) -> set[str]:
+    """UTC days whose records file is already landed in the history folder.
+
+    Day files are append-only (a saved day is never rewritten -- the
+    stored gzip bytes carry their original run's header, so regenerating
+    a landed day can never match its batch checksum). Re-runs skip
+    landed days and convert only the missing ones.
+    """
+    await drive._verify_folder_boundary()
+    folder = drive.folders.history
+    prefix = f"rival-records__{TABLE}__"
+    q = (f"'{drive._escape_query(folder)}' in parents and trashed = false "
+         f"and name contains '{drive._escape_query(prefix)}'")
+    days: set[str] = set()
+    page = None
+    for _ in range(12):
+        params = {"q": q, "spaces": "drive", "pageSize": 1000,
+                  "fields": "nextPageToken,files(name,parents,trashed)"}
+        if page:
+            params["pageToken"] = page
+        response = await drive._client.get(
+            f"{drive.DRIVE_URL}/files", params=params,
+            headers=await drive._headers())
+        if response.status_code != 200:
+            raise HistoryImportError("backfill day inventory unavailable")
+        doc = response.json()
+        for f in doc.get("files") or ():
+            name = str(f.get("name") or "")
+            if name.startswith(prefix) and name.endswith(".ndjson.gz"):
+                days.add(name[len(prefix):-len(".ndjson.gz")])
+        page = doc.get("nextPageToken")
+        if page is None:
+            return days
+    raise HistoryImportError("backfill day inventory exceeded bounded pages")
+
+
 async def _fetch_monthly(client: httpx.AsyncClient, asset: str, family: str,
                          month: str) -> tuple[bytes, str]:
     """One checksum-verified monthly original. Returns (zip bytes, sha256)."""
@@ -277,6 +314,7 @@ async def collect(*, drive, client: httpx.AsyncClient, out_dir: Path,
     # archived; conversion downloads are checksum-verified against the
     # provider either way, so bytes are identical to the archived ones.
     already = await aux.existing(drive)
+    landed_days = await existing_backfill_days(drive)
     manifest: dict = {
         "schema_version": "rival-binance-context-backfill-v1",
         "venue": "binance", "source": SOURCE, "table": TABLE,
@@ -284,14 +322,18 @@ async def collect(*, drive, client: httpx.AsyncClient, out_dir: Path,
         "created_at": clock.isoformat(),
         "oi_unit_note": (
             "sum_open_interest verified as BASE units per metrics file: "
-            "sampled sum_open_interest_value / mark close reproduces "
-            f"sum_open_interest within {OI_UNIT_TOLERANCE:.0%} "
-            "(see per-day oi_unit_checks in the asset-month stats)"),
+            "the MEDIAN of sum_open_interest_value / mark close vs "
+            f"sum_open_interest over every row agrees within "
+            f"{OI_UNIT_TOLERANCE:.0%} (per-row snapshot noise reaches "
+            "several percent in fast moves; a wrong unit disagrees "
+            "systematically by ~price or exactly 2x -- see per-day "
+            "oi_unit_checks in the asset-month stats)"),
         "funding_interval_hours": {},
         "source_original_sha256": {},
         "monthly_originals_already_in_drive": [],
         "per_day": {}, "day_files": {}, "asset_months": [],
         "metrics_originals_preserved": 0,
+        "days_already_landed": sorted(landed_days),
     }
     for asset in ASSETS:
         for family in ("mark", "index", "funding"):
@@ -332,11 +374,14 @@ async def collect(*, drive, client: httpx.AsyncClient, out_dir: Path,
                     manifest["source_original_sha256"][
                         f"metrics/{asset}USDT-{day.isoformat()}"] = meta["zip_sha256"]
                     # Preserve the original in Drive (binance-metrics
-                    # pattern) before converting from it.
-                    await metrics_mod.publish_day(
-                        drive, root=out_dir / "metrics-originals", asset=asset,
-                        day=day, raw=raw, checksum=checksum_raw, meta=meta)
-                    manifest["metrics_originals_preserved"] += 1
+                    # pattern) before converting from it. Days already
+                    # landed were preserved by the run that landed them.
+                    if day.isoformat() not in landed_days:
+                        await metrics_mod.publish_day(
+                            drive, root=out_dir / "metrics-originals",
+                            asset=asset, day=day, raw=raw,
+                            checksum=checksum_raw, meta=meta)
+                        manifest["metrics_originals_preserved"] += 1
                     csv_name = f"{asset}USDT-metrics-{day.isoformat()}.csv"
                     metrics_by_day[day] = parse_metrics(
                         _zip_csv(raw, expected_name=csv_name), asset=asset, day=day)
@@ -353,11 +398,19 @@ async def collect(*, drive, client: httpx.AsyncClient, out_dir: Path,
             # Land the month's day files only once ALL assets are in, so
             # each day file holds every asset's rows for that UTC day.
             for day_iso, day_rows in sorted(by_day.items()):
+                if day_iso in landed_days:
+                    manifest["per_day"][day_iso] = {
+                        "rows": len(day_rows), "sha256": None,
+                        "already_landed": True}
+                    continue
                 day_rows.sort(key=lambda r: (r["observed_at"], r["contract"]))
                 path = out_dir / f"rival-records__{TABLE}__{day_iso}.ndjson.gz"
-                with gzip.open(path, "wt", encoding="utf-8") as handle:
-                    for row in day_rows:
-                        handle.write(json.dumps(row, sort_keys=True) + "\n")
+                # Deterministic gzip (mtime=0): a re-run must reproduce the
+                # stored day file byte-for-byte, or ensure_history_file's
+                # batch check rejects it as a checksum mismatch.
+                text = "".join(json.dumps(row, sort_keys=True) + "\n"
+                               for row in day_rows)
+                path.write_bytes(gzip.compress(text.encode(), mtime=0))
                 artifact = _artifact(path, len(day_rows))
                 stored = await drive.ensure_history_file(
                     artifact=artifact,

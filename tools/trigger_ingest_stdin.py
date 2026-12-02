@@ -7,6 +7,13 @@ through the same receiver core the HTTP endpoint uses
 per-record results as JSON on stdout. This is the delivery path
 while the bot host has no public inbound route; the records, the
 signatures, and the exactly-once dedupe are identical either way.
+
+After a batch lands, the receiver also records as-of learner reads
+(slice S5b) for any trigger call still missing one — watcher fires
+carry no fire-moment read, so theirs is provenance ``ingest_asof``,
+computed only from data recorded at or before the fire. The counts
+ride along in the output JSON under ``asof_reads``; a failure there
+never fails the ingest itself.
 """
 
 from __future__ import annotations
@@ -27,6 +34,9 @@ from parlay_bot.perpetuals.polymarket_trigger_ingest import (
     apply_signed_records,
     summarize,
 )
+from parlay_bot.perpetuals.polymarket_trigger_measurement import (
+    TriggerLearnerMeasurement,
+)
 
 
 def main() -> int:
@@ -38,8 +48,16 @@ def main() -> int:
     challenger = PolymarketTriggerChallenger(build_hot_store(Settings()))
     challenger.initialize()
     results = apply_signed_records(lines, challenger, secret=secret)
+    asof_reads = None
+    try:
+        measurement = TriggerLearnerMeasurement(challenger.store)
+        measurement.initialize()
+        asof_reads = measurement.record_missing_reads()
+    except Exception as exc:  # noqa: BLE001 - reads never fail ingest
+        asof_reads = {"error": f"{type(exc).__name__}:{exc}"}
     print(json.dumps({"results": results,
-                      "counts": summarize(results)}))
+                      "counts": summarize(results),
+                      "asof_reads": asof_reads}))
     return 0
 
 

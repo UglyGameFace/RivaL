@@ -127,6 +127,69 @@ def _estate_features(candle_rows, context_rows, *, now: datetime, window_start: 
     )
 
 
+def perp_context_features_asof(store, asset: str, *, as_of: datetime) -> tuple[float, ...]:
+    """The 7 estate features as of a past moment, proven from the rows.
+
+    Same aggregation as :func:`perp_context_features` (both delegate
+    to ``_estate_features``), but the rows are fetched in the exact
+    event band the aggregation reads and then held to the strongest
+    bar each table supports:
+
+    * candles — event bar ``closed_at <= as_of`` AND recording bar
+      ``first_observed_at <= as_of``. Candle rows are immutable once
+      inserted (a conflicting later bar is skipped, never written
+      over), so a bar that only reached the store after the moment —
+      an archive backfill of an old bar — is excluded even though its
+      close predates the moment. The live path cannot apply this bar:
+      its recency fetch reads the rows as they stand now.
+    * contexts — event bar ``observed_at <= as_of`` only. The table
+      carries no separate recording stamp; ``observed_at`` is the
+      collector's own batch clock (validated equal to the batch time
+      at ingest) and rows are never rewritten (ON CONFLICT DO
+      NOTHING), so the event time is the recording time the store
+      can prove.
+
+    Returns zeros when the estate has no qualifying rows, exactly
+    like the live path. Raises on a naive clock: an as-of claim with
+    an ambiguous clock is not a claim worth recording."""
+    checked = _aware(as_of)
+    if checked is None:
+        raise ValueError("as-of clock must be timezone-aware")
+    window_start = checked - timedelta(minutes=30)
+    try:
+        with store.connect() as conn:
+            candle_rows = conn.execute(
+                """SELECT venue,open_price,close_price,closed_at,
+                          first_observed_at
+                   FROM perp_market_candles
+                   WHERE interval_minutes=5 AND contract LIKE ?
+                     AND closed_at>=? AND closed_at<=?
+                   ORDER BY closed_at DESC LIMIT 1200""",
+                (f"{asset}%", window_start.isoformat(),
+                 checked.isoformat()),
+            ).fetchall()
+            context_rows = conn.execute(
+                """SELECT venue,mark_price,oracle_price,funding_rate,
+                          open_interest_base,observed_at
+                   FROM perp_market_contexts
+                   WHERE contract LIKE ?
+                     AND observed_at>=? AND observed_at<=?
+                   ORDER BY observed_at DESC LIMIT 1200""",
+                (f"{asset}%", window_start.isoformat(),
+                 checked.isoformat()),
+            ).fetchall()
+    except Exception:  # noqa: BLE001 - estate tables may not exist yet in this store: absence = zeros
+        return (0., 0., 0., 0., 0., 0., 0.)
+    candles = []
+    for row in candle_rows:
+        first_seen = _aware(row["first_observed_at"])
+        if first_seen is None or first_seen > checked:
+            continue  # recorded after the moment: not knowable then
+        candles.append(row)
+    return _estate_features(candles, context_rows, now=checked,
+                            window_start=window_start)
+
+
 def full_context_features(store, notice, reference: OracleReference, *, now: datetime) -> tuple[float, ...]:
     """20 features: oracle_features (book 10 + oracle 3) + perp estate 7."""
     return (*oracle_features(notice, reference, now=now),

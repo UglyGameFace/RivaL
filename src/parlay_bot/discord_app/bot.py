@@ -3489,6 +3489,9 @@ class RivalDiscordClient(discord.Client):
             self._spawn_worker(
                 self._composed_sweep_loop(composed),
                 name="composed-engine-sweep")
+        self._spawn_worker(
+            self._trigger_read_sweep_loop(measurement),
+            name="trigger-read-sweep")
         _LOG.info(
             "RivaL trigger challenger live (shadow) variants=%s scopes=%d: %s",
             [variant.model for variant in _trigger.VARIANTS],
@@ -3497,6 +3500,22 @@ class RivalDiscordClient(discord.Client):
         # on the bot host. It binds only when the shared secret is
         # configured; a bind failure never blocks the trigger loop.
         ingest_secret = os.environ.get("RIVAL_WATCHER_INGEST_SECRET", "")
+
+        def _after_ingest(results):
+            # Slice S5b: fires that just landed via the watcher
+            # ingest get their as-of learner reads right away (the
+            # read sweep covers everything else, including the stdin
+            # receiver path and in-bot orphans).
+            try:
+                counts = measurement.record_missing_reads()
+                if counts.get("recorded"):
+                    _LOG.info(
+                        "RivaL trigger ingest as-of reads recorded=%s "
+                        "by_state=%s", counts["recorded"],
+                        counts["by_state"])
+            except Exception:  # noqa: BLE001 - reads never block ingest
+                _LOG.exception("RivaL trigger ingest as-of reads failed")
+
         if ingest_secret:
             try:
                 from parlay_bot.perpetuals import (
@@ -3505,7 +3524,8 @@ class RivalDiscordClient(discord.Client):
                 await _ingest.start_http_endpoint(
                     challenger, secret=ingest_secret,
                     port=int(os.environ.get(
-                        "RIVAL_WATCHER_INGEST_PORT", "8899")))
+                        "RIVAL_WATCHER_INGEST_PORT", "8899")),
+                    after_apply=_after_ingest)
             except Exception:  # noqa: BLE001 - endpoint is additive
                 _LOG.exception("trigger ingest endpoint failed to bind")
         http = self.auto_hunt.polymarket._http()
@@ -3536,6 +3556,32 @@ class RivalDiscordClient(discord.Client):
                          ("agree", "veto", "cold", "unavailable")})
             except Exception:  # noqa: BLE001 - shadow only, never fatal
                 _LOG.exception("RivaL composed engine sweep failed")
+            await asyncio.sleep(120)
+
+    async def _trigger_read_sweep_loop(self, measurement) -> None:
+        """Slice S5b read sweep: every trigger call eventually
+        carries a learner read. Fires whose fire-moment read never
+        landed — Virginia-watcher-origin fires (the S2 observer runs
+        only on the in-bot watcher's own fires) and in-bot orphans
+        (a lost measurement task, a container death between fire and
+        read) — receive an as-of read instead: provenance-labeled
+        ``ingest_asof``, computed only from data recorded at or
+        before the fire, and never a fabricated fire-moment scoring.
+        The composed sweep then composes those reads like any other.
+        Measurement is unconditional shadow work, so this sweep is
+        not behind the composed engine's flag."""
+        while not self.is_closed():
+            try:
+                counts = await asyncio.to_thread(
+                    measurement.record_missing_reads)
+                if counts.get("recorded"):
+                    _LOG.info(
+                        "RivaL trigger read sweep recorded=%s "
+                        "by_state=%s errors=%s",
+                        counts["recorded"], counts["by_state"],
+                        counts["errors"])
+            except Exception:  # noqa: BLE001 - shadow only, never fatal
+                _LOG.exception("RivaL trigger read sweep failed")
             await asyncio.sleep(120)
 
     async def _measure_trigger_fire(self, measurement, fire) -> None:

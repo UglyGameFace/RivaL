@@ -100,6 +100,18 @@ from parlay_bot.perpetuals.phemex_history_recovery import PhemexHistoryRecovery
 from parlay_bot.perpetuals.pmus_calls import PmusCalls
 from parlay_bot.perpetuals.pmus_gate import PmusGate
 from parlay_bot.perpetuals.pmus_outcomes import PmusOutcomeSettler
+from parlay_bot.perpetuals.pmus_target_calls import PmusTargetCalls
+from parlay_bot.perpetuals.pmus_target_gate import PmusTargetGate
+from parlay_bot.perpetuals.pmus_target_outcomes import (
+    PmusTargetOutcomeSettler,
+)
+from parlay_bot.perpetuals.pmus_targets import (
+    ASSETS as PMUS_TARGET_ASSETS,
+)
+from parlay_bot.perpetuals.pmus_targets import (
+    SERIES_SPECS as PMUS_TARGET_SERIES_SPECS,
+)
+from parlay_bot.perpetuals.pmus_targets import PmusTargetsRecorder
 from parlay_bot.perpetuals.pmus_updown import PmusUpDownRecorder
 from parlay_bot.perpetuals.pmus_weather import PmusWeatherRecorder
 from parlay_bot.perpetuals.pmus_weather_calls import PmusWeatherCalls
@@ -163,6 +175,10 @@ from parlay_bot.storage.query_scope import (
 from parlay_bot.storage.startup import initialize_with_dns_recovery
 
 _LOG = logging.getLogger(__name__)
+# Pause between the PMUS price-targets lane's per-series / per-asset
+# captures: the gateway rate-limits rapid detail/BBO reads, so the
+# targets collection loop paces at this cadence (see its docstring).
+_PMUS_TARGETS_PACE_SECONDS = 0.35
 # Optional bulk workers start after the post-restart burst (see _after_startup_burst).
 STARTUP_QUIET_PERIOD = timedelta(minutes=5)
 
@@ -772,6 +788,17 @@ class RivalDiscordClient(discord.Client):
         self.pmus_weather_outcomes = PmusWeatherOutcomeSettler(self.store)
         self.pmus_weather_gate = PmusWeatherGate(self.store)
         self._pmus_weather_collection_task: asyncio.Task[None] | None = None
+        # Polymarket US crypto price-targets lane, slice 5 wiring
+        # (2026-12-01): one-touch target collection (gateway) plus
+        # the Deribit options surface the baseline calibrates from,
+        # baseline issuance (pmus-target-baseline-v1), venue-published
+        # grading, and the evaluation-only targets gate (no promotion
+        # effect). Driven inside the targets collection loop below.
+        self.pmus_targets = PmusTargetsRecorder(self.store)
+        self.pmus_target_calls = PmusTargetCalls(self.store)
+        self.pmus_target_outcomes = PmusTargetOutcomeSettler(self.store)
+        self.pmus_target_gate = PmusTargetGate(self.store)
+        self._pmus_targets_collection_task: asyncio.Task[None] | None = None
         self.kalshi_forward = KalshiForwardResearch(self.store)
         self.kalshi_browser = KalshiCryptoBrowser(forward=self.kalshi_forward)
         # Owner-triggered personal-only reference; never feed to AI,
@@ -1850,6 +1877,17 @@ class RivalDiscordClient(discord.Client):
             _LOG.info(
                 "RivaL Polymarket US weather shadow collection started "
                 "(public-API snapshots + NWS forecasts; silent)"
+            )
+        if self.settings.rival_pmus_targets_enabled \
+                and self._pmus_targets_collection_task is None:
+            self._pmus_targets_collection_task = self._spawn_worker(
+                self._pmus_targets_collection_loop(),
+                name="rival-pmus-targets-collection",
+            )
+            _LOG.info(
+                "RivaL Polymarket US price-targets shadow collection "
+                "started (public-API snapshots + Deribit surface; "
+                "silent)"
             )
         if (self.current_collector is not None or self.oddspapi_collector is not None or self.the_odds_api_collector is not None) and self._sports_task is None:
             self._sports_task = self._spawn_worker(
@@ -2956,6 +2994,121 @@ class RivalDiscordClient(discord.Client):
                             "RivaL PMUS weather outcome cycle failed")
                 await asyncio.sleep(
                     self.settings.rival_pmus_weather_collection_seconds)
+
+    async def _pmus_targets_collection_loop(self) -> None:
+        """Shadow collection for the Polymarket US price-targets lane.
+
+        Slice 5 wiring (2026-12-01): the target modules shipped
+        unwired; this loop drives them. Every iteration re-discovers
+        the one-touch target series, snapshots their top of book, and
+        records the Deribit options surface the baseline calibrates
+        from; baseline issuance runs inside issue() (at most one
+        qualifying call per contract per UTC day); venue settlement
+        runs whenever due markets exist. Collection + shadow
+        issuance only and silent; every step is failure-isolated so
+        a lane failure can never touch the bot's other work.
+
+        Pacing: a full recorder capture() bursts ~200 gateway
+        detail/BBO reads and the gateway rate-limits rapid reads
+        (errors after ~40 rapid reads; the Up/Down lane paces its
+        gateway reads at 0.25 s). The recorder's capture() is
+        monolithic, so this loop instead drives its per-series
+        capture_series() and per-asset capture_surface_asset()
+        methods directly and sleeps _PMUS_TARGETS_PACE_SECONDS
+        (0.35 s) between them. Limitation, stated plainly: pacing
+        applies BETWEEN series/assets only -- the reads inside one
+        capture_series() call are not paced, because that would
+        require changing recorder internals. The hourly loop cadence
+        (RIVAL_PMUS_TARGETS_COLLECTION_SECONDS defaults to 3600 s)
+        is the second burst control, and capture_series()
+        failure-isolates per market, so a 429-thinned series
+        degrades one iteration, not the lane. Surface assets are
+        captured with payload=None, so SOL and XRP each fetch the
+        shared USDC Deribit book themselves (one extra Deribit read
+        per cycle, no gateway cost) instead of sharing one fetch.
+        """
+        await self.wait_until_ready()
+        await asyncio.to_thread(self.pmus_targets.initialize)
+        await asyncio.to_thread(self.pmus_target_calls.initialize)
+        await asyncio.to_thread(self.pmus_target_outcomes.initialize)
+        await asyncio.to_thread(self.pmus_target_gate.initialize)
+        async with httpx.AsyncClient(
+                timeout=httpx.Timeout(30.0)) as client:
+            while not self.is_closed():
+                now = datetime.now(UTC)
+                receipt: dict = {}
+                for spec in PMUS_TARGET_SERIES_SPECS:
+                    try:
+                        part = await self.pmus_targets.capture_series(
+                            client, spec, now=now)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001 - one series local
+                        _LOG.exception(
+                            "RivaL PMUS targets capture failed "
+                            "series=%s", spec.query)
+                        part = {"error": "capture_failed"}
+                    prior = receipt.get(spec.asset)
+                    if prior and "discovered" in prior \
+                            and "discovered" in part:
+                        part = {
+                            key: prior.get(key, 0) + part.get(key, 0)
+                            for key in ("discovered", "rows", "skipped")}
+                    receipt[spec.asset] = part
+                    await asyncio.sleep(_PMUS_TARGETS_PACE_SECONDS)
+                surface: dict = {}
+                for asset in PMUS_TARGET_ASSETS:
+                    try:
+                        surface[asset] = \
+                            await self.pmus_targets.capture_surface_asset(
+                                client, asset, now=now)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001 - one asset local
+                        _LOG.exception(
+                            "RivaL PMUS targets surface capture failed "
+                            "asset=%s", asset)
+                        surface[asset] = {"error": "capture_failed"}
+                    await asyncio.sleep(_PMUS_TARGETS_PACE_SECONDS)
+                receipt["surface"] = surface
+                _LOG.info(
+                    "RivaL PMUS targets snapshot cycle receipt=%s",
+                    receipt)
+                # Lane steps, each failure-isolated like the collection
+                # step above: baseline issuance, then venue settlement
+                # whenever due markets exist.
+                if self.settings.rival_pmus_targets_issuance_enabled:
+                    try:
+                        receipt = await self.pmus_target_calls.issue(
+                            now=now)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001 - lane-local
+                        _LOG.exception(
+                            "RivaL PMUS targets issuance cycle failed")
+                    else:
+                        if receipt.get("issued"):
+                            _LOG.info(
+                                "RivaL PMUS targets issuance receipt=%s",
+                                receipt)
+                    try:
+                        due = await asyncio.to_thread(
+                            self.pmus_target_outcomes.due_count, now)
+                        if due:
+                            receipt = \
+                                await self.pmus_target_outcomes.settle(
+                                    client, now=now)
+                            if receipt.get("graded"):
+                                _LOG.info(
+                                    "RivaL PMUS targets outcome "
+                                    "receipt=%s", receipt)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001 - lane-local
+                        _LOG.exception(
+                            "RivaL PMUS targets outcome cycle failed")
+                await asyncio.sleep(
+                    self.settings.rival_pmus_targets_collection_seconds)
 
     async def _convergence_quote_loop(self) -> None:
         """Read-only executable book snapshots for the PM-lag re-measurement.

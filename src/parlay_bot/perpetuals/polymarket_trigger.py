@@ -501,8 +501,10 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                        window_start, up_token_id, down_token_id,
                        fetch_spot, fetch_book, fetch_recheck,
                        variants=VARIANTS, window_seconds=WINDOW_SECONDS,
-                       asset=ASSET, fire_observer=None,
+                       asset=ASSET, fire_observer=None, feed_factory=None,
+                       parity_recorder=None,
                        now_fn=time.time, sleep_fn=asyncio.sleep,
+                       mono_fn=time.monotonic,
                        log=lambda message: None):
     """Supervise ONE window for one (asset, window) scope, evaluating
     every variant on each shared poll — the S1b shared-poll design:
@@ -514,7 +516,23 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
     ``fire_observer`` (slice S2) is an optional async callback invoked
     once per recorded call with the fire's context dict; it is pure
     measurement — a failing observer never affects issuance.
+
+    Slice S3 data paths: with ``feed_factory=None`` the watcher is the
+    pure REST poller (rows stamped ``rest-poll``). With a factory, the
+    watcher runs the websocket path (``polymarket_trigger_ws``):
+    evaluations on stream events with a 1s housekeeping backstop,
+    rows stamped ``ws``; a stream down > 15s (or no spot ticker 15s
+    into the window) falls back to REST polls FOR THE REST OF THE
+    WINDOW, stamped ``rest-fallback``. While the WS path runs, a REST
+    shadow evaluation (same rule, records nothing) feeds one parity
+    row per variant at window end when ``parity_recorder`` is given.
     Returns a summary dict with a per-variant outcome map."""
+    from parlay_bot.perpetuals.polymarket_trigger_ws import (
+        DOWN_THRESHOLD_S,
+        FeedNotReady,
+        build_poll_from_feed,
+    )
+
     window_end = window_start + window_seconds
     states = {variant.model: {"variant": variant, "fired": False,
                               "already": False, "hits": 0}
@@ -532,60 +550,28 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                                      "trigger_hits": 0}
                              for model in states}}
 
-    poll_count = 0
-    consec_failures = 0
-    max_abs_disp = 0.0
-    max_disp_direction = None
-    min_travelled_mid = None
+    tally = {"polls": 0, "max_abs_disp": 0.0, "max_disp_direction": None,
+             "min_travelled_mid": None}
+    fire_times = {}
+    feed_label = "rest-poll"
+    feed_stats = {}
 
-    while True:
-        now = int(now_fn())
-        if now >= window_end:
-            break
-        if all(state["fired"] for state in states.values()):
-            break
-        mono_start = time.monotonic()
-        try:
-            candles = await fetch_spot()
-            reference, spot_now, displacement, direction = \
-                spot_displacement(candles, window_start)
-            token_id = up_token_id if direction == "Up" else down_token_id
-            book, mid = await fetch_book(token_id)
-            snap = book_snapshot(book, mid, now_epoch=now)
-            consec_failures = 0
-        except Exception as exc:  # noqa: BLE001 - the Desk counts poll failures
-            consec_failures += 1
-            log(f"poll FAILED ({exc}); consecutive failures: {consec_failures}")
-            if consec_failures >= MAX_CONSECUTIVE_POLL_FAILURES:
-                return {"outcome": "error", "polls": poll_count,
-                        "error": str(exc),
-                        "variants": {model: {"outcome": "error",
-                                             "trigger_hits": state["hits"]}
-                                     for model, state in states.items()}}
-            await _sleep_to_cadence(mono_start, sleep_fn)
-            continue
-        poll_count += 1
-        poll = {
-            "elapsed_s": now - window_start,
-            "remaining_s": window_end - now,
-            "displacement": displacement,
-            "direction": direction,
-            "reference": reference,
-            "spot_now": spot_now,
-            "token_id": token_id,
-            "other_token_id": down_token_id if direction == "Up"
-                              else up_token_id,
-            **snap,
-        }
-        if abs(displacement) > max_abs_disp:
-            max_abs_disp = abs(displacement)
-            max_disp_direction = direction
-        if mid is not None and (min_travelled_mid is None
-                                or mid < min_travelled_mid):
-            min_travelled_mid = mid
-
+    async def evaluate_poll(poll, now, label):
+        """One shared evaluation of every pending variant on one poll,
+        whatever path produced it. Records calls/rejections under each
+        variant's identity, stamped with the producing feed label."""
+        displacement = poll["displacement"]
+        direction = poll["direction"]
+        mid = poll["mid"]
+        token_id = poll["token_id"]
+        if abs(displacement) > tally["max_abs_disp"]:
+            tally["max_abs_disp"] = abs(displacement)
+            tally["max_disp_direction"] = direction
+        if mid is not None and (tally["min_travelled_mid"] is None
+                                or mid < tally["min_travelled_mid"]):
+            tally["min_travelled_mid"] = mid
         _base_ok, base_reason = evaluate_trigger(poll, BASE_VARIANT)
-        log(f"poll {poll_count} t={poll['elapsed_s']}s "
+        log(f"poll {tally['polls']} t={poll['elapsed_s']}s "
             f"disp {displacement:+.4%} mid {mid} -> {base_reason}")
         recheck_mid = ...
         skeptic_rejection = ...
@@ -605,7 +591,7 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                     recheck_mid = None
                 skeptic_rejection = final_skeptic_check(poll, recheck_mid)
             trigger_meta = {
-                "poll_count": poll_count,
+                "poll_count": tally["polls"],
                 "elapsed_at_trigger_s": poll["elapsed_s"],
                 "displacement_pct": displacement * 100.0,
                 "mid_at_trigger": mid,
@@ -617,7 +603,7 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                 "variant": {"min_elapsed_s": variant.min_elapsed_s,
                             "min_displacement": variant.min_displacement,
                             "max_mid": variant.max_mid},
-                "feed": "rest-poll",
+                "feed": label,
             }
             if skeptic_rejection is not None:
                 await asyncio.to_thread(
@@ -650,13 +636,15 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                 issued_at=datetime.fromtimestamp(now, UTC),
                 direction=direction, entry_price=poll["best_ask"],
                 mid_price=mid, up_ask=up_ask, down_ask=down_ask,
-                displacement=displacement, reference_price=reference,
-                spot_price=spot_now, trigger_meta=trigger_meta,
+                displacement=displacement,
+                reference_price=poll["reference"],
+                spot_price=poll["spot_now"], trigger_meta=trigger_meta,
                 model=model, asset=asset, window_seconds=window_seconds)
             log(f"{'FIRED' if inserted else 'SKIP fire (dedupe)'} "
                 f"[{model}]: {slug} {direction} @ {poll['best_ask']} "
                 f"(trigger t={poll['elapsed_s']}s)")
             state["fired"] = True
+            fire_times[model] = datetime.fromtimestamp(now, UTC)
             if inserted and fire_observer is not None:
                 try:
                     await fire_observer({
@@ -672,7 +660,238 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                 except Exception:  # noqa: BLE001 - S2 measurement only
                     log(f"fire observer failed [{model}] — "
                         "issuance unaffected")
-        await _sleep_to_cadence(mono_start, sleep_fn)
+
+    async def rest_poll(now):
+        """One REST acquisition, the S1/S1b path exactly. Returns a
+        poll dict, or None after a counted poll failure (raising the
+        window error after MAX_CONSECUTIVE_POLL_FAILURES failures)."""
+        candles = await fetch_spot()
+        reference, spot_now, displacement, direction = \
+            spot_displacement(candles, window_start)
+        token_id = up_token_id if direction == "Up" else down_token_id
+        book, mid = await fetch_book(token_id)
+        snap = book_snapshot(book, mid, now_epoch=now)
+        return {
+            "elapsed_s": now - window_start,
+            "remaining_s": window_end - now,
+            "displacement": displacement,
+            "direction": direction,
+            "reference": reference,
+            "spot_now": spot_now,
+            "token_id": token_id,
+            "other_token_id": down_token_id if direction == "Up"
+                              else up_token_id,
+            **snap,
+        }
+
+    async def run_rest_loop(label):
+        """Poll REST until the window ends or every variant fired.
+        Returns an error dict on sustained failure, else None."""
+        consec_failures = 0
+        while True:
+            now = int(now_fn())
+            if now >= window_end:
+                return None
+            if all(state["fired"] for state in states.values()):
+                return None
+            mono_start = mono_fn()
+            try:
+                poll = await rest_poll(now)
+                consec_failures = 0
+            except Exception as exc:  # noqa: BLE001 - Desk counts failures
+                consec_failures += 1
+                log(f"poll FAILED ({exc}); consecutive failures: "
+                    f"{consec_failures}")
+                if consec_failures >= MAX_CONSECUTIVE_POLL_FAILURES:
+                    return {"outcome": "error", "polls": tally["polls"],
+                            "error": str(exc),
+                            "variants": {
+                                model: {"outcome": "error",
+                                        "trigger_hits": state["hits"]}
+                                for model, state in states.items()}}
+                await _sleep_to_cadence(mono_start, sleep_fn)
+                continue
+            tally["polls"] += 1
+            await evaluate_poll(poll, now, label)
+            await _sleep_to_cadence(mono_start, sleep_fn)
+
+    shadow = None
+    shadow_task = None
+
+    async def run_rest_shadow():
+        """The parity shadow: the same rule over REST polls, recording
+        nothing. Fills ``shadow`` with per-variant would-be outcomes."""
+        nonlocal shadow
+        shadow = {variant.model: {"outcome": "no_trigger", "hits": 0,
+                                  "fire_at": None}
+                  for variant in variants}
+        consec_failures = 0
+        while True:
+            # Yield every iteration so the shadow can never starve
+            # (or be starved by) the issuing loop it runs beside.
+            await asyncio.sleep(0)
+            now = int(now_fn())
+            if now >= window_end:
+                return
+            mono_start = mono_fn()
+            try:
+                poll = await rest_poll(now)
+                consec_failures = 0
+            except Exception:  # noqa: BLE001 - shadow degrades, never kills
+                consec_failures += 1
+                if consec_failures >= MAX_CONSECUTIVE_POLL_FAILURES:
+                    for entry in shadow.values():
+                        if entry["outcome"] == "no_trigger" \
+                                and entry["hits"] == 0:
+                            entry["outcome"] = "error"
+                    return
+                await _sleep_to_cadence(mono_start, sleep_fn)
+                continue
+            recheck_mid = ...
+            skeptic_rejection = ...
+            for model, entry in shadow.items():
+                if entry["outcome"] == "fired":
+                    continue
+                variant = VARIANTS_BY_MODEL[model]
+                ok, _reason = evaluate_trigger(poll, variant)
+                if not ok:
+                    continue
+                entry["hits"] += 1
+                if recheck_mid is ...:
+                    try:
+                        recheck_mid = await fetch_recheck(poll["token_id"])
+                    except Exception:  # noqa: BLE001 - no drift reading
+                        recheck_mid = None
+                    skeptic_rejection = final_skeptic_check(
+                        poll, recheck_mid)
+                if skeptic_rejection is not None:
+                    entry["outcome"] = "triggered_but_rejected"
+                    continue
+                entry["outcome"] = "fired"
+                entry["fire_at"] = datetime.fromtimestamp(now, UTC)
+            await _sleep_to_cadence(mono_start, sleep_fn)
+
+    feed = None
+    if feed_factory is not None:
+        try:
+            feed = await feed_factory()
+        except Exception as exc:  # noqa: BLE001 - fall back, never die
+            log(f"trigger feed failed to start ({exc}); REST for the "
+                f"whole window {window_start}")
+            feed = None
+            feed_label = "rest-fallback"
+            feed_stats = {"fallback_reason": f"feed_start_failed:{exc}"}
+    if feed is not None:
+        feed_label = "ws"
+        if parity_recorder is not None:
+            shadow_task = asyncio.create_task(run_rest_shadow())
+        watch_start_mono = mono_fn()
+        reference = None
+        consec_failures = 0
+        evaluations = 0
+        evals_with_new_data = 0
+        prev_versions = feed.versions()
+        fallback_reason = None
+        try:
+            while True:
+                # Yield every iteration: when wait_for_change returns
+                # instantly on buffered changes the loop must not
+                # starve the shadow/measurement tasks.
+                await asyncio.sleep(0)
+                now = int(now_fn())
+                if now >= window_end:
+                    break
+                now_mono = mono_fn()
+                health = feed.health(now_mono)
+                down = [f"{name} down {down_for:.0f}s"
+                        for name, (is_up, down_for, _age)
+                        in health.items()
+                        if not is_up and down_for > DOWN_THRESHOLD_S]
+                if down:
+                    fallback_reason = "; ".join(down)
+                    break
+                if reference is not None \
+                        and now_mono - watch_start_mono > DOWN_THRESHOLD_S \
+                        and feed.spot_state.price is None:
+                    fallback_reason = ("streams connected but no spot "
+                                       "ticker after 15s")
+                    break
+                await feed.wait_for_change(min(
+                    1.0, max(0.05, window_end - now_fn())))
+                now = int(now_fn())
+                if now >= window_end:
+                    break
+                now_mono = mono_fn()
+                versions = feed.versions()
+                new_data = versions != prev_versions
+                prev_versions = versions
+                if reference is None:
+                    try:
+                        candles = await fetch_spot()
+                        reference = spot_displacement(
+                            candles, window_start)[0]
+                        consec_failures = 0
+                    except Exception as exc:  # noqa: BLE001 - Desk counts
+                        consec_failures += 1
+                        log(f"reference fetch FAILED ({exc}); "
+                            f"consecutive failures: {consec_failures}")
+                        if consec_failures >= MAX_CONSECUTIVE_POLL_FAILURES:
+                            if shadow_task is not None:
+                                shadow_task.cancel()
+                            return {"outcome": "error",
+                                    "polls": tally["polls"],
+                                    "error": str(exc), "feed": feed_label,
+                                    "variants": {
+                                        model: {
+                                            "outcome": "error",
+                                            "trigger_hits": state["hits"]}
+                                        for model, state in
+                                        states.items()}}
+                        continue
+                try:
+                    poll = build_poll_from_feed(
+                        feed, up_token_id=up_token_id,
+                        down_token_id=down_token_id, reference=reference,
+                        now_epoch=now, now_mono=now_mono)
+                except FeedNotReady:
+                    continue
+                poll["elapsed_s"] = now - window_start
+                poll["remaining_s"] = window_end - now
+                evaluations += 1
+                evals_with_new_data += int(new_data)
+                tally["polls"] += 1
+                await evaluate_poll(poll, now, "ws")
+        finally:
+            feed_stats = {
+                "evaluations": evaluations,
+                "evals_with_new_data": evals_with_new_data,
+                "clob_events": feed.clob_state.events,
+                "spot_ticks": feed.spot_state.ticks,
+                "fallback_reason": fallback_reason,
+            }
+            await feed.stop()
+        if fallback_reason is not None:
+            log(f"FEED FALLBACK: {fallback_reason} — using REST polls "
+                f"for the rest of window {window_start}")
+            feed_label = "rest-fallback"
+            error = await run_rest_loop("rest-fallback")
+            if error is not None:
+                return error
+        if shadow_task is not None:
+            # The shadow runs to window end so its outcomes cover the
+            # whole window the WS path decided over.
+            try:
+                await asyncio.wait_for(shadow_task, timeout=window_seconds)
+            except TimeoutError:
+                shadow_task.cancel()
+    elif feed_label == "rest-poll":
+        error = await run_rest_loop("rest-poll")
+        if error is not None:
+            return error
+    else:  # feed factory failed: REST for the whole window
+        error = await run_rest_loop("rest-fallback")
+        if error is not None:
+            return error
 
     variant_outcomes = {}
     any_fired = False
@@ -697,30 +916,54 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                 "trigger_hits": state["hits"]}
             any_rejected = True
             continue
-        direction = max_disp_direction or "Up"
+        direction = tally["max_disp_direction"] or "Up"
         await asyncio.to_thread(
             challenger.record_rejection,
             slug=slug, window_start=window_start,
             recorded_at=datetime.fromtimestamp(int(now_fn()), UTC),
             direction=direction,
             reject_reason=(
-                f"no_trigger: trigger conditions never met in {poll_count} "
-                f"polls (max |displacement| {max_abs_disp:.4%}, closest "
-                f"travelled-side mid {min_travelled_mid})"),
+                f"no_trigger: trigger conditions never met in "
+                f"{tally['polls']} polls (max |displacement| "
+                f"{tally['max_abs_disp']:.4%}, closest "
+                f"travelled-side mid {tally['min_travelled_mid']})"),
             mid_price=None,
-            trigger_meta={"polls": poll_count,
-                          "max_abs_displacement_pct": max_abs_disp * 100.0,
-                          "min_travelled_mid": min_travelled_mid,
+            trigger_meta={"polls": tally["polls"],
+                          "max_abs_displacement_pct":
+                              tally["max_abs_disp"] * 100.0,
+                          "min_travelled_mid": tally["min_travelled_mid"],
                           "trigger_hits": 0,
                           "variant": {
                               "min_elapsed_s": state["variant"].min_elapsed_s,
                               "min_displacement":
                                   state["variant"].min_displacement,
                               "max_mid": state["variant"].max_mid},
-                          "feed": "rest-poll"},
+                          "feed": feed_label,
+                          **feed_stats},
             model=model)
         variant_outcomes[model] = {"outcome": "no_trigger",
                                    "trigger_hits": 0}
+    if parity_recorder is not None and shadow is not None:
+        for model, entry in variant_outcomes.items():
+            ws_outcome = "fired" if entry["outcome"] == "already_fired" \
+                else entry["outcome"]
+            rest = shadow.get(model) or {"outcome": "error",
+                                         "fire_at": None}
+            try:
+                await asyncio.to_thread(
+                    parity_recorder.record,
+                    slug=slug, model=model, asset=asset,
+                    horizon=window_seconds // 60,
+                    window_start=window_start,
+                    recorded_at=datetime.fromtimestamp(int(now_fn()), UTC),
+                    feed=feed_label, ws_outcome=ws_outcome,
+                    ws_fire_at=fire_times.get(model),
+                    rest_outcome=rest["outcome"],
+                    rest_fire_at=rest["fire_at"],
+                    stats=feed_stats)
+            except Exception:  # noqa: BLE001 - parity never breaks a window
+                log(f"parity record failed [{model}] — window record "
+                    "unaffected")
     if any_fired:
         outcome = "fired"
     elif all(entry["outcome"] == "already_fired"
@@ -730,10 +973,11 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
         outcome = "triggered_but_rejected"
     else:
         outcome = "no_trigger"
-    return {"outcome": outcome, "polls": poll_count,
+    return {"outcome": outcome, "polls": tally["polls"],
             "trigger_hits": sum(state["hits"] for state in states.values()),
-            "max_abs_displacement_pct": max_abs_disp * 100.0,
-            "min_travelled_mid": min_travelled_mid,
+            "max_abs_displacement_pct": tally["max_abs_disp"] * 100.0,
+            "min_travelled_mid": tally["min_travelled_mid"],
+            "feed": feed_label, "feed_stats": feed_stats,
             "variants": variant_outcomes}
 
 

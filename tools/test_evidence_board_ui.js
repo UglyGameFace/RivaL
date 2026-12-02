@@ -667,6 +667,24 @@ assert.doesNotMatch(freshSignals,/Incumbent/,'Signals must not render the old in
 assert.doesNotMatch(freshSignals,/XMarket/,'Signals must not render the removed challenger page data');
 assert.doesNotMatch(staleSignals,/Incumbent/);
 assert.doesNotMatch(staleSignals,/XMarket/);
+
+// Restyle 2026-12-02: one freshness rule for every status label — the live
+// strip's 12-minute data-age bar — and the main-site skin values.
+cx.state.evidence.captured_at=new Date(Date.now()-15*60000).toISOString();
+assert.equal(cx.snapshotFresh(),false,'A 15-minute-old snapshot is not fresh under the 12-minute rule');
+assert.match(cx.opsSourceBanner(),/Saved snapshot is stale/,'The banner must call a 15-minute-old snapshot stale, never recent or current');
+assert.match(cx.opsSourceBanner(),/still updates live from the bot/,'The stale banner must name the live strip as the part that still updates');
+assert.match(cx.opsSignals(),/STALE/,'A 15-minute-old snapshot renders the Signals STALE strip under the unified rule');
+cx.state.evidence.captured_at=new Date(Date.now()-11*60000).toISOString();
+assert.equal(cx.snapshotFresh(),true,'An 11-minute-old verified snapshot is still inside the 12-minute bar');
+assert.match(cx.opsSignals(),/DELAYED/,'An 11-minute-old snapshot renders DELAYED on Signals, not STALE');
+cx.state.evidence.captured_at=new Date(Date.now()-5*60000).toISOString();
+assert.equal(cx.snapshotFresh(),true,'A 5-minute-old verified snapshot is fresh');
+assert.match(cx.opsSourceBanner(),/Saved snapshot is current/,'A fresh snapshot banner says current');
+assert.ok(!html.includes('Saved snapshot is recent'),'No status label may call a snapshot recent');
+assert.ok(!html.includes('#66e2e5'),'The board skin must not carry the old teal accent');
+assert.ok(!html.includes('#43386b'),'The board skin must not carry the old violet tab fill');
+assert.ok(html.includes('--cyan:#a6ff4d'),'The ops layer must use the main-site lime accent');
 cx.state.evidence.performance.scopes[0].market_gain=0.0123;
 cx.state.evidence.performance.scopes[0].champion_family='market-edge-family';
 cx.state.evidence.performance.scopes[0].champion_promoted_at=at;

@@ -3459,6 +3459,21 @@ class RivalDiscordClient(discord.Client):
             "RivaL trigger challenger live (shadow) variants=%s scopes=%d: %s",
             [variant.model for variant in _trigger.VARIANTS],
             len(_trigger.SCOPES), _trigger.DESK_HISTORY_NOTE)
+        # S4: the Virginia watcher's signed-issuance endpoint lives
+        # on the bot host. It binds only when the shared secret is
+        # configured; a bind failure never blocks the trigger loop.
+        ingest_secret = os.environ.get("RIVAL_WATCHER_INGEST_SECRET", "")
+        if ingest_secret:
+            try:
+                from parlay_bot.perpetuals import (
+                    polymarket_trigger_ingest as _ingest,
+                )
+                await _ingest.start_http_endpoint(
+                    challenger, secret=ingest_secret,
+                    port=int(os.environ.get(
+                        "RIVAL_WATCHER_INGEST_PORT", "8899")))
+            except Exception:  # noqa: BLE001 - endpoint is additive
+                _LOG.exception("trigger ingest endpoint failed to bind")
         http = self.auto_hunt.polymarket._http()
         measure_tasks: set = set()
         async with httpx.AsyncClient(timeout=httpx.Timeout(8.0)) as client:

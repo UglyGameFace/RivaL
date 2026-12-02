@@ -125,8 +125,17 @@ function cleanGithub(g,identity) {
       run_attempt:Number.isSafeInteger(r.run_attempt)?r.run_attempt:null};
   }).filter(Boolean);
   if(!prs.length||!runs.length)return null;
-  return {schema_version:1,method:'github-actions-oidc',repository:REPO,fetched_at:fetched,
-    source_run_id:identity.runId,prs,runs,
+  // Provenance names the channel that actually carried the receipt:
+  // the retired OIDC publisher fetched this section itself, while the
+  // in-bot HMAC feed reads the same public metadata inside the bot.
+  // Stamping the stream channel as 'github-actions-oidc' (with the
+  // receipt's capture instant as a fake Actions run id) would be a
+  // false claim, so the stream channel stamps its own method and no
+  // run id. The OIDC path's output is byte-identical to before.
+  const viaStream=identity&&identity.method==='hmac-stream';
+  return {schema_version:1,method:viaStream?'hmac-stream':'github-actions-oidc',
+    repository:REPO,fetched_at:fetched,
+    source_run_id:viaStream?null:identity.runId,prs,runs,
     limitations:['PR merge is not host deployment','A green workflow is not model fit or predictive edge']};
 }
 

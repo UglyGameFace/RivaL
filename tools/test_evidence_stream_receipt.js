@@ -139,6 +139,55 @@ async function main(){
   assert.equal(hmacClean.provenance.method,'hmac-stream');
   assert.equal(hmacClean.provenance.source_url,null);
 
+  // A stream receipt carrying the github + training sections (the
+  // in-bot public GitHub read): the side snapshots are stored, and
+  // the github snapshot's provenance names the channel that actually
+  // carried it -- 'hmac-stream', with NO fabricated Actions run id.
+  const capturedAt2=new Date(Date.now()-30000).toISOString();
+  const ghPr={number:939,title:'Just merged',state:'closed',
+    merged_at:'2026-12-02T09:00:00.000Z',merge_commit_sha:'c'.repeat(40),
+    created_at:'2026-12-02T08:00:00.000Z',updated_at:'2026-12-02T09:00:00.000Z',
+    head_sha:'d'.repeat(40),base_sha:'e'.repeat(40)};
+  const ghRun={id:46850000001,name:'CI',event:'push',status:'completed',
+    conclusion:'success',head_sha:'f'.repeat(40),
+    created_at:'2026-12-02T11:00:00.000Z',updated_at:'2026-12-02T11:05:00.000Z',
+    run_attempt:1};
+  const trainingRun={id:46770998266,
+    name:'RivaL archive model weekly training',event:'workflow_dispatch',
+    status:'completed',conclusion:'success',head_sha:'a'.repeat(40),
+    created_at:'2026-12-01T23:34:02.000Z',
+    updated_at:'2026-12-02T00:13:13.000Z',run_attempt:1};
+  const payload2={...payload,captured_at:capturedAt2,
+    collection:{...payload.collection,attempted_at:capturedAt2},
+    github:{status:'verified',fetched_at:capturedAt2,prs:[ghPr],runs:[ghRun]},
+    training:{version:2,source:'github_actions_archive_model_training',
+      workflow:'archive-model-training.yml',
+      verified_at:trainingRun.updated_at,captured_at:capturedAt2,
+      latest_run:trainingRun,recent_runs:[trainingRun]}};
+  const raw2=JSON.stringify(payload2);
+  const published2=await cx.worker.fetch(post(raw2,
+    {'x-stream-signature':await hmacHex(SECRET,raw2)}),env);
+  assert.equal(published2.status,202);
+  const ghStored=JSON.parse(records.get('github-snapshot'));
+  assert.equal(ghStored.method,'hmac-stream',
+    'Stream-carried github snapshot must not claim the OIDC channel');
+  assert.equal(ghStored.source_run_id,null,
+    'Stream channel has no Actions run id to stamp');
+  assert.equal(ghStored.repository,'UglyGameFace/RivaL');
+  assert.equal(ghStored.fetched_at,capturedAt2);
+  assert.equal(ghStored.prs[0].number,939);
+  assert.equal(ghStored.runs[0].id,46850000001);
+  const trStored=JSON.parse(records.get('training-report-latest'));
+  assert.equal(trStored.verified_at,'2026-12-02T00:13:13.000Z');
+  assert.equal(trStored.latest_run.id,46770998266);
+
+  // The OIDC channel's github stamping is byte-identical to before:
+  // same payload through the default identity keeps the historical
+  // method and the real Actions run id.
+  const oidcGh=cx.build(payload2,{runId:'123456789'});
+  assert.equal(oidcGh.github.method,'github-actions-oidc');
+  assert.equal(oidcGh.github.source_run_id,'123456789');
+
   console.log('Evidence collector HMAC receipt channel regressions passed');
 }
 main().catch(error=>{console.error(error);process.exitCode=1});

@@ -562,6 +562,65 @@ async function main(){
  assert.equal(unavailable.performance.status,'unavailable');
  assert.equal(unavailable.performance.scopes.length,0,
   'A model ID must not be mistaken for an observed scored outcome');
+ // WS1 A5/A1: a keepalive repository_dispatch is credited as the
+ // scheduled cadence record (GitHub cron delivery for this workflow
+ // stopped landing after 2026-11-22; the entry keeps its real event
+ // and dispatch type); the receipt's training section becomes the
+ // living /training-snapshot feed; the headline settled count rides
+ // as forecast_settled, from the same cycle row as forecast_issued.
+ const trainingRun={id:46769850756,name:'RivaL archive model weekly training',
+  event:'workflow_dispatch',status:'completed',conclusion:'success',
+  head_sha:'a'.repeat(40),created_at:'2026-12-01T18:30:00Z',
+  updated_at:'2026-12-01T18:34:00Z',run_attempt:1,logs_url:'PRIVATE'};
+ const ws1Payload={...payload,
+  captured_at:new Date(Date.now()+180000).toISOString(),
+  collection:{event:'repository_dispatch',
+   dispatch_type:'evidence-receipt-keepalive',run_id:'123456789',
+   run_attempt:2,attempted_at:new Date().toISOString(),coalesced:false},
+  host:{...payload.host,forecast_issued:96,forecast_settled:103,
+   learning_settled:999},
+  training:{version:2,source:'github_actions_archive_model_training',
+   workflow:'archive-model-training.yml',
+   verified_at:'2026-12-01T18:34:00Z',captured_at:now,
+   latest_run:trainingRun,recent_runs:[trainingRun]}};
+ assert.equal((await cx.worker.fetch(make(valid,ws1Payload),env)).status,202);
+ const ws1Receipt=JSON.parse(records.get('latest'));
+ assert.equal(ws1Receipt.host.forecast_settled,103);
+ assert.equal(ws1Receipt.host.learning_settled,999,
+  'learning_settled keeps its own meaning beside the headline pair');
+ assert.equal(ws1Receipt.collection.dispatch_type,'evidence-receipt-keepalive');
+ const ws1Book=JSON.parse(records.get('bookkeeping'));
+ assert.equal(ws1Book.last_schedule_attempt.event,'repository_dispatch',
+  'the keepalive dispatch is credited as the scheduled attempt');
+ assert.equal(ws1Book.last_schedule_attempt.dispatch_type,
+  'evidence-receipt-keepalive');
+ const trainingFeed=await (await cx.worker.fetch(
+  new Request(claims.aud+'/training-snapshot'),env)).json();
+ assert.equal(trainingFeed.verified_at,'2026-12-01T18:34:00.000Z',
+  '/training-snapshot serves the living training feed, not the frozen seed');
+ assert.equal(trainingFeed.latest_run.id,46769850756);
+ assert.ok(!JSON.stringify(trainingFeed).includes('PRIVATE'),
+  'the training feed carries no private fields');
+ // A dispatch that is not the keepalive does not move the record.
+ const otherDispatch={...ws1Payload,
+  captured_at:new Date(Date.now()+240000).toISOString(),
+  collection:{event:'repository_dispatch',dispatch_type:'some-other-type',
+   run_id:'123456789',run_attempt:3,attempted_at:new Date().toISOString(),
+   coalesced:false}};
+ assert.equal((await cx.worker.fetch(make(valid,otherDispatch),env)).status,202);
+ assert.equal(JSON.parse(records.get('bookkeeping'))
+  .last_schedule_attempt.dispatch_type,'evidence-receipt-keepalive',
+  'a non-keepalive dispatch leaves the scheduled record untouched');
+ // A training section whose verified_at is not its own run's stamp is
+ // dropped whole: the stored feed keeps the last good snapshot.
+ const badTraining={...otherDispatch,
+  captured_at:new Date(Date.now()+300000).toISOString(),
+  training:{...ws1Payload.training,verified_at:'2026-12-01T19:34:00Z'}};
+ assert.equal((await cx.worker.fetch(make(valid,badTraining),env)).status,202);
+ const trainingFeedAfter=await (await cx.worker.fetch(
+  new Request(claims.aud+'/training-snapshot'),env)).json();
+ assert.equal(trainingFeedAfter.verified_at,'2026-12-01T18:34:00.000Z',
+  'a malformed training section never replaces the living feed');
  // Alert dedupe throttle: the board worker's durable "already sent"
  // record. First sight of an identity may send; the same identity is
  // suppressed for an hour; a different key is a different identity (which

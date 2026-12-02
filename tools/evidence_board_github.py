@@ -156,3 +156,45 @@ def read_github_snapshot(token: str) -> dict:
         "prs": sorted(pinned + newest, key=lambda x: x["number"], reverse=True),
         "runs": clean_runs[:RECEIPT_RUNS_MAX],
     }
+
+
+TRAINING_WORKFLOW = "archive-model-training.yml"
+
+
+def read_training_snapshot(token: str) -> dict:
+    """The living training feed: the archive training workflow's own runs.
+
+    This replaces the frozen 2026-11-12 XMarket seed the collector used
+    to serve as the training snapshot (that family is retired; the seed
+    was never a feed). ``verified_at`` is the newest completed run's own
+    ``updated_at`` — a real GitHub stamp, never the read time — so the
+    board's training-age alert measures the training cadence, not the
+    receipt cadence. Any failure raises; the caller degrades to omitting
+    the section. Nothing here fabricates a snapshot or backfills one.
+    """
+    if not token:
+        raise ValueError("github_token_missing")
+    result = _github_json(
+        f"/actions/workflows/{TRAINING_WORKFLOW}/runs?per_page=3", token)
+    if not isinstance(result, dict):
+        raise TypeError("github_response_schema_invalid")
+    raw_runs = result.get("workflow_runs")
+    if not isinstance(raw_runs, list) or not raw_runs:
+        raise ValueError("github_training_runs_missing")
+    runs = [value for item in raw_runs if isinstance(item, dict)
+            if (value := safe_run(item)) is not None]
+    if not runs:
+        raise ValueError("github_training_runs_missing")
+    completed = [run for run in runs if run["status"] == "completed"]
+    verified = (completed or runs)[0]
+    if verified["updated_at"] is None:
+        raise ValueError("github_training_run_unstamped")
+    return {
+        "version": 2,
+        "source": "github_actions_archive_model_training",
+        "workflow": TRAINING_WORKFLOW,
+        "verified_at": verified["updated_at"],
+        "captured_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "latest_run": verified,
+        "recent_runs": runs,
+    }

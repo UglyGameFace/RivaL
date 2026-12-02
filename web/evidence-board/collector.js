@@ -560,6 +560,27 @@ const SOURCE_STATUSES=['ok','unreachable','auth_failed','failed_read','no_record
 const COLLECTION_EVENTS=['schedule','workflow_dispatch','push','workflow_run','repository_dispatch','unknown'];
 const ATTEMPT_OUTCOMES=['accepted','failed','coalesced'];
 
+function cleanDispatchType(value){
+  return typeof value==='string'&&/^[a-z0-9-]{1,60}$/.test(value)?value:null;
+}
+
+// The scheduled cadence record (WS1 A5): GitHub cron delivery for the
+// receipt workflow stopped landing after 2026-11-22 (the workflow file
+// is unchanged; GitHub schedule delivery on this repo is starved), and
+// the cadence has been carried since by the external keepalive's
+// repository_dispatch — a scheduled mechanism by design, per the
+// workflow's own trigger comments. A keepalive dispatch attempt IS the
+// scheduled attempt; the entry keeps its real event and dispatch_type,
+// so the record never claims a GitHub cron fired when one did not. If
+// the keepalive itself stops, the record goes stale again and the
+// board's scheduled-attempt alert correctly returns.
+const KEEPALIVE_DISPATCH_TYPE='evidence-receipt-keepalive';
+function isScheduledCadence(entry){
+  return entry.event==='schedule'
+    ||(entry.event==='repository_dispatch'
+       &&entry.dispatch_type===KEEPALIVE_DISPATCH_TYPE);
+}
+
 function cleanCollection(value){
   if(!value||typeof value!=='object')return null;
   if(!COLLECTION_EVENTS.includes(value.event))return null;
@@ -567,8 +588,42 @@ function cleanCollection(value){
   const attempt=Number.isSafeInteger(value.run_attempt)&&value.run_attempt>=1&&value.run_attempt<=100?value.run_attempt:null;
   const at=isoOrNull(value.attempted_at);
   if(!at)return null;
-  return {event:value.event,run_id:runId,run_attempt:attempt,
+  return {event:value.event,dispatch_type:cleanDispatchType(value.dispatch_type),
+    run_id:runId,run_attempt:attempt,
     attempted_at:at,coalesced:value.coalesced===true};
+}
+
+function cleanTrainingRun(r){
+  const n=r&&r.id;
+  if(!Number.isSafeInteger(n)||n<1||n>999999999999999)return null;
+  return {id:n,name:String(r.name||'').slice(0,120),
+    event:String(r.event||'unknown').slice(0,45),
+    status:['queued','in_progress','completed','waiting','pending'].includes(r.status)?r.status:'unknown',
+    conclusion:['success','failure','cancelled','skipped','neutral','timed_out','action_required','stale',null].includes(r.conclusion)?r.conclusion:'unknown',
+    head_sha:typeof r.head_sha==='string'&&/^[0-9a-fA-F]{40}$/.test(r.head_sha)?r.head_sha.toLowerCase():null,
+    created_at:isoOrNull(r.created_at),updated_at:isoOrNull(r.updated_at),
+    html_url:'https://github.com/UglyGameFace/RivaL/actions/runs/'+n,
+    run_attempt:Number.isSafeInteger(r.run_attempt)?r.run_attempt:null};
+}
+
+function cleanTraining(value){
+  // The living training feed (WS1 A5): the receipt publisher reads the
+  // archive training workflow's own runs and carries the newest here.
+  // verified_at must be a real run stamp from that read — anything
+  // missing or malformed drops the whole section, and the stored feed
+  // keeps its last good snapshot rather than serving a guess.
+  if(!value||typeof value!=='object')return null;
+  if(value.version!==2||value.source!=='github_actions_archive_model_training')return null;
+  if(value.workflow!=='archive-model-training.yml')return null;
+  const verified=isoOrNull(value.verified_at);
+  if(!verified)return null;
+  const latest=cleanTrainingRun(value.latest_run);
+  if(!latest||latest.updated_at!==verified)return null;
+  const recent=(Array.isArray(value.recent_runs)?value.recent_runs:[])
+    .slice(0,3).map(cleanTrainingRun).filter(Boolean);
+  return {version:2,source:value.source,workflow:value.workflow,
+    verified_at:verified,captured_at:isoOrNull(value.captured_at),
+    latest_run:latest,recent_runs:recent};
 }
 
 function sanitizeReason(reason){
@@ -617,7 +672,8 @@ function cleanAttempt(value){
   const reason=value.reason===null||value.reason===undefined?null:
     (typeof value.reason==='string'&&/^[a-z0-9_]{1,80}$/.test(value.reason)?value.reason:null);
   if(value.reason!==null&&value.reason!==undefined&&reason===null)return null;
-  return {event:value.event,run_id:runId,run_attempt:attempt,
+  return {event:value.event,dispatch_type:cleanDispatchType(value.dispatch_type),
+    run_id:runId,run_attempt:attempt,
     attempted_at:at,outcome:value.outcome,reason};
 }
 
@@ -809,6 +865,7 @@ function build(payload,identity){
       forecast_status:oneOf(h.forecast_status,['fresh','stale_or_clock_invalid','not_recorded','read_unavailable']),
       learning_status:oneOf(h.learning_status,['fresh','stale_or_clock_invalid','not_recorded','read_unavailable']),
       forecast_issued:numberOrNull(h.forecast_issued),
+      forecast_settled:numberOrNull(h.forecast_settled),
       learning_settled:numberOrNull(h.learning_settled),
       live_call_delivery:{
         status:oneOf(h.live_call_delivery?.status,['recorded','unavailable']),
@@ -875,6 +932,7 @@ function build(payload,identity){
     github:cleanGithub(payload.github,identity),
     performance:cleanPerformance(payload.performance),
     live_grading:cleanLiveGrading(payload.live_grading),
+    training:cleanTraining(payload.training),
     limitations:['This is a timestamped read-only receipt, not continuously live health','Changed weights do not prove an after-cost edge','Drive report existence does not prove host import or shadow issuance']
   };
 }
@@ -1172,7 +1230,7 @@ export default {
   const u=new URL(req.url);
   if(req.method==='GET'&&u.pathname==='/health')return reply({ok:true,receiver:'rival-evidence-collector',read_only_sources:true});
   if(req.method==='GET'&&u.pathname==='/github-snapshot'){const data=await storeGetJson(env,'github-snapshot');return reply(data||{status:'unavailable',reason:'github_snapshot_not_yet_published'},200,'public,max-age=60');}
-  if(req.method==='GET'&&u.pathname==='/training-snapshot'){const data=await storeGetJson(env,'training-report-20261112');return reply(data||{status:'unavailable'},200,'public,max-age=3600');}
+  if(req.method==='GET'&&u.pathname==='/training-snapshot'){const live=await storeGetJson(env,'training-report-latest');const data=live||await storeGetJson(env,'training-report-20261112');return reply(data||{status:'unavailable'},200,'public,max-age=3600');}
   if(req.method==='GET'&&u.pathname==='/history'){const records=await storeGetJson(env,'metrics-series');return reply({source:'signed-github-actions',points:Array.isArray(records)?records:[]},200,'public,max-age=60');}
   // Live stream relay (LIVE-RELAY-SPEC.md): the bot pushes signed delta
   // batches here because nothing can connect inbound to it. The receipt
@@ -1299,6 +1357,7 @@ export default {
     await storePut(env,'metrics-series',JSON.stringify(entries));
 
     if(clean.github){await storePut(env,'github-snapshot',JSON.stringify(clean.github));}
+    if(clean.training){await storePut(env,'training-report-latest',JSON.stringify(clean.training));}
     // Reliability bookkeeping (Delivery 1): the last successful signed
     // publication, per-source last-success / last-error, and the attempt
     // history are kept apart from the snapshot so a failed run can still
@@ -1307,6 +1366,7 @@ export default {
     // block used to cost five puts plus a write-only per-run archive.
     const attemptEntry={run_id:identity.runId,
       event:clean.collection?clean.collection.event:'unknown',
+      dispatch_type:clean.collection?clean.collection.dispatch_type:null,
       attempted_at:clean.collection?clean.collection.attempted_at:clean.captured_at,
       received_at:clean.received_at,outcome:'accepted',reason:null};
     const book=await readBookkeeping(env);
@@ -1315,7 +1375,7 @@ export default {
     book.last_publication={run_id:identity.runId,captured_at:clean.captured_at,
       received_at:clean.received_at,event:attemptEntry.event};
     book.last_attempt=attemptEntry;
-    if(attemptEntry.event==='schedule')book.last_schedule_attempt=attemptEntry;
+    if(isScheduledCadence(attemptEntry))book.last_schedule_attempt=attemptEntry;
     await writeBookkeeping(env,book);
     return reply({status:'accepted',run_id:identity.runId,captured_at:clean.captured_at},202);
   }
@@ -1332,11 +1392,12 @@ export default {
     try{attempt=cleanAttempt(JSON.parse(raw))}catch(e){return reply({error:'invalid_receipt',reason:'malformed_token'},400)}
     if(!attempt)return reply({error:'invalid_receipt',reason:'invalid_schema'},400);
     const entry={run_id:identity.runId,event:attempt.event,
+      dispatch_type:attempt.dispatch_type,
       attempted_at:attempt.attempted_at,received_at:new Date().toISOString(),
       outcome:attempt.outcome,reason:attempt.reason};
     const book=await readBookkeeping(env);
     book.last_attempt=entry;
-    if(entry.event==='schedule')book.last_schedule_attempt=entry;
+    if(isScheduledCadence(entry))book.last_schedule_attempt=entry;
     book.attempt_history=appendAttempt(book.attempt_history,entry);
     await writeBookkeeping(env,book);
     return reply({status:'accepted',run_id:identity.runId,outcome:entry.outcome},202);

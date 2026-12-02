@@ -220,6 +220,13 @@ class Settings(BaseSettings):
     # Three CLOB credentials are used ONLY for the read-only live WS auth.
     # Never use a private wallet key or create/place any trading orders.
     rival_polybolt_enabled: bool = Field(default=True)
+
+    # Engine rebuild S5: the composed engine (Desk trigger proposes,
+    # full-context learner decides, disagreements recorded as vetoes)
+    # composes its shadow ledger only while ENABLED. CALLMAKER stays
+    # False through S5 — flipping it is the S6 cutover, not a deploy.
+    rival_composed_engine_enabled: bool = Field(default=False)
+    rival_composed_engine_callmaker: bool = Field(default=False)
     polymarket_clob_api_key: SecretStr | None = Field(default=None)
     polymarket_clob_api_secret: SecretStr | None = Field(default=None)
     polymarket_clob_api_passphrase: SecretStr | None = Field(default=None)

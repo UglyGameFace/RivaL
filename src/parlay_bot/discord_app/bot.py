@@ -3455,6 +3455,9 @@ class RivalDiscordClient(discord.Client):
         against recorded terminal outcomes.
         """
         await self.wait_until_ready()
+        from parlay_bot.perpetuals import (
+            polymarket_composed as _composed,
+        )
         from parlay_bot.perpetuals import polymarket_trigger as _trigger
         from parlay_bot.perpetuals import (
             polymarket_trigger_measurement as _measurement,
@@ -3463,14 +3466,29 @@ class RivalDiscordClient(discord.Client):
 
         challenger = _trigger.PolymarketTriggerChallenger(self.store)
         measurement = _measurement.TriggerLearnerMeasurement(self.store)
+        composed = _composed.PolymarketComposedEngine(self.store)
         parity = _trigger_ws.TriggerParityRecorder(self.store)
         try:
             await asyncio.to_thread(challenger.initialize)
             await asyncio.to_thread(measurement.initialize)
+            await asyncio.to_thread(composed.initialize)
             await asyncio.to_thread(parity.initialize)
         except Exception:  # noqa: BLE001 - shadow lane never blocks startup
             _LOG.exception("RivaL trigger challenger initialization failed")
             return
+        self._composed_engine = composed
+        self._composed_enabled = bool(
+            self.settings.rival_composed_engine_enabled)
+        _LOG.info(
+            "RivaL composed engine (shadow) enabled=%s callmaker=%s "
+            "model=%s proposer=%s",
+            self._composed_enabled,
+            bool(self.settings.rival_composed_engine_callmaker),
+            _composed.MODEL, _composed.PROPOSER_MODEL)
+        if self._composed_enabled:
+            self._spawn_worker(
+                self._composed_sweep_loop(composed),
+                name="composed-engine-sweep")
         _LOG.info(
             "RivaL trigger challenger live (shadow) variants=%s scopes=%d: %s",
             [variant.model for variant in _trigger.VARIANTS],
@@ -3499,6 +3517,26 @@ class RivalDiscordClient(discord.Client):
                     http, client,
                     asset=asset, window_seconds=window_seconds)
                 for asset, window_seconds in _trigger.SCOPES))
+
+    async def _composed_sweep_loop(self, composed) -> None:
+        """Slice S5 replay sweep: compose any base-variant S2 read
+        that has no composed decision yet (the pre-S5 backlog,
+        watcher-raced fires, restarts). A decision is a pure function
+        of the recorded read + call, so replay writes exactly what
+        live composition would have. Runs only while the composed
+        engine's enable flag is on; the flag is the kill switch."""
+        while not self.is_closed():
+            try:
+                counts = await asyncio.to_thread(composed.compose_pending)
+                if counts.get("composed"):
+                    _LOG.info(
+                        "RivaL composed engine sweep composed=%s "
+                        "by_decision=%s", counts["composed"],
+                        {key: counts[key] for key in
+                         ("agree", "veto", "cold", "unavailable")})
+            except Exception:  # noqa: BLE001 - shadow only, never fatal
+                _LOG.exception("RivaL composed engine sweep failed")
+            await asyncio.sleep(120)
 
     async def _measure_trigger_fire(self, measurement, fire) -> None:
         """Slice S2: read the full-context learner at one trigger fire.
@@ -3530,6 +3568,22 @@ class RivalDiscordClient(discord.Client):
             _LOG.info(
                 "RivaL trigger S2 measurement slug=%s variant=%s state=%s",
                 fire["slug"], fire["trigger_model"], state)
+            # Slice S5: compose the base variant's fires into the
+            # composed engine's shadow ledger, from the read just
+            # recorded. Other variants are measured, not composed —
+            # the base rule is the proposer. Flag off = no writes.
+            composed = getattr(self, "_composed_engine", None)
+            if (composed is not None
+                    and getattr(self, "_composed_enabled", False)):
+                from parlay_bot.perpetuals.polymarket_trigger import (
+                    MODEL as _BASE_MODEL,
+                )
+                if fire["trigger_model"] == _BASE_MODEL:
+                    decision = await asyncio.to_thread(
+                        composed.compose_for_slug, fire["slug"])
+                    _LOG.info(
+                        "RivaL composed engine slug=%s decision=%s",
+                        fire["slug"], decision)
         except Exception:  # noqa: BLE001 - measurement only, never fatal
             _LOG.exception("RivaL trigger S2 measurement failed slug=%s",
                            fire.get("slug"))

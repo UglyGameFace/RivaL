@@ -92,6 +92,9 @@ from parlay_bot.perpetuals.okx_history_recovery import OkxHistoryRecovery
 from parlay_bot.perpetuals.options_surface import OptionsSurfaceRecorder
 from parlay_bot.perpetuals.paper_ledger import PaperLedger
 from parlay_bot.perpetuals.phemex_history_recovery import PhemexHistoryRecovery
+from parlay_bot.perpetuals.pmus_calls import PmusCalls
+from parlay_bot.perpetuals.pmus_gate import PmusGate
+from parlay_bot.perpetuals.pmus_outcomes import PmusOutcomeSettler
 from parlay_bot.perpetuals.pmus_updown import PmusUpDownRecorder
 from parlay_bot.perpetuals.polybolt_twap import PolyBoltTWAP
 from parlay_bot.perpetuals.polymarket_research import PolymarketResearch
@@ -742,6 +745,12 @@ class RivalDiscordClient(discord.Client):
         # Silent: no issuance, no grading, no Discord output.
         self.pmus_updown = PmusUpDownRecorder(self.store)
         self._pmus_collection_task: asyncio.Task[None] | None = None
+        # Slice 2: baseline issuance (shadow-recorded), venue-result
+        # grading, and the evaluation-only PMUS gate (no promotion
+        # effect). Driven inside the PMUS collection loop below.
+        self.pmus_calls = PmusCalls(self.store)
+        self.pmus_outcomes = PmusOutcomeSettler(self.store)
+        self.pmus_gate = PmusGate(self.store)
         self.kalshi_forward = KalshiForwardResearch(self.store)
         self.kalshi_browser = KalshiCryptoBrowser(forward=self.kalshi_forward)
         # Owner-triggered personal-only reference; never feed to AI,
@@ -2821,6 +2830,9 @@ class RivalDiscordClient(discord.Client):
         """
         await self.wait_until_ready()
         await asyncio.to_thread(self.pmus_updown.initialize)
+        await asyncio.to_thread(self.pmus_calls.initialize)
+        await asyncio.to_thread(self.pmus_outcomes.initialize)
+        await asyncio.to_thread(self.pmus_gate.initialize)
         async with httpx.AsyncClient(
                 timeout=httpx.Timeout(30.0)) as client:
             while not self.is_closed():
@@ -2835,6 +2847,35 @@ class RivalDiscordClient(discord.Client):
                 else:
                     _LOG.info(
                         "RivaL PMUS snapshot cycle receipt=%s", receipt)
+                # Slice 2 lane steps, each failure-isolated like the
+                # collection step above: baseline issuance on every
+                # iteration (windows are rolling; eligibility is per
+                # market), then venue settlement whenever due exist.
+                if self.settings.rival_pmus_issuance_enabled:
+                    try:
+                        receipt = await self.pmus_calls.issue(now=now)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001 - lane-local
+                        _LOG.exception("RivaL PMUS issuance cycle failed")
+                    else:
+                        if receipt.get("issued"):
+                            _LOG.info(
+                                "RivaL PMUS issuance receipt=%s", receipt)
+                    try:
+                        due = await asyncio.to_thread(
+                            self.pmus_outcomes.due_count, now)
+                        if due:
+                            receipt = await self.pmus_outcomes.settle(
+                                client, now=now)
+                            if receipt.get("graded"):
+                                _LOG.info(
+                                    "RivaL PMUS outcome receipt=%s",
+                                    receipt)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001 - lane-local
+                        _LOG.exception("RivaL PMUS outcome cycle failed")
                 await asyncio.sleep(
                     self.settings.rival_pmus_collection_seconds)
 

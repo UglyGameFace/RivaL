@@ -118,6 +118,12 @@ class Settings(BaseSettings):
     # keep 35 days via retention.AGED_TABLES.
     rival_pmus_lane_enabled: bool = Field(default=True)
     rival_pmus_collection_seconds: int = Field(default=30, ge=15, le=3600)
+    # Slice 2: baseline issuance (pmus-baseline-v1) + venue-published
+    # grading + the evaluation-only PMUS gate, driven inside the PMUS
+    # collection loop. Issuance is shadow-recorded: calls are graded
+    # against the market price frozen at issuance and the gate's
+    # verdict has no promotion effect anywhere.
+    rival_pmus_issuance_enabled: bool = Field(default=True)
     # Self-learning challenger (stock-learner-v1, 2026-12-01): shadow
     # issuance alongside the baseline plus online updates from the
     # baseline's venue grades. Shadow only -- no live behavior, panel

@@ -1,0 +1,240 @@
+"""Slice S5 — the composed engine in shadow: the Desk trigger (base
+variant) proposes, the full-context learner decides from its S2 read,
+disagreements are recorded as vetoes (never flips), cold reads are
+recorded as cold (never as agreement, never as vetoes), and every
+decision is keyed to the S2 read behind it — no read, no row."""
+import hashlib
+from datetime import UTC, datetime
+
+import pytest
+
+from parlay_bot.perpetuals.model_checkpoints import canonical
+from parlay_bot.perpetuals.polymarket_composed import (
+    MODEL,
+    PolymarketComposedEngine,
+    decide,
+)
+from parlay_bot.perpetuals.polymarket_learning import (
+    polymarket_fee,
+    polymarket_scheduled_fee_rate,
+)
+from parlay_bot.perpetuals.polymarket_trigger import (
+    MODEL as BASE_MODEL,
+)
+from parlay_bot.perpetuals.polymarket_trigger import (
+    PolymarketTriggerChallenger,
+)
+from parlay_bot.perpetuals.polymarket_trigger_measurement import (
+    TriggerLearnerMeasurement,
+)
+from parlay_bot.storage.hot import SQLiteHotStore
+
+WS = 1_796_184_000
+ISSUED = datetime.fromtimestamp(WS + 181, UTC)
+
+
+def _store(tmp_path):
+    store = SQLiteHotStore(tmp_path / "s5.sqlite")
+    challenger = PolymarketTriggerChallenger(store)
+    challenger.initialize()
+    TriggerLearnerMeasurement(store).initialize()
+    engine = PolymarketComposedEngine(store)
+    engine.initialize()
+    with store.connect() as conn:
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS rival_polymarket_ai_outcomes (
+                slug TEXT PRIMARY KEY, condition_id TEXT NOT NULL,
+                direction TEXT NOT NULL, resolved_at TEXT NOT NULL,
+                observed_at TEXT NOT NULL, receipt_sha256 TEXT NOT NULL,
+                receipt_json TEXT NOT NULL
+            );
+        """)
+    return store, challenger, engine
+
+
+def _slug(asset="BTC", window=900):
+    unit = {300: "5m", 900: "15m", 3600: "1h"}[window]
+    return f"{asset.lower()}-updown-{unit}-{WS}"
+
+
+def _call(challenger, *, slug=None, direction="Up", entry=0.77,
+          model=BASE_MODEL, asset="BTC", window=900):
+    slug = slug or _slug(asset, window)
+    inserted = challenger.record_call(
+        slug=slug, condition_id=f"cond-{slug}",
+        resolution_source="polymarket", window_start=WS,
+        issued_at=ISSUED, direction=direction, entry_price=entry,
+        mid_price=entry - 0.005, up_ask=entry, down_ask=0.24,
+        displacement=0.001, reference_price=100.0, spot_price=100.1,
+        trigger_meta={}, model=model, asset=asset, window_seconds=window)
+    assert inserted
+    return slug
+
+
+def _read(store, *, slug, state="ok", learner_direction="UP",
+          probability=0.62, trigger_model=BASE_MODEL,
+          trigger_direction="UP", entry=0.77, asset="BTC", horizon=15):
+    evidence = canonical({"slug": slug, "state": state})
+    with store.connect() as conn:
+        conn.execute(
+            """INSERT INTO rival_poly_trigger_learner_reads
+               (trigger_model,slug,condition_id,asset,horizon,
+                resolution_source,recorded_at,trigger_direction,
+                entry_price,learner_model,learner_state,state_detail,
+                probability_up,learner_direction,weights_sha256,
+                weights_updates,features_json,evidence_sha256,
+                evidence_json)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (trigger_model, slug, f"cond-{slug}", asset, horizon,
+             "polymarket", ISSUED.isoformat(), trigger_direction, entry,
+             "polymarket-fullcontext-logistic-v1", state,
+             None if state == "ok" else "seeded", probability,
+             learner_direction, "ab" * 32, 137, None,
+             hashlib.sha256(evidence.encode()).hexdigest(), evidence),
+        )
+
+
+def _outcome(store, *, slug, direction):
+    with store.connect() as conn:
+        conn.execute(
+            """INSERT INTO rival_polymarket_ai_outcomes
+               (slug,condition_id,direction,resolved_at,observed_at,
+                receipt_sha256,receipt_json)
+               VALUES (?,?,?,?,?,?,?)""",
+            (slug, f"cond-{slug}", direction, ISSUED.isoformat(),
+             ISSUED.isoformat(), "cd" * 32, "{}"),
+        )
+
+
+def _decisions(store):
+    with store.connect() as conn:
+        return conn.execute(
+            "SELECT * FROM rival_poly_composed_decisions").fetchall()
+
+
+def test_decide_semantics():
+    assert decide(learner_state="ok", learner_direction="UP",
+                  trigger_direction="UP") == "agree"
+    assert decide(learner_state="ok", learner_direction="DOWN",
+                  trigger_direction="UP") == "veto"
+    # A cold read never vetoes and never agrees — even when its
+    # would-be direction opposes the proposal.
+    assert decide(learner_state="cold", learner_direction="DOWN",
+                  trigger_direction="UP") == "cold"
+    assert decide(learner_state="cold", learner_direction="UP",
+                  trigger_direction="UP") == "cold"
+    for state in ("no_weights", "missing_features", "error"):
+        assert decide(learner_state=state, learner_direction=None,
+                      trigger_direction="UP") == "unavailable"
+
+
+def test_compose_writes_exactly_one_row_chained_to_the_read(tmp_path):
+    store, challenger, engine = _store(tmp_path)
+    slug = _call(challenger)
+    _read(store, slug=slug)
+    assert engine.compose_for_slug(slug) == "agree"
+    rows = _decisions(store)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["model"] == MODEL
+    assert row["trigger_model"] == BASE_MODEL
+    assert row["decision"] == "agree"
+    assert row["entry_price"] == pytest.approx(0.77)
+    assert row["probability_up"] == pytest.approx(0.62)
+    assert row["learner_state"] == "ok"
+    # Exactly-once: composing again is a no-op.
+    assert engine.compose_for_slug(slug) is None
+    assert len(_decisions(store)) == 1
+
+
+def test_no_read_no_row(tmp_path):
+    store, challenger, engine = _store(tmp_path)
+    slug = _call(challenger)
+    assert engine.compose_for_slug(slug) == "no_read"
+    assert _decisions(store) == []
+    coverage = engine.coverage()
+    assert coverage["base_trigger_calls"] == 1
+    assert coverage["calls_without_read"] == 1
+    assert coverage["decisions_without_read"] == 0
+
+
+def test_only_the_base_variant_is_composed(tmp_path):
+    store, challenger, engine = _store(tmp_path)
+    slug = _call(challenger, model="polymarket-desk-trigger-cap80-v1")
+    _read(store, slug=slug, trigger_model="polymarket-desk-trigger-cap80-v1")
+    assert engine.compose_for_slug(slug) == "no_read"
+    counts = engine.compose_pending()
+    assert counts["composed"] == 0
+    assert _decisions(store) == []
+
+
+def test_cold_opposition_is_cold_not_veto(tmp_path):
+    store, challenger, engine = _store(tmp_path)
+    slug = _call(challenger)
+    _read(store, slug=slug, state="cold", learner_direction="DOWN",
+          probability=0.43832)
+    assert engine.compose_for_slug(slug) == "cold"
+    summary = engine.summary()
+    assert summary["by_decision"]["cold"] == 1
+    assert summary["by_decision"]["veto"] == 0
+    assert summary["by_decision"]["agree"] == 0
+    assert summary["by_learner_state"]["cold"] == 1
+    assert summary["promoted"] is False
+    assert summary["callmaker"] is False
+
+
+def test_compose_pending_replays_the_backlog_once(tmp_path):
+    store, challenger, engine = _store(tmp_path)
+    slug_a = _call(challenger, slug=_slug("BTC", 900))
+    _read(store, slug=slug_a)
+    slug_b = _call(challenger, slug=_slug("ETH", 900), asset="ETH")
+    _read(store, slug=slug_b, state="ok", learner_direction="DOWN",
+          trigger_direction="UP")
+    slug_c = _call(challenger, slug=_slug("SOL", 900), asset="SOL")
+    _read(store, slug=slug_c, state="missing_features",
+          learner_direction=None, probability=None)
+    counts = engine.compose_pending()
+    assert counts == {"agree": 1, "veto": 1, "cold": 0,
+                      "unavailable": 1, "composed": 3}
+    assert engine.compose_pending()["composed"] == 0
+    coverage = engine.coverage()
+    assert coverage["composed_decisions"] == 3
+    assert coverage["reads_without_decision"] == 0
+    assert coverage["decisions_without_read"] == 0
+
+
+def test_grading_agrees_grade_vetoes_are_evidence_only(tmp_path):
+    store, challenger, engine = _store(tmp_path)
+    slug_a = _call(challenger, slug=_slug("BTC", 900), entry=0.77)
+    _read(store, slug=slug_a, learner_direction="UP", probability=0.62)
+    slug_b = _call(challenger, slug=_slug("ETH", 900), asset="ETH",
+                   entry=0.60)
+    _read(store, slug=slug_b, learner_direction="DOWN",
+          trigger_direction="UP", probability=0.31, asset="ETH")
+    engine.compose_pending()
+    _outcome(store, slug=slug_a, direction="UP")    # agreed call wins
+    _outcome(store, slug=slug_b, direction="DOWN")  # vetoed call would lose
+    summary = engine.summary()
+    assert summary["agrees"] == 1 and summary["vetoes"] == 1
+    assert summary["agreed_graded"] == 1 and summary["agreed_wins"] == 1
+    rate = polymarket_scheduled_fee_rate(
+        asset="BTC", horizon=15, issued_at=ISSUED)
+    expected_agree = (1.0 - 0.77 - polymarket_fee(0.77, rate)) * 100
+    assert summary["agreed_after_fee_mean_net_cents"] == \
+        pytest.approx(expected_agree)
+    rate_b = polymarket_scheduled_fee_rate(
+        asset="ETH", horizon=15, issued_at=ISSUED)
+    expected_vetoed = (0.0 - 0.60 - polymarket_fee(0.60, rate_b)) * 100
+    assert summary["vetoed_graded"] == 1
+    assert summary["vetoed_would_be_after_fee_mean_net_cents"] == \
+        pytest.approx(expected_vetoed)
+    # The vetoed candidate is never counted as an engine call.
+    assert summary["agreed_pending"] == 0
+
+
+def test_flags_default_to_shadow_only():
+    from parlay_bot.config import Settings
+
+    fields = Settings.model_fields
+    assert fields["rival_composed_engine_enabled"].default is False
+    assert fields["rival_composed_engine_callmaker"].default is False

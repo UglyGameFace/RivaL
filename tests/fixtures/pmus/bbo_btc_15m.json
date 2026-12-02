@@ -1,0 +1,48 @@
+{
+ "marketData": {
+  "marketSlug": "cpc-btc-updown-15m-2026-12-01-2315z",
+  "currentPx": {
+   "value": "0.2250",
+   "currency": "USD"
+  },
+  "lastTradePx": {
+   "value": "0.2300",
+   "currency": "USD"
+  },
+  "settlementPx": null,
+  "sharesTraded": "40026.5100",
+  "openInterest": "17900.9700",
+  "bestAsk": {
+   "value": "0.2300",
+   "currency": "USD"
+  },
+  "bestBid": {
+   "value": "0.2200",
+   "currency": "USD"
+  },
+  "askDepth": 77,
+  "bidDepth": 22,
+  "lastPriceSample": {
+   "longPx": {
+    "value": "0.2300",
+    "currency": "USD"
+   },
+   "shortPx": {
+    "value": "0.77",
+    "currency": "USD"
+   },
+   "ts": "2026-12-01T23:20:54.262776258Z"
+  },
+  "longQuote": {
+   "value": "0.2300",
+   "currency": "USD"
+  },
+  "shortQuote": {
+   "value": "0.78",
+   "currency": "USD"
+  },
+  "state": "MARKET_STATE_OPEN",
+  "bidShares": "110000",
+  "askShares": "160000"
+ }
+}

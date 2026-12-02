@@ -1,0 +1,559 @@
+{
+ "events": [
+  {
+   "id": "335057",
+   "chatChannel": {
+    "id": "commodity-updown-wti-15m",
+    "type": "CHAT_CHANNEL_TYPE_MESSAGING",
+    "chatMemberCount": 7808
+   },
+   "ticker": "wti-updown-15m-2026-12-01-2315z",
+   "slug": "wti-updown-15m-2026-12-01-2315z",
+   "title": "WTI Crude Up or Down 15m",
+   "description": "WTI Crude Up or Down 15m",
+   "startDate": "2026-12-01T23:15:00Z",
+   "endDate": "2026-12-01T23:30:00Z",
+   "image": "https://polymarket-upload.s3.us-east-2.amazonaws.com/us-logos/oil-and-gas/oil-e79fba47bad10ec0353ce8ea9009c73b4cb2cd4ab1e2f4bdbcb2930a03e9e76f.png",
+   "imageDisplayType": "IMAGE_DISPLAY_TYPE_LOGO",
+   "active": true,
+   "closed": false,
+   "archived": false,
+   "category": "finance",
+   "createdAt": "2026-12-01T11:34:01Z",
+   "updatedAt": "2026-12-01T23:15:00Z",
+   "startTime": "2026-12-01T23:15:00Z",
+   "seriesSlug": "wti-updown-15m",
+   "period": "NS",
+   "live": true,
+   "ended": false,
+   "markets": [
+    {
+     "id": "3110866",
+     "question": "WTI Crude Up or Down 15m",
+     "slug": "cpwtif-wti-updown-15m-2026-12-01-2315z",
+     "endDate": "2026-12-02T00:00:00Z",
+     "category": "finance",
+     "startDate": "2026-12-01T11:15:15Z",
+     "description": "This market will settle to Up if the price of WTI crude oil futures at 6:30PM ET on Dec 1, 2026 is greater than or equal to the price of WTI crude oil futures at 6:15PM ET on Dec 1, 2026. Otherwise, this market will settle to Down. Outcome sourced from Chainlink.\n\nThe price of WTI crude oil futures used for settlement is the mid price published in the Chainlink US Oil futures mid price data stream (NY-USOIL/USD-Streams-FuturesPrice), rounded to the nearest cent (0.005 rounds up to 0.01). Chainlink calculates this mid price from bid and ask quotes for the front-month WTI crude oil futures contract. Chainlink determines which contract month the stream follows and when it moves to the next one, and the published price is used without adjusting for that change. It is not a traded price or an exchange settlement price. Only prices published while the stream marks the market as open count. For the full contract terms, including what happens if a price is missing or wrong, see the product terms at https://polymarketexchange.com/files/product-terms/CPWTIF.pdf.",
+     "active": true,
+     "marketType": "",
+     "closed": false,
+     "createdAt": "2026-12-01T11:34:01Z",
+     "updatedAt": "2026-12-01T23:15:21Z",
+     "archived": false,
+     "orderPriceMinTickSize": 0.01,
+     "gameStartTime": "2026-12-01T23:15:00Z",
+     "manualActivation": false,
+     "sportsMarketType": "",
+     "marketSides": [
+      {
+       "id": "6221048",
+       "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+       "identifier": "cpwtif-wti-updown-15m-2026-12-01-2315z",
+       "createdAt": "2026-12-01T11:34:01Z",
+       "updatedAt": "2026-12-01T11:34:01Z",
+       "description": "Yes",
+       "price": "0.7600",
+       "marketId": 3110866,
+       "long": true,
+       "quote": {
+        "value": "0.8100",
+        "currency": "USD"
+       },
+       "tradable": true
+      },
+      {
+       "id": "6221049",
+       "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+       "identifier": "cpwtif-wti-updown-15m-2026-12-01-2315z",
+       "createdAt": "2026-12-01T11:34:01Z",
+       "updatedAt": "2026-12-01T11:34:01Z",
+       "description": "No",
+       "price": "0.8100",
+       "marketId": 3110866,
+       "long": false,
+       "quote": {
+        "value": "0.24",
+        "currency": "USD"
+       },
+       "tradable": true
+      }
+     ],
+     "outcomes": "[\"Yes\",\"No\"]",
+     "outcomePrices": "[\"0.7600\",\"0.8100\"]",
+     "ep3Status": "OPEN",
+     "status": "MARKET_STATUS_OPEN",
+     "assetPriceTerms": {
+      "marketType": "ASSET_PRICE_MARKET_TYPE_UP_DOWN",
+      "asset": {
+       "assetClass": "ASSET_CLASS_COMMODITY",
+       "symbol": "wti"
+      },
+      "indexSymbol": "",
+      "horizon": "15m",
+      "windowStart": "2026-12-01T23:15:00Z",
+      "windowEnd": "2026-12-01T23:30:00Z",
+      "priceToBeat": {
+       "value": "86.07",
+       "currency": "USD"
+      },
+      "strike": null,
+      "rangeLower": null,
+      "rangeUpper": null,
+      "rangeKind": "ASSET_PRICE_RANGE_KIND_UNSPECIFIED",
+      "direction": "ASSET_PRICE_DIRECTION_UNSPECIFIED",
+      "settlementPrice": null,
+      "chart": {
+       "ranges": [
+        {
+         "kind": "ASSET_PRICE_CHART_KIND_LIVE",
+         "span": "30s",
+         "bucket": "ASSET_PRICE_BUCKET_1S"
+        },
+        {
+         "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+         "span": "900s",
+         "bucket": "ASSET_PRICE_BUCKET_1S"
+        },
+        {
+         "kind": "ASSET_PRICE_CHART_KIND_LOOKBACK",
+         "span": "3600s",
+         "bucket": "ASSET_PRICE_BUCKET_5S"
+        }
+       ],
+       "resolved": {
+        "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+        "span": "900s",
+        "bucket": "ASSET_PRICE_BUCKET_1S"
+       },
+       "color": {
+        "light": "#936239",
+        "dark": "#B57E4A"
+       },
+       "axis": {
+        "headroom": 0.15,
+        "expandRate": 0.22,
+        "contractRate": 0.03,
+        "snap": 0.001,
+        "tickCount": 5,
+        "minSpan": {
+         "value": "0.05",
+         "currency": "USD"
+        }
+       }
+      },
+      "priceDecimals": 2,
+      "assetName": "WTI",
+      "priceUnit": "bbl",
+      "nextWindowStart": "2026-12-01T23:30:00Z",
+      "contractMonth": "2027-01",
+      "pendingPriceToBeat": null
+     },
+     "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_UNSPECIFIED",
+     "hidden": false,
+     "tags": [],
+     "title": "WTI Crude Up or Down 15m",
+     "subtitle": "Dec 1, 6:15PM - 6:30PM",
+     "feeCoefficient": 0.095,
+     "bestBidQuote": {
+      "value": "0.7600",
+      "currency": "USD"
+     },
+     "bestAskQuote": {
+      "value": "0.8100",
+      "currency": "USD"
+     },
+     "titleShort": "WTI Crude Up or Down 15m",
+     "ep3SyncedAt": "2026-12-01T23:15:21Z",
+     "minimumTradeQty": 0.01,
+     "comboEnabled": false,
+     "politics": null,
+     "eventSubcategory": "COMMODITY",
+     "singlesRfqConfig": {
+      "enabled": true,
+      "midpointDeviation": 0.2,
+      "minOrderValueUsd": 500,
+      "maxQuoteAgeSeconds": 30,
+      "quoteWindows": [
+       {
+        "windowMs": "400"
+       }
+      ],
+      "ruleName": "singles-rfq-half-markets",
+      "version": "singles-half-markets-v3"
+     },
+     "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/CPWTIF.pdf"
+    }
+   ],
+   "participants": [],
+   "hidden": false,
+   "tags": [
+    {
+     "id": "1284",
+     "label": "Commodities",
+     "slug": "commodities",
+     "updatedAt": "2026-12-01T23:11:45Z",
+     "image": "https://static.polymarket.us/images/category-icons/noah/2026-10-26/color/commodities-34f1542ee920.png",
+     "tradable": false,
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": [],
+     "templateImage": "https://static.polymarket.us/images/category-icons/noah/2026-10-29/templates/commodities-0f788099f49e.png"
+    },
+    {
+     "id": "1440",
+     "label": "Recurring",
+     "slug": "recurring",
+     "updatedAt": "2026-12-01T23:11:45Z",
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": []
+    },
+    {
+     "id": "1444",
+     "label": "Up or Down",
+     "slug": "up-or-down",
+     "updatedAt": "2026-12-01T23:11:45Z",
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": []
+    },
+    {
+     "id": "1445",
+     "label": "15 Minutes",
+     "slug": "15M",
+     "updatedAt": "2026-12-01T23:11:45Z",
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": []
+    },
+    {
+     "id": "1446",
+     "label": "Hide From New",
+     "slug": "hide-from-new",
+     "updatedAt": "2026-12-01T23:11:45Z",
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": []
+    },
+    {
+     "id": "2248",
+     "label": "Oil & Gas",
+     "slug": "oil-and-gas",
+     "updatedAt": "2026-12-01T22:12:22Z",
+     "image": "https://static.polymarket.us/images/category-icons/oil-and-gas.png",
+     "tradable": false,
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": [],
+     "templateImage": "https://static.polymarket.us/images/category-icons/noah/2026-11-19/templates/oil-and-gas-6a47c39247cc.png"
+    },
+    {
+     "id": "2249",
+     "label": "WTI",
+     "slug": "wti",
+     "updatedAt": "2026-12-01T22:12:22Z",
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": []
+    }
+   ],
+   "teams": [],
+   "sortType": "manual",
+   "marketGroups": [],
+   "streamProvider": "",
+   "streamRequiresAuth": false,
+   "combos": {
+    "enabled": false
+   },
+   "fixtureId": "",
+   "insiderTradingRules": null,
+   "payoutEstimateMessage": "",
+   "payoutEstimateTime": "",
+   "liveStartTime": "",
+   "liveEndTime": ""
+  },
+  {
+   "id": "333143",
+   "chatChannel": {
+    "id": "commodity-updown-wti-24h",
+    "type": "CHAT_CHANNEL_TYPE_MESSAGING",
+    "chatMemberCount": 518
+   },
+   "ticker": "wti-updown-1d-2026-12-01-2315z",
+   "slug": "wti-updown-1d-2026-12-01-2315z",
+   "title": "WTI Crude Up or Down Daily",
+   "description": "WTI Crude Up or Down Daily",
+   "startDate": "2026-12-01T23:15:00Z",
+   "endDate": "2026-12-02T22:00:00Z",
+   "image": "https://polymarket-upload.s3.us-east-2.amazonaws.com/us-logos/oil-and-gas/oil-e79fba47bad10ec0353ce8ea9009c73b4cb2cd4ab1e2f4bdbcb2930a03e9e76f.png",
+   "imageDisplayType": "IMAGE_DISPLAY_TYPE_LOGO",
+   "active": true,
+   "closed": false,
+   "archived": false,
+   "category": "finance",
+   "createdAt": "2026-11-30T23:32:04Z",
+   "updatedAt": "2026-12-01T23:15:00Z",
+   "startTime": "2026-12-01T23:15:00Z",
+   "seriesSlug": "wti-updown-1d",
+   "period": "NS",
+   "live": true,
+   "ended": false,
+   "markets": [
+    {
+     "id": "3096319",
+     "question": "WTI Crude Up or Down Daily",
+     "slug": "cpwtif-wti-updown-1d-2026-12-01-2315z",
+     "endDate": "2026-12-02T22:30:00Z",
+     "category": "finance",
+     "startDate": "2026-11-30T23:15:17Z",
+     "description": "This market will settle to Up if the price of WTI crude oil futures at 5:00PM ET on Dec 2, 2026 is greater than or equal to the price of WTI crude oil futures at 6:15PM ET on Dec 1, 2026. Otherwise, this market will settle to Down. Outcome sourced from Chainlink.\n\nThe price of WTI crude oil futures used for settlement is the mid price published in the Chainlink US Oil futures mid price data stream (NY-USOIL/USD-Streams-FuturesPrice), rounded to the nearest cent (0.005 rounds up to 0.01). Chainlink calculates this mid price from bid and ask quotes for the front-month WTI crude oil futures contract. Chainlink determines which contract month the stream follows and when it moves to the next one, and the published price is used without adjusting for that change. It is not a traded price or an exchange settlement price. Only prices published while the stream marks the market as open count. For the full contract terms, including what happens if a price is missing or wrong, see the product terms at https://polymarketexchange.com/files/product-terms/CPWTIF.pdf.",
+     "active": true,
+     "marketType": "",
+     "closed": false,
+     "createdAt": "2026-11-30T23:32:04Z",
+     "updatedAt": "2026-12-01T23:15:21Z",
+     "archived": false,
+     "orderPriceMinTickSize": 0.01,
+     "gameStartTime": "2026-12-01T23:15:00Z",
+     "manualActivation": false,
+     "sportsMarketType": "",
+     "marketSides": [
+      {
+       "id": "6191954",
+       "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+       "identifier": "cpwtif-wti-updown-1d-2026-12-01-2315z",
+       "createdAt": "2026-11-30T23:32:04Z",
+       "updatedAt": "2026-11-30T23:32:04Z",
+       "description": "Yes",
+       "price": "0.4900",
+       "marketId": 3096319,
+       "long": true,
+       "quote": {
+        "value": "0.5200",
+        "currency": "USD"
+       },
+       "tradable": true
+      },
+      {
+       "id": "6191955",
+       "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+       "identifier": "cpwtif-wti-updown-1d-2026-12-01-2315z",
+       "createdAt": "2026-11-30T23:32:04Z",
+       "updatedAt": "2026-11-30T23:32:04Z",
+       "description": "No",
+       "price": "0.5200",
+       "marketId": 3096319,
+       "long": false,
+       "quote": {
+        "value": "0.51",
+        "currency": "USD"
+       },
+       "tradable": true
+      }
+     ],
+     "outcomes": "[\"Yes\",\"No\"]",
+     "outcomePrices": "[\"0.4900\",\"0.5200\"]",
+     "ep3Status": "OPEN",
+     "status": "MARKET_STATUS_OPEN",
+     "assetPriceTerms": {
+      "marketType": "ASSET_PRICE_MARKET_TYPE_UP_DOWN",
+      "asset": {
+       "assetClass": "ASSET_CLASS_COMMODITY",
+       "symbol": "wti"
+      },
+      "indexSymbol": "",
+      "horizon": "1d",
+      "windowStart": "2026-12-01T23:15:00Z",
+      "windowEnd": "2026-12-02T22:00:00Z",
+      "priceToBeat": {
+       "value": "86.07",
+       "currency": "USD"
+      },
+      "strike": null,
+      "rangeLower": null,
+      "rangeUpper": null,
+      "rangeKind": "ASSET_PRICE_RANGE_KIND_UNSPECIFIED",
+      "direction": "ASSET_PRICE_DIRECTION_UNSPECIFIED",
+      "settlementPrice": null,
+      "chart": {
+       "ranges": [
+        {
+         "kind": "ASSET_PRICE_CHART_KIND_LIVE",
+         "span": "60s",
+         "bucket": "ASSET_PRICE_BUCKET_1S"
+        },
+        {
+         "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+         "span": "86400s",
+         "bucket": "ASSET_PRICE_BUCKET_1M"
+        },
+        {
+         "kind": "ASSET_PRICE_CHART_KIND_LOOKBACK",
+         "span": "604800s",
+         "bucket": "ASSET_PRICE_BUCKET_15M"
+        }
+       ],
+       "resolved": {
+        "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+        "span": "86400s",
+        "bucket": "ASSET_PRICE_BUCKET_1M"
+       },
+       "color": {
+        "light": "#936239",
+        "dark": "#B57E4A"
+       },
+       "axis": {
+        "headroom": 0.15,
+        "expandRate": 0.22,
+        "contractRate": 0.03,
+        "snap": 0.001,
+        "tickCount": 5,
+        "minSpan": {
+         "value": "0.05",
+         "currency": "USD"
+        }
+       }
+      },
+      "priceDecimals": 2,
+      "assetName": "WTI",
+      "priceUnit": "bbl",
+      "nextWindowStart": "2026-12-02T23:15:00Z",
+      "contractMonth": "2027-01",
+      "pendingPriceToBeat": null
+     },
+     "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_UNSPECIFIED",
+     "hidden": false,
+     "tags": [],
+     "title": "WTI Crude Up or Down Daily",
+     "subtitle": "Dec 1, 6:15PM - Dec 2, 5:00PM",
+     "feeCoefficient": 0.095,
+     "bestBidQuote": {
+      "value": "0.4900",
+      "currency": "USD"
+     },
+     "bestAskQuote": {
+      "value": "0.5200",
+      "currency": "USD"
+     },
+     "titleShort": "WTI Crude Up or Down Daily",
+     "ep3SyncedAt": "2026-12-01T23:15:21Z",
+     "minimumTradeQty": 0.01,
+     "comboEnabled": false,
+     "politics": null,
+     "eventSubcategory": "COMMODITY",
+     "singlesRfqConfig": {
+      "enabled": true,
+      "midpointDeviation": 0.2,
+      "minOrderValueUsd": 500,
+      "maxQuoteAgeSeconds": 30,
+      "quoteWindows": [
+       {
+        "windowMs": "400"
+       }
+      ],
+      "ruleName": "singles-rfq-half-markets",
+      "version": "singles-half-markets-v3"
+     },
+     "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/CPWTIF.pdf"
+    }
+   ],
+   "participants": [],
+   "hidden": false,
+   "tags": [
+    {
+     "id": "43",
+     "label": "Daily",
+     "slug": "daily",
+     "updatedAt": "2026-12-01T23:11:45Z",
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": []
+    },
+    {
+     "id": "1284",
+     "label": "Commodities",
+     "slug": "commodities",
+     "updatedAt": "2026-12-01T23:11:45Z",
+     "image": "https://static.polymarket.us/images/category-icons/noah/2026-10-26/color/commodities-34f1542ee920.png",
+     "tradable": false,
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": [],
+     "templateImage": "https://static.polymarket.us/images/category-icons/noah/2026-10-29/templates/commodities-0f788099f49e.png"
+    },
+    {
+     "id": "1440",
+     "label": "Recurring",
+     "slug": "recurring",
+     "updatedAt": "2026-12-01T23:11:45Z",
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": []
+    },
+    {
+     "id": "1444",
+     "label": "Up or Down",
+     "slug": "up-or-down",
+     "updatedAt": "2026-12-01T23:11:45Z",
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": []
+    },
+    {
+     "id": "1446",
+     "label": "Hide From New",
+     "slug": "hide-from-new",
+     "updatedAt": "2026-12-01T23:11:45Z",
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": []
+    },
+    {
+     "id": "1450",
+     "label": "Daily Close",
+     "slug": "daily-close",
+     "updatedAt": "2026-12-01T23:11:45Z",
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": []
+    },
+    {
+     "id": "2248",
+     "label": "Oil & Gas",
+     "slug": "oil-and-gas",
+     "updatedAt": "2026-12-01T22:12:22Z",
+     "image": "https://static.polymarket.us/images/category-icons/oil-and-gas.png",
+     "tradable": false,
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": [],
+     "templateImage": "https://static.polymarket.us/images/category-icons/noah/2026-11-19/templates/oil-and-gas-6a47c39247cc.png"
+    },
+    {
+     "id": "2249",
+     "label": "WTI",
+     "slug": "wti",
+     "updatedAt": "2026-12-01T22:12:22Z",
+     "subtags": [],
+     "hub": null,
+     "featuredEventIds": []
+    }
+   ],
+   "teams": [],
+   "sortType": "manual",
+   "marketGroups": [],
+   "streamProvider": "",
+   "streamRequiresAuth": false,
+   "combos": {
+    "enabled": false
+   },
+   "fixtureId": "",
+   "insiderTradingRules": null,
+   "payoutEstimateMessage": "",
+   "payoutEstimateTime": "",
+   "liveStartTime": "",
+   "liveEndTime": ""
+  }
+ ]
+}

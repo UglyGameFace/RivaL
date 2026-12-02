@@ -109,6 +109,15 @@ class Settings(BaseSettings):
     # are graded against the market price frozen at issuance and the
     # gate's verdict has no promotion effect anywhere.
     rival_stock_issuance_enabled: bool = Field(default=True)
+    # Polymarket US Up/Down lane, slice 1 (2026-12-01): shadow
+    # collection of crypto (BTC/ETH/SOL/XRP) and WTI/natural-gas
+    # Up/Down markets plus Coinbase/Yahoo underlying proxies, on
+    # rolling windows (no session grid). Public unauthenticated reads
+    # only -- no credentials exist for this lane. Collection only and
+    # silent: no issuance, no grading, no Discord output. Snapshots
+    # keep 35 days via retention.AGED_TABLES.
+    rival_pmus_lane_enabled: bool = Field(default=True)
+    rival_pmus_collection_seconds: int = Field(default=30, ge=15, le=3600)
     # Self-learning challenger (stock-learner-v1, 2026-12-01): shadow
     # issuance alongside the baseline plus online updates from the
     # baseline's venue grades. Shadow only -- no live behavior, panel

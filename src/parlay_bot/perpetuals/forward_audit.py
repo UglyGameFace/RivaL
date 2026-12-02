@@ -18,6 +18,7 @@ from parlay_bot.perpetuals.archive_model import (
     ArchiveModelSet,
     FactoryModelSet,
     archive_calls,
+    build_contract_vectors,
     factory_calls_all,
 )
 from parlay_bot.perpetuals.calibrated_challenger import CalibratedIncumbent
@@ -60,6 +61,9 @@ from parlay_bot.perpetuals.watch_evidence import day_block_watch_evidence
 from parlay_bot.perpetuals.wild_model import wild_calls
 from parlay_bot.perpetuals.xmarket_inputs import XmarketInputs
 from parlay_bot.perpetuals.xmarket_model import XmarketModelSet, xmarket_calls
+from parlay_bot.research.archive_features import (
+    FEATURE_DIGEST as ARCHIVE_V1_DIGEST,
+)
 from parlay_bot.research.archive_features import live_vector as archive_live_vector
 from parlay_bot.research.volcal_features import live_vector as volcal_live_vector
 from parlay_bot.research.xmarket_features import live_vector as xmarket_live_vector
@@ -1307,6 +1311,9 @@ class ForwardAccuracyMonitor:
         xmarket_streams = {(v, asset_for_contract(c)): (c, q) for v, c, q in eligible}
         btc_streams = {v: (c, q) for v, c, q in eligible if asset_for_contract(c) == "BTC"}
         btc_cache: dict[str, list] = {}
+        # Factory contract dispatch: which feature contracts have an
+        # enrolled artifact per asset this cycle (read once per asset).
+        factory_digest_cache: dict[str, set[str]] = {}
         # Order-flow challenger inputs: one causal snapshot per asset per cycle.
         # v2 adds OKX/Coinbase flow and spot basis; both are graded side by side.
         # Retired Nov 5, 2026 (ISSUE_FLOW_CHALLENGERS): their stored forecasts
@@ -1437,6 +1444,7 @@ class ForwardAccuracyMonitor:
                 # no vector that cycle. Each family issues under its own
                 # kill switch below.
                 archive_vector = None
+                factory_vectors = None
                 if ((ISSUE_ARCHIVE_V1_CHALLENGERS or ISSUE_GBM_V1_CHALLENGERS
                         or ISSUE_REGIME_V2_CHALLENGERS)
                         and (archive_set is not None or gbm_set is not None
@@ -1465,6 +1473,32 @@ class ForwardAccuracyMonitor:
                             candles, asset=coin, btc_candles=btc_rows,
                             context=bundle,
                         ) if coin is not None else None
+                        # Factory families serve per-contract: build the
+                        # wider contracts' live vectors only for digests
+                        # with an enrolled artifact for this asset, keyed
+                        # by feature digest for factory_calls' dispatch.
+                        # The v1 entry is the archive vector itself, so
+                        # the v1 factory path is byte-identical to before.
+                        if archive_vector is not None and factory_set is not None:
+                            try:
+                                factory_vectors = {
+                                    ARCHIVE_V1_DIGEST: archive_vector}
+                                needed = factory_digest_cache.get(coin)
+                                if needed is None:
+                                    needed = factory_set.active_digests(
+                                        coin, now=stamp)
+                                    factory_digest_cache[coin] = needed
+                                extra = needed - {ARCHIVE_V1_DIGEST}
+                                if extra:
+                                    factory_vectors.update(
+                                        build_contract_vectors(
+                                            candles, asset=coin,
+                                            btc_candles=btc_rows,
+                                            context=bundle, digests=extra))
+                            except Exception:  # noqa: BLE001 - v1 serving continues
+                                _LOG.exception(
+                                    "RivaL factory contract vectors unavailable")
+                                factory_vectors = None
                     except Exception:  # noqa: BLE001 - optional challenger only
                         _LOG.exception("RivaL archive model inputs unavailable")
                     self._lap("challengers", mark)
@@ -1615,7 +1649,10 @@ class ForwardAccuracyMonitor:
                     if archive_vector is not None:
                         factory_items = factory_calls_all(
                             factory_set, asset=asset, horizon=horizon,
-                            vector=archive_vector, now=stamp,
+                            vector=(factory_vectors
+                                    if factory_vectors is not None
+                                    else archive_vector),
+                            now=stamp,
                         )
                     gbm_items = ()
                     if archive_vector is not None and ISSUE_GBM_V1_CHALLENGERS:

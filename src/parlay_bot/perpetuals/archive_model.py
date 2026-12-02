@@ -23,6 +23,8 @@ import json
 import logging
 import math
 import time
+from collections import Counter
+from collections.abc import Mapping
 from datetime import UTC, datetime
 
 from parlay_bot.perpetuals import offline_model_pins
@@ -332,6 +334,81 @@ KNOWN_CONTRACT_DIGESTS = {
     _features_v4.FEATURE_DIGEST: _features_v4,
 }
 
+# --- Live serving failures (loud, counted, never silent) ----------------
+# A factory artifact whose contract vector is missing or wrong-width
+# must not vanish quietly: every serving failure increments this
+# counter and logs at ERROR. The counter is in-process (it resets on
+# restart); the ERROR log lines are the durable trace.
+SERVING_FAILURES: Counter = Counter()
+
+
+def serving_failure_counts() -> dict[str, int]:
+    """Counted factory serving failures as {"family|reason": count}."""
+    return {f"{family}|{reason}": count
+            for (family, reason), count in sorted(SERVING_FAILURES.items())}
+
+
+def _record_serving_failure(family: str, asset: str, horizon: int,
+                            reason: str, digest: str | None = None) -> None:
+    SERVING_FAILURES[(family, reason)] += 1
+    _LOG.error(
+        "RivaL factory serving failure family=%s asset=%s horizon=%s "
+        "reason=%s digest=%s count=%d",
+        family, asset, horizon, reason, digest,
+        SERVING_FAILURES[(family, reason)])
+
+
+def _resolve_contract_vector(vector, digest: str):
+    """The (values, flags) built for one contract digest, or None.
+
+    ``vector`` may be a mapping {feature_digest: (values, flags)} or a
+    callable taking the digest (the live cycle's per-contract build),
+    or a bare (values, flags) tuple. A bare tuple is the v1 contract's
+    vector by provenance -- every pre-dispatch caller built exactly
+    that -- so it resolves only for the v1 digest; for any other
+    contract it is a missing vector, never a guessed fallback.
+    """
+    if vector is None:
+        return None
+    if callable(vector):
+        return vector(digest)
+    if isinstance(vector, Mapping):
+        return vector.get(digest)
+    return vector if digest == _features_v1.FEATURE_DIGEST else None
+
+
+def build_contract_vectors(candles, *, asset: str, btc_candles=None,
+                           context=None, digests) -> dict:
+    """Live (values, flags) per requested contract digest for one stream.
+
+    Each contract's own ``live_vector`` builder runs on the same raw
+    inputs the v1 vector is built from. Optional inputs no live source
+    feeds yet (perp context, prediction-market probabilities, cross-
+    venue closes, depth values) stay unset, so those groups are NaN
+    with flag 0 -- the contracts' honest-absence discipline, identical
+    to an unrestored training stream. A builder that raises or returns
+    None leaves its digest out of the mapping; an enrolled artifact
+    for that contract then fails loud in ``factory_calls`` instead of
+    silently sitting dark.
+    """
+    vectors: dict = {}
+    for digest in digests:
+        module = KNOWN_CONTRACT_DIGESTS.get(digest)
+        if module is None or digest == _features_v1.FEATURE_DIGEST:
+            continue
+        try:
+            built = module.live_vector(
+                candles, asset=asset, btc_candles=btc_candles,
+                context=context)
+        except Exception:  # noqa: BLE001 - one contract never blocks the rest
+            _LOG.exception(
+                "RivaL factory contract vector unavailable digest=%s asset=%s",
+                digest, asset)
+            continue
+        if built is not None:
+            vectors[digest] = built
+    return vectors
+
 
 def issuance_enabled(family: str) -> bool:
     """Per-family kill switch: ISSUE_<FAMILY>_CHALLENGERS, default ON."""
@@ -445,45 +522,105 @@ class FactoryModelSet:
             return clean
         return None
 
+    def active_digests(self, asset: str, *,
+                       now: datetime | None = None) -> set[str]:
+        """Known-contract digests with a usable-window artifact for asset.
+
+        A build/no-build signal for the live cycle (which contract
+        vectors are worth computing for this asset), read from the
+        stored documents' own claims. It deliberately does not run
+        full validation: an artifact that would fail ``active()``'s
+        validation only costs a vector build that goes unused, never
+        an issuance.
+        """
+        self.initialize()
+        with self.store.connect() as conn:
+            rows = conn.execute(
+                """SELECT document FROM rival_factory_models
+                   WHERE asset=?""",
+                (asset,),
+            ).fetchall()
+        stamp = now or datetime.now(UTC)
+        digests: set[str] = set()
+        for row in rows:
+            try:
+                doc = json.loads(row["document"])
+                trained = datetime.fromisoformat(str(doc["trained_through"]))
+                trained = trained if trained.utcoffset() else trained.replace(tzinfo=UTC)
+                if trained >= stamp:
+                    continue
+                digest = doc.get("feature_digest")
+                if digest in KNOWN_CONTRACT_DIGESTS:
+                    digests.add(digest)
+            except (ValueError, TypeError, KeyError):
+                continue
+        return digests
+
 
 def factory_calls(model_set, *, family: str, asset: str, horizon: int,
                   vector, now: datetime | None = None) -> list[dict]:
     """One shadow call for an enrolled factory family, or none.
 
-    Honors the per-family kill switch before anything else. v1-contract
-    artifacts serve through archive_training.probability (the artifact
-    is an archive document plus its factory block); v2-contract
-    artifacts evaluate through the shared logistic runtime. Never
-    raises: an unavailable challenger is an empty list.
+    Honors the per-family kill switch before anything else. The
+    artifact's recorded ``feature_digest`` selects the contract: the
+    live vector built for THAT contract is resolved from ``vector``
+    (see ``_resolve_contract_vector``) and served through
+    ``archive_training.probability`` under its own contract, so the
+    artifact's native feature-group masks apply exactly as trained.
+    The v1 path is the pre-dispatch behavior unchanged. A missing or
+    wrong-width contract vector fails loud (counted, ERROR-logged) --
+    never a silent skip and never a wrong-width fallback. Never
+    raises: a failed challenger is an empty list.
     """
     if model_set is None or vector is None or not issuance_enabled(family):
         return []
+    digest: str | None = None
     try:
-        values, flags = vector
-        if all(float(f) == 0 for f in flags):
-            return []
         doc = model_set.active(asset, horizon, family, now=now)
         if doc is None:
             return []
-        if doc["feature_digest"] == _features_v1.FEATURE_DIGEST:
+        digest = doc["feature_digest"]
+        contract = KNOWN_CONTRACT_DIGESTS.get(digest)
+        if contract is None:
+            _record_serving_failure(
+                family, asset, horizon, "unknown_contract_digest", digest)
+            return []
+        resolved = _resolve_contract_vector(vector, digest)
+        if resolved is None:
+            _record_serving_failure(
+                family, asset, horizon, "contract_vector_missing", digest)
+            return []
+        values, flags = resolved
+        if len(values) != len(contract.FEATURES):
+            _record_serving_failure(
+                family, asset, horizon, "width_mismatch", digest)
+            return []
+        if all(float(f) == 0 for f in flags):
+            return []
+        if digest == _features_v1.FEATURE_DIGEST:
             probability = archive_training.probability(doc, values)
         else:
-            from parlay_bot.research.logistic_runtime import calibrated_probability
-
-            probability = calibrated_probability(
-                doc, list(values), serve_clamp=archive_training.SERVE_CLAMP)
+            probability = archive_training.probability(
+                doc, values, contract=contract)
         return [{"family": family, "probability": probability,
                  "training_rows": int(doc.get("training_rows") or 0),
                  "model_sha256": doc.get("_sha256") or model_sha256(doc)}]
-    except (ValueError, KeyError, TypeError, OverflowError):
-        _LOG.warning("RivaL factory model call unavailable family=%s asset=%s horizon=%s",
-                     family, asset, horizon)
+    except (ValueError, KeyError, TypeError, OverflowError) as exc:
+        _record_serving_failure(
+            family, asset, horizon, type(exc).__name__, digest)
         return []
 
 
 def factory_calls_all(model_set, *, asset: str, horizon: int, vector,
                       now: datetime | None = None) -> list[dict]:
-    """Shadow calls for every active registry family with an artifact."""
+    """Shadow calls for every active registry family with an artifact.
+
+    ``vector`` is forwarded to ``factory_calls`` per family, where it
+    resolves by each artifact's own feature digest (a per-contract
+    mapping from the live cycle, or the legacy bare v1 tuple).
+    Non-directional label kinds (e.g. M9 leg timing) never issue here
+    by construction.
+    """
     if model_set is None or vector is None:
         return []
     from parlay_bot.research.factory import load_registry

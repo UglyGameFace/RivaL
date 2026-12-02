@@ -255,7 +255,86 @@ def build_rows(*, asset: str, month: str,
     return rows, stats
 
 
-async def existing_backfill_days(drive) -> set[str]:
+DAILY_BASE = "https://data.binance.vision/data/futures/um/daily"
+# Days whose landed file is known-incomplete and may be replaced (via the
+# Drive client's recoverable trash) when a complete rebuild is in hand:
+# the June 2026 MONTHLY mark/index zips omit 2026-06-29 entirely (measured
+# 8,352 of 8,640 bars, all four assets), so that day landed with only its
+# 00:00 row per asset. The DAILY zips for 2026-06-29 are complete.
+CORRECTABLE_DAYS = {"2026-06-29"}
+
+
+async def _fetch_daily(client: httpx.AsyncClient, asset: str, family: str,
+                       day: date) -> tuple[bytes, str]:
+    """One checksum-verified DAILY kline zip. Returns (zip bytes, sha256)."""
+    dataset = aux.FAMILIES[family][0]
+    name = f"{asset}USDT-5m-{day.isoformat()}.zip"
+    url = f"{DAILY_BASE}/{dataset}/{asset}USDT/5m/{name}"
+
+    async def _get(target: str, cap: int) -> bytes:
+        # aux.fetch_original's URL guard is pinned to the MONTHLY base;
+        # this is the same bounded streaming fetch with the daily guard.
+        if not target.startswith(DAILY_BASE + "/") or "?" in target or "#" in target:
+            raise ValueError("untrusted Binance daily source URL")
+        for attempt in range(3):
+            async with client.stream("GET", target, follow_redirects=False) as resp:
+                if resp.status_code == 404:
+                    raise HistoryImportError("Binance daily archive HTTP 404")
+                if resp.status_code in (429, 500, 502, 503, 504):
+                    if attempt == 2:
+                        raise HistoryImportError(
+                            f"Binance daily archive HTTP {resp.status_code} exhausted")
+                elif resp.status_code != 200:
+                    raise HistoryImportError(
+                        f"Binance daily archive HTTP {resp.status_code}")
+                else:
+                    buf = bytearray()
+                    async for chunk in resp.aiter_bytes():
+                        buf.extend(chunk)
+                        if len(buf) > cap:
+                            raise HistoryImportError("daily source exceeds size cap")
+                    return bytes(buf)
+            await asyncio.sleep(2 ** (attempt + 1))
+        raise AssertionError("bounded daily transport exhausted")
+
+    raw = await _get(url, aux.MAX_ZIP)
+    signed = await _get(url + ".CHECKSUM", 512)
+    digest = aux.checksum(raw, signed, file_name=name)
+    return raw, digest
+
+
+async def fill_daily_gaps(client: httpx.AsyncClient, *, asset: str,
+                          family: str, month: str,
+                          closes: dict[datetime, float]) -> list[dict]:
+    """Fill days the MONTHLY zip leaves short from the daily zips.
+
+    Returns a list of {"day", "sha256", "bars_added"} receipts. A daily
+    bar that conflicts with a monthly bar fails closed.
+    """
+    filled = []
+    for day in month_days(month):
+        day_start = datetime.combine(day, datetime.min.time()).replace(tzinfo=UTC)
+        have = sum(1 for t in closes
+                   if day_start <= t < day_start + timedelta(days=1))
+        if have >= 288:
+            continue
+        raw, digest = await _fetch_daily(client, asset, family, day)
+        daily = parse_kline_closes(_zip_csv(
+            raw, expected_name=f"{asset}USDT-5m-{day.isoformat()}.csv"))
+        added = 0
+        for when, close in daily.items():
+            if when in closes and closes[when] != close:
+                raise HistoryImportError(
+                    f"daily/monthly {family} conflict for {asset} at {when}")
+            if when not in closes:
+                closes[when] = close
+                added += 1
+        filled.append({"day": day.isoformat(), "sha256": digest,
+                       "bars_added": added})
+    return filled
+
+
+async def existing_backfill_days(drive) -> dict[str, str]:
     """UTC days whose records file is already landed in the history folder.
 
     Day files are append-only (a saved day is never rewritten -- the
@@ -268,11 +347,11 @@ async def existing_backfill_days(drive) -> set[str]:
     prefix = f"rival-records__{TABLE}__"
     q = (f"'{drive._escape_query(folder)}' in parents and trashed = false "
          f"and name contains '{drive._escape_query(prefix)}'")
-    days: set[str] = set()
+    days: dict[str, str] = {}
     page = None
     for _ in range(12):
         params = {"q": q, "spaces": "drive", "pageSize": 1000,
-                  "fields": "nextPageToken,files(name,parents,trashed)"}
+                  "fields": "nextPageToken,files(id,name,parents,trashed)"}
         if page:
             params["pageToken"] = page
         response = await drive._client.get(
@@ -284,7 +363,7 @@ async def existing_backfill_days(drive) -> set[str]:
         for f in doc.get("files") or ():
             name = str(f.get("name") or "")
             if name.startswith(prefix) and name.endswith(".ndjson.gz"):
-                days.add(name[len(prefix):-len(".ndjson.gz")])
+                days[name[len(prefix):-len(".ndjson.gz")]] = str(f.get("id") or "")
         page = doc.get("nextPageToken")
         if page is None:
             return days
@@ -362,6 +441,17 @@ async def collect(*, drive, client: httpx.AsyncClient, out_dir: Path,
                     mark_raw, expected_name=f"{asset}USDT-5m-{month}.csv"))
                 index_closes = parse_kline_closes(_zip_csv(
                     index_raw, expected_name=f"{asset}USDT-5m-{month}.csv"))
+                for family, closes in (("mark", mark_closes),
+                                       ("index", index_closes)):
+                    filled = await fill_daily_gaps(
+                        client, asset=asset, family=family, month=month,
+                        closes=closes)
+                    for receipt in filled:
+                        manifest["source_original_sha256"][
+                            f"{family}Daily/{asset}USDT-{receipt['day']}"] = \
+                            receipt["sha256"]
+                        manifest.setdefault("daily_gap_fills", []).append(
+                            {"asset": asset, "family": family, **receipt})
                 funding = parse_funding(_zip_csv(
                     fund_raw, expected_name=f"{asset}USDT-fundingRate-{month}.csv"))
                 metrics_by_day: dict[date, dict] = {}
@@ -398,11 +488,30 @@ async def collect(*, drive, client: httpx.AsyncClient, out_dir: Path,
             # Land the month's day files only once ALL assets are in, so
             # each day file holds every asset's rows for that UTC day.
             for day_iso, day_rows in sorted(by_day.items()):
-                if day_iso in landed_days:
+                if day_iso in landed_days and not (
+                        day_iso in CORRECTABLE_DAYS and len(day_rows) >= 1000):
                     manifest["per_day"][day_iso] = {
                         "rows": len(day_rows), "sha256": None,
                         "already_landed": True}
                     continue
+                if day_iso in landed_days:
+                    # Known-incomplete landed day + a complete rebuild in
+                    # hand: trash the old object (recoverable, 30 days)
+                    # via the Drive client's own correction path, then
+                    # land the complete file under the same batch.
+                    old = await drive._find_batch_object(
+                        parent_id=drive.folders.history,
+                        batch_id=f"records-{TABLE}-{day_iso}", kind="history")
+                    if old is None:
+                        raise HistoryImportError(
+                            f"correctable day {day_iso} not found by batch")
+                    await drive._trash_file(old)
+                    manifest.setdefault("corrected_days", []).append({
+                        "day": day_iso, "trashed_file_id": old.file_id,
+                        "rows_before": "incomplete (see prior manifest)",
+                        "rows_after": len(day_rows),
+                        "reason": "monthly mark/index zips omit this day; "
+                                  "daily zips are complete"})
                 day_rows.sort(key=lambda r: (r["observed_at"], r["contract"]))
                 path = out_dir / f"rival-records__{TABLE}__{day_iso}.ndjson.gz"
                 # Deterministic gzip (mtime=0): a re-run must reproduce the

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Bot-host stdin receiver for Virginia watcher issuance records.
 
 Reads signed record lines from stdin, verifies them against

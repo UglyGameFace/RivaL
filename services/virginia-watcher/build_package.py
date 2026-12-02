@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Assemble the Virginia watcher Discloud package (zip) from the
 repo tree: the service's own files at the root plus the bot's src/
 tree the watcher modules import. Run from anywhere:

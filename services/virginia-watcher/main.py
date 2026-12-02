@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """RivaL Virginia Watcher — Discloud app entry point.
 
 Runs the trigger hot path (the bot's own polymarket_trigger /

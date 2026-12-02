@@ -13,6 +13,16 @@ every Discord reader already point-reads. The bot keeps driving until
 ``RIVAL_PROMOTION_WORKER_DRIVEN`` is set on the bot, so exactly one
 process writes at any time.
 
+Slice 3 (board-feed reroute, 2026-12-02): behind
+``RIVAL_BOARD_FEED_ENABLED`` (default OFF) a third loop runs
+``parlay_bot.perpetuals.board_feed`` -- the lean, bounded-memory
+replacement for the evidence-board receipt process that used to be
+injected into the bot's container. It computes the board's
+live-grading blocks, perp-context census and paired-score scopes from
+Postgres and, only when ``RIVAL_BOARD_FEED_PUSH`` is also set, pushes
+them over the existing HMAC live-stream relay. With push off it is a
+shadow: cycles compute and log payload digests only.
+
 The deployment zip carries this folder's files at the app root together
 with the repo's ``src/`` tree (the same layout the bot's root ``main.py``
 expects), so the package is importable after the path bootstrap below.
@@ -79,6 +89,15 @@ def promotion_shadow_mode() -> bool:
     return _env_flag("RIVAL_WORKER_PROMOTION_SHADOW")
 
 
+def board_feed_enabled() -> bool:
+    """The evidence-board feed is opt-in (default OFF): the thread
+    exists only when RIVAL_BOARD_FEED_ENABLED is explicitly truthy.
+    Its own RIVAL_BOARD_FEED_PUSH flag (in board_feed) gates whether
+    cycles publish or only compute and log digests."""
+    return os.environ.get("RIVAL_BOARD_FEED_ENABLED", "").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
 def _supervise(name: str, loop, store, *, shadow: bool) -> None:
     """Run one job loop forever; a loop that ever exits is restarted.
 
@@ -126,6 +145,16 @@ def main() -> None:
             args=("promotion", promotion_run_forever, store),
             kwargs={"shadow": promotion_shadow}, daemon=True),
     ]
+    if board_feed_enabled():
+        from parlay_bot.perpetuals.board_feed import (
+            run_forever as board_feed_run_forever,
+        )
+
+        _LOG.info("board feed thread enabled")
+        threads.append(threading.Thread(
+            target=_supervise, name="rival-worker-board-feed",
+            args=("board-feed", board_feed_run_forever, store),
+            kwargs={"shadow": False}, daemon=True))
     for thread in threads:
         thread.start()
     while True:

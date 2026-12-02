@@ -15,8 +15,11 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 
+import httpx
+
 from parlay_bot.perpetuals.pmus_targets import (
     SERIES_SPECS,
+    PmusTargetSeriesSpec,
     PmusTargetsRecorder,
     deribit_currency,
     discover_markets,
@@ -221,17 +224,10 @@ def test_recorder_round_trip_and_first_discovery_only(tmp_path):
 # rows in ~3 h against 88 snapshots. The fake gateway below 429s
 # BBO calls after a budget, like the venue did in production.
 
-import httpx as _httpx
-
-from parlay_bot.perpetuals.pmus_targets import (
-    PmusTargetSeriesSpec as _Spec,
-    PmusTargetsRecorder as _TargetsRecorder,
-)
-
 _TG_SLUGS = ("cpc-btc-hit-l-m-2026-12-50000",
              "cpc-btc-hit-l-m-2026-12-55000",
              "cpc-btc-hit-l-m-2026-12-60000")
-_TG_SPEC = _Spec("Bitcoin hit", "BTC")
+_TG_SPEC = PmusTargetSeriesSpec("Bitcoin hit", "BTC")
 
 
 def _tg_search_payload():
@@ -280,10 +276,10 @@ class _TgFakeResponse:
 
 
 def _tg_status_error(status, url, retry_after=None):
-    request = _httpx.Request("GET", url)
+    request = httpx.Request("GET", url)
     headers = {"Retry-After": retry_after} if retry_after else {}
-    response = _httpx.Response(status, headers=headers, request=request)
-    return _httpx.HTTPStatusError(
+    response = httpx.Response(status, headers=headers, request=request)
+    return httpx.HTTPStatusError(
         f"{status} error", request=request, response=response)
 
 
@@ -319,7 +315,7 @@ def _tg_paced_recorder(tmp_path, sleeps):
     async def fake_sleep(seconds):
         sleeps.append(seconds)
 
-    return _TargetsRecorder(
+    return PmusTargetsRecorder(
         SQLiteHotStore(tmp_path / "pmus_targets.sqlite"),
         request_delay_seconds=0.01, sleep=fake_sleep)
 

@@ -13,6 +13,8 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 
+import httpx
+
 from parlay_bot.perpetuals.pmus_weather import (
     CITY_SPECS,
     PmusWeatherRecorder,
@@ -192,7 +194,6 @@ def test_recorder_round_trip_and_first_discovery_only(tmp_path):
 # in 4.5 h against ~337 snapshots. The fake gateway below 429s BBO
 # calls after a budget, like the venue did in production.
 
-import httpx as _httpx
 
 _HIGH_SLUGS = ("tc-temp-nychigh-2026-12-02-lt46f",
                "tc-temp-nychigh-2026-12-02-gte46lt47f",
@@ -242,10 +243,10 @@ class _WxFakeResponse:
 
 
 def _wx_status_error(status, url, retry_after=None):
-    request = _httpx.Request("GET", url)
+    request = httpx.Request("GET", url)
     headers = {"Retry-After": retry_after} if retry_after else {}
-    response = _httpx.Response(status, headers=headers, request=request)
-    return _httpx.HTTPStatusError(
+    response = httpx.Response(status, headers=headers, request=request)
+    return httpx.HTTPStatusError(
         f"{status} error", request=request, response=response)
 
 

@@ -25,6 +25,7 @@ from __future__ import annotations
 import gc
 import logging
 import sys
+import time
 from collections import Counter
 from datetime import UTC, datetime
 
@@ -47,6 +48,15 @@ HOLDERS_GROWTH_EVERY_S = 30 * 60
 # exact Nov 5 OOM failure mode -- left no trace in rival_problem_log
 # for hours at a time (diagnosis 2026-11-28).
 STORED_EVERY_S = 3600
+# The holders walk gets a wall-clock bound on top of its node budget:
+# the budget caps DISTINCT objects visited, but a live graph can keep a
+# walk busy far past any useful answer (fan-out over already-seen
+# objects costs pops, not budget), and on 2026-12-01 a receipt sample
+# that entered the walk never returned -- the stored receipt stream
+# stopped for ~9 hours with no error anywhere, because the sample's
+# only logging happens after the walk. Exceeding the deadline ends the
+# walk as partial, which the receipt already knows how to say.
+HOLDERS_WALK_TIMEOUT_S = 120
 TOP = 8
 
 
@@ -120,12 +130,24 @@ def release_job_memory() -> tuple[int, bool]:
     return collected, _malloc_trim()
 
 
-def _deep_size(root, seen: set, budget: list) -> int:
-    """Bytes reachable from ``root`` not already counted (bounded walk)."""
+def _deep_size(root, seen: set, budget: list, deadline: float | None = None) -> int:
+    """Bytes reachable from ``root`` not already counted (bounded walk).
+
+    ``deadline`` is a monotonic timestamp: past it the walk stops and
+    reports the budget as exhausted, so the caller reads the result as
+    partial. Checked on a pop cadence, not per pop -- already-seen
+    objects cost pops without spending budget, so the budget alone
+    cannot bound the walk's wall-clock time on a live graph.
+    """
     total = 0
     stack = [root]
+    pops = 0
     while stack and budget[0] > 0:
         obj = stack.pop()
+        pops += 1
+        if deadline is not None and pops % 4096 == 0 and time.monotonic() > deadline:
+            budget[0] = 0
+            break
         oid = id(obj)
         if oid in seen:
             continue
@@ -154,6 +176,7 @@ def _deep_size(root, seen: set, budget: list) -> int:
 
 
 def memory_holders(top: int = 10, node_budget: int = 4_000_000,
+                   timeout_s: float | None = None,
                    ) -> tuple[list[tuple[str, int]], bool]:
     """Largest attributes of RivaL objects: "Class.attr" -> bytes reachable.
 
@@ -162,12 +185,16 @@ def memory_holders(top: int = 10, node_budget: int = 4_000_000,
     approximate). Names and sizes only, never values.
 
     Returns ``(holders, partial)``: ``partial`` is True when the node
-    budget ran out, so the list may be missing holders and the sizes are
-    lower bounds -- a partial list must never be read as "nothing big".
+    budget ran out OR the walk's wall-clock deadline passed, so the list
+    may be missing holders and the sizes are lower bounds -- a partial
+    list must never be read as "nothing big".
     Text and bytes attributes are counted by their own size (they have no
     referents to walk); skipping them hid multi-megabyte payloads and
     JSON text held on a holder.
     """
+    if timeout_s is None:
+        timeout_s = HOLDERS_WALK_TIMEOUT_S
+    deadline = time.monotonic() + timeout_s
     seen: set = set()
     budget = [node_budget]
     sizes: dict[str, int] = {}
@@ -183,13 +210,16 @@ def memory_holders(top: int = 10, node_budget: int = 4_000_000,
         seen.add(id(owner))
         seen.add(id(vars(owner)))
     for owner in owners:
+        if time.monotonic() > deadline:
+            budget[0] = 0
+            break
         for name, value in list(vars(owner).items()):
             if isinstance(value, (int, float, bool, type(None))):
                 continue
             if isinstance(value, (str, bytes)):
                 size = sys.getsizeof(value)
             else:
-                size = _deep_size(value, seen, budget)
+                size = _deep_size(value, seen, budget, deadline)
             if size >= 512 * 1024:
                 key = f"{type(owner).__name__}.{name}"
                 sizes[key] = sizes.get(key, 0) + size

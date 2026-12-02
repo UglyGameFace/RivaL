@@ -222,6 +222,22 @@ PERP_SPIKES_TIMEOUT_SECONDS = 90
 PERP_FORECAST_TIMEOUT_SECONDS = 240
 PERP_INTEGRITY_TIMEOUT_SECONDS = 90
 PERP_QUOTES_TIMEOUT_SECONDS = 120
+# A healthy receipt sample takes seconds (census + a bounded holders
+# walk); 600 s is far above that and well under the 30-minute cadence.
+# The bound exists so a sample that never returns cannot park the
+# receipt loop for the life of the process: on 2026-12-01 the stored
+# receipt stream stopped for ~9 hours with no error anywhere, because
+# the loop waited on a sample that never came back and no watchdog
+# covered the worker.
+MEMORY_RECEIPT_SAMPLE_TIMEOUT_S = 600
+
+
+def _consume_abandoned_sample(future: asyncio.Future) -> None:
+    """Retrieve an abandoned receipt sample's outcome so it is not
+    reported as an unretrieved future exception: the timeout that
+    abandoned it already left the durable warning."""
+    if not future.cancelled():
+        future.exception()
 
 
 def build_hot_store(settings: Settings) -> RelationalHotStore:
@@ -4778,6 +4794,13 @@ class RivalDiscordClient(discord.Client):
                  "rival-n1-forward-collection"),
                 ("_target_task", self._target_loop, "rival-personal-direction-updates"),
                 ("_call_board_task", self._call_board_loop, "rival-requested-channel-calls"),
+                # The two memory instruments are workers too: until now
+                # neither was listed, so a dead receipt or census loop
+                # was never restarted and never faulted -- the receipt
+                # stream stopped for ~9 hours on 2026-12-01 unnoticed.
+                ("_memory_task", self._memory_receipt_loop, "rival-memory-receipt"),
+                ("_container_census_task", self._container_census_loop,
+                 "rival-container-census"),
             )
             for attr, method, name in workers:
                 task = getattr(self, attr)
@@ -5025,7 +5048,25 @@ class RivalDiscordClient(discord.Client):
         await asyncio.sleep(10 * 60)  # past the startup burst
         while not self.is_closed():
             try:
-                await asyncio.to_thread(receipt.sample)
+                sample_task = asyncio.ensure_future(
+                    asyncio.to_thread(receipt.sample))
+                done, _pending = await asyncio.wait(
+                    {sample_task}, timeout=MEMORY_RECEIPT_SAMPLE_TIMEOUT_S)
+                if not done:
+                    # The worker thread cannot be killed, but the loop
+                    # must not wait on it forever: say so durably and
+                    # exit, so the health watchdog restarts the worker
+                    # under its restart budget (and faults it if the
+                    # stall keeps recurring) instead of the receipt
+                    # stream dying silently for the life of the process.
+                    _LOG.warning(
+                        "RivaL memory receipt sample did not finish within "
+                        "%ds; abandoning it for the watchdog to restart",
+                        MEMORY_RECEIPT_SAMPLE_TIMEOUT_S,
+                    )
+                    sample_task.add_done_callback(_consume_abandoned_sample)
+                    return
+                sample_task.result()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - diagnostic only

@@ -371,6 +371,44 @@ def test_memory_holders_reports_a_partial_walk():
     del holder
 
 
+def test_memory_holders_stops_at_its_deadline_and_says_partial():
+    """The walk is wall-clock bounded, not just node bounded (2026-12-01:
+    a sample that entered the walk never returned and the stored receipt
+    stream stopped silently for ~9 hours). A zero-length budget of time
+    ends the walk at once, reported partial -- never a hang."""
+    import time as _time
+
+    from parlay_bot.discord_app.memory_receipt import memory_holders
+
+    class Holder:
+        pass
+
+    Holder.__module__ = "parlay_bot.test_fixture"
+    holder = Holder()
+    holder.cache = {i: list(range(50)) for i in range(2000)}
+    started = _time.monotonic()
+    _, partial = memory_holders(top=20, timeout_s=0)
+    assert _time.monotonic() - started < 5
+    assert partial
+    del holder
+
+
+def test_memory_holders_within_its_deadline_is_not_partial():
+    """A generous deadline must not misfire on an ordinary walk."""
+    from parlay_bot.discord_app.memory_receipt import memory_holders
+
+    class Holder:
+        pass
+
+    Holder.__module__ = "parlay_bot.test_fixture"
+    holder = Holder()
+    holder.cache = {i: list(range(50)) for i in range(2000)}
+    holders, partial = memory_holders(top=20, timeout_s=60)
+    assert not partial
+    assert "Holder.cache" in dict(holders)
+    del holder
+
+
 def test_census_delta_math_on_a_synthetic_pair():
     """The job-census helper is pure delta math on a before/after pair:
     signed RSS delta, positive count growth only, byte deltas only at

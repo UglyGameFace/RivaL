@@ -5,6 +5,8 @@ the -0.005 paired-Brier superiority bar. Scopes never pool.
 """
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from parlay_bot.perpetuals.pmus_target_gate import (
     PmusTargetGate,
     render_lines,
@@ -102,7 +104,7 @@ def test_full_floors_good_legs_would_promote(tmp_path):
     assert scope["second_half_calls"] >= 50
     assert scope["legs"]["floors"] is True
     assert scope["legs"]["superiority_brier"] is True
-    assert scope["mean_delta_brier"] == -0.02
+    assert scope["mean_delta_brier"] == pytest.approx(-0.02)
     assert scope["legs"]["after_cost_both_halves"] is True
     assert scope["verdict"] == "would_promote"
     assert scope["would_promote"] is True

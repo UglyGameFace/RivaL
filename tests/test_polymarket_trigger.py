@@ -1,14 +1,19 @@
 """Desk trigger challenger: the ported rule must behave exactly as the
 Desk's frozen rule, and its RivaL ledger must dedupe, grade and score
 like every other Polymarket challenger (terminal outcomes only, market
-price at issuance as the baseline)."""
+price at issuance as the baseline). The S1b matrix adds five
+one-setting variants as separate challenger identities on shared
+polls; each variant's record stays its own."""
 import asyncio
 from datetime import UTC, datetime
 
 import pytest
 
 from parlay_bot.perpetuals.polymarket_trigger import (
+    BASE_VARIANT,
     MODEL,
+    VARIANTS,
+    VARIANTS_BY_MODEL,
     PolymarketTriggerChallenger,
     book_snapshot,
     evaluate_trigger,
@@ -224,7 +229,8 @@ def _candles(displacement):
 
 
 def _watch(challenger, clock, *, displacement, mid=0.345, recheck=None,
-           depth=500.0):
+           depth=500.0, variants=(BASE_VARIANT,), window_seconds=900,
+           window_start=WS, slug="btc-updown-15m-1796184000"):
     async def fetch_spot():
         return _candles(displacement)
 
@@ -237,9 +243,11 @@ def _watch(challenger, clock, *, displacement, mid=0.345, recheck=None,
         return mid if recheck is None else recheck
 
     return watch_window(
-        challenger, slug="btc-updown-15m-1796184000",
+        challenger, slug=slug,
         condition_id="0x" + "ab" * 32, resolution_source="chainlink",
-        window_start=WS, up_token_id="1" * 40, down_token_id="2" * 40,
+        window_start=window_start, up_token_id="1" * 40,
+        down_token_id="2" * 40, variants=variants,
+        window_seconds=window_seconds,
         fetch_spot=fetch_spot, fetch_book=fetch_book,
         fetch_recheck=fetch_recheck, now_fn=clock.now, sleep_fn=clock.sleep)
 
@@ -273,3 +281,196 @@ def test_watch_window_skeptic_rejection_keeps_watching(tmp_path):
     assert result["outcome"] == "triggered_but_rejected"
     summary = challenger.summary()
     assert summary["calls"] == 0 and summary["rejections"] >= 1
+
+
+# ---- S1b: the variant matrix ----
+
+def test_variant_matrix_is_six_one_setting_variants():
+    assert [v.model for v in VARIANTS] == [
+        "polymarket-desk-trigger-v1",
+        "polymarket-desk-trigger-early60-v1",
+        "polymarket-desk-trigger-late180-v1",
+        "polymarket-desk-trigger-disp03-v1",
+        "polymarket-desk-trigger-disp08-v1",
+        "polymarket-desk-trigger-cap80-v1",
+    ]
+    base = (BASE_VARIANT.min_elapsed_s, BASE_VARIANT.min_displacement,
+            BASE_VARIANT.max_mid)
+    assert base == (120, 0.0005, 0.90)
+    for variant in VARIANTS[1:]:
+        changed = sum(
+            getattr(variant, field) != getattr(BASE_VARIANT, field)
+            for field in ("min_elapsed_s", "min_displacement", "max_mid"))
+        assert changed == 1, variant.model
+    assert VARIANTS_BY_MODEL["polymarket-desk-trigger-disp03-v1"] \
+        .min_displacement == 0.0003
+
+
+def test_evaluate_trigger_variant_axes():
+    early = VARIANTS_BY_MODEL["polymarket-desk-trigger-early60-v1"]
+    late = VARIANTS_BY_MODEL["polymarket-desk-trigger-late180-v1"]
+    disp03 = VARIANTS_BY_MODEL["polymarket-desk-trigger-disp03-v1"]
+    disp08 = VARIANTS_BY_MODEL["polymarket-desk-trigger-disp08-v1"]
+    cap80 = VARIANTS_BY_MODEL["polymarket-desk-trigger-cap80-v1"]
+    assert evaluate_trigger(poll(elapsed_s=60), early)[0]
+    assert not evaluate_trigger(poll(elapsed_s=60), BASE_VARIANT)[0]
+    assert not evaluate_trigger(poll(elapsed_s=179), late)[0]
+    assert evaluate_trigger(poll(elapsed_s=180), late)[0]
+    assert evaluate_trigger(poll(displacement=0.0004), disp03)[0]
+    assert not evaluate_trigger(poll(displacement=0.0004), BASE_VARIANT)[0]
+    assert not evaluate_trigger(poll(displacement=0.0006), disp08)[0]
+    assert evaluate_trigger(poll(displacement=0.0008), disp08)[0]
+    assert not evaluate_trigger(poll(mid=0.85), cap80)[0]
+    assert evaluate_trigger(poll(mid=0.85), BASE_VARIANT)[0]
+    # The shared frozen legs bind every variant identically.
+    for variant in VARIANTS:
+        assert not evaluate_trigger(poll(remaining_s=44), variant)[0]
+        assert not evaluate_trigger(poll(book_age_s=10.5), variant)[0]
+        assert not evaluate_trigger(poll(ask_depth=99.0), variant)[0]
+
+
+def test_disp03_coinflip_interaction_is_preserved():
+    """Recorded S1b interaction: disp03 changes the trigger's floor,
+    not the Skeptic's. A 0.03–0.05% move with the mid inside the
+    coin-flip band passes disp03's trigger and is still rejected by
+    the unchanged final check; outside the band it passes both."""
+    disp03 = VARIANTS_BY_MODEL["polymarket-desk-trigger-disp03-v1"]
+    in_band = poll(displacement=0.0004, mid=0.50)
+    assert evaluate_trigger(in_band, disp03)[0]
+    rejection = final_skeptic_check(in_band, 0.50)
+    assert rejection is not None and "coin-flip" in rejection
+    out_of_band = poll(displacement=0.0004, mid=0.40)
+    assert evaluate_trigger(out_of_band, disp03)[0]
+    assert final_skeptic_check(out_of_band, 0.40) is None
+
+
+def test_ledger_identities_are_per_variant(tmp_path):
+    _, challenger = _challenger(tmp_path)
+    disp08 = "polymarket-desk-trigger-disp08-v1"
+    assert _record(challenger) is True
+    assert _record(challenger, model=disp08) is True  # same slug, own ledger
+    assert _record(challenger, model=disp08) is False
+    assert challenger.already_fired("btc-updown-15m-1796184000") is True
+    assert challenger.already_fired(
+        "btc-updown-15m-1796184000", "polymarket-desk-trigger-cap80-v1") \
+        is False
+    assert challenger.fired_models("btc-updown-15m-1796184000") == \
+        {MODEL, disp08}
+    assert challenger.summary()["calls"] == 1
+    assert challenger.summary(disp08)["calls"] == 1
+    assert challenger.summary(
+        "polymarket-desk-trigger-cap80-v1")["calls"] == 0
+
+
+def test_s1_tables_migrate_to_variant_identities(tmp_path):
+    store = SQLiteHotStore(tmp_path / "legacy.sqlite")
+    with store.connect() as conn:
+        conn.executescript("""
+            CREATE TABLE rival_poly_trigger_calls (
+                slug TEXT PRIMARY KEY, condition_id TEXT NOT NULL,
+                asset TEXT NOT NULL, horizon INTEGER NOT NULL,
+                resolution_source TEXT NOT NULL,
+                window_start INTEGER NOT NULL,
+                opens_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+                issued_at TEXT NOT NULL, direction TEXT NOT NULL,
+                entry_price DOUBLE PRECISION NOT NULL,
+                mid_price DOUBLE PRECISION NOT NULL,
+                up_ask DOUBLE PRECISION, down_ask DOUBLE PRECISION,
+                market_baseline DOUBLE PRECISION,
+                displacement DOUBLE PRECISION NOT NULL,
+                reference_price DOUBLE PRECISION NOT NULL,
+                spot_price DOUBLE PRECISION NOT NULL,
+                evidence_sha256 TEXT NOT NULL,
+                evidence_json TEXT NOT NULL
+            );
+            CREATE TABLE rival_poly_trigger_rejections (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL,
+                window_start INTEGER NOT NULL,
+                recorded_at TEXT NOT NULL, direction TEXT NOT NULL,
+                reject_reason TEXT NOT NULL,
+                mid_price DOUBLE PRECISION,
+                trigger_json TEXT NOT NULL
+            );
+            CREATE TABLE rival_polymarket_ai_outcomes (
+                slug TEXT PRIMARY KEY, condition_id TEXT NOT NULL,
+                direction TEXT NOT NULL, resolved_at TEXT NOT NULL,
+                observed_at TEXT NOT NULL, receipt_sha256 TEXT NOT NULL,
+                receipt_json TEXT NOT NULL
+            );
+        """)
+        conn.execute(
+            "INSERT INTO rival_poly_trigger_calls VALUES "
+            "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("btc-updown-15m-1796184000", "0x" + "ab" * 32, "BTC", 15,
+             "chainlink", WS, "2026-01-01T00:00:00+00:00",
+             "2026-01-01T00:15:00+00:00", "2026-01-01T00:05:00+00:00",
+             "UP", 0.34, 0.345, 0.34, 0.65, 0.3434, 0.001, 100.0, 100.1,
+             "sha", "{}"),
+        )
+        conn.execute(
+            "INSERT INTO rival_poly_trigger_rejections "
+            "(slug,window_start,recorded_at,direction,reject_reason,"
+            "mid_price,trigger_json) VALUES (?,?,?,?,?,?,?)",
+            ("btc-updown-15m-1796184000", WS, "2026-01-01T00:15:00+00:00",
+             "UP", "no_trigger: never met", None, "{}"),
+        )
+    challenger = PolymarketTriggerChallenger(store)
+    challenger.initialize()
+    challenger.initialize()  # migration is idempotent
+    # The S1 row survives, re-keyed as the base variant's own record.
+    assert challenger.already_fired("btc-updown-15m-1796184000") is True
+    assert challenger.summary()["calls"] == 1
+    assert challenger.summary()["no_trigger_windows"] == 1
+    # And the same slug is now free for another variant's own call.
+    assert _record(challenger,
+                   model="polymarket-desk-trigger-early60-v1") is True
+    assert challenger.summary(
+        "polymarket-desk-trigger-early60-v1")["calls"] == 1
+
+
+def test_watch_window_matrix_fires_each_variant_on_shared_polls(tmp_path):
+    _, challenger = _challenger(tmp_path)
+    clock = _Clock(WS + 130)
+    result = asyncio.run(_watch(
+        challenger, clock, displacement=0.001, variants=VARIANTS))
+    assert result["outcome"] == "fired"
+    for variant in VARIANTS:
+        assert result["variants"][variant.model]["outcome"] == "fired"
+        assert challenger.summary(variant.model)["calls"] == 1
+    # A second watch of the same window is fully deduped per variant.
+    clock2 = _Clock(WS + 200)
+    result = asyncio.run(_watch(
+        challenger, clock2, displacement=0.001, variants=VARIANTS))
+    assert result["outcome"] == "already_fired"
+    for variant in VARIANTS:
+        assert challenger.summary(variant.model)["calls"] == 1
+
+
+def test_watch_window_matrix_cap80_keeps_its_own_no_trigger(tmp_path):
+    _, challenger = _challenger(tmp_path)
+    clock = _Clock(WS + 130)
+    result = asyncio.run(_watch(
+        challenger, clock, displacement=0.001, mid=0.85, variants=VARIANTS))
+    cap80 = "polymarket-desk-trigger-cap80-v1"
+    assert result["variants"][cap80]["outcome"] == "no_trigger"
+    assert challenger.summary(cap80)["calls"] == 0
+    assert challenger.summary(cap80)["no_trigger_windows"] == 1
+    assert challenger.summary()["calls"] == 1  # base fired at mid 0.85
+
+
+def test_watch_window_five_minute_scope_records_its_own_horizon(tmp_path):
+    _, challenger = _challenger(tmp_path)
+    ws5 = WS - (WS % 300)
+    clock = _Clock(ws5 + 130)
+    result = asyncio.run(_watch(
+        challenger, clock, displacement=0.001, variants=(BASE_VARIANT,),
+        window_seconds=300, window_start=ws5,
+        slug=f"btc-updown-5m-{ws5}"))
+    assert result["outcome"] == "fired"
+    with challenger.store.connect() as conn:
+        row = conn.execute(
+            "SELECT horizon,expires_at FROM rival_poly_trigger_calls "
+            "WHERE slug=?", (f"btc-updown-5m-{ws5}",)).fetchone()
+    assert row["horizon"] == 5
+    assert row["expires_at"] == datetime.fromtimestamp(
+        ws5 + 300, UTC).isoformat()

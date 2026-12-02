@@ -117,6 +117,13 @@ class PolymarketResearch:
             self.full_context_challenger.initialize()
             from parlay_bot.perpetuals.model_league import Contest
             Contest(self.store).initialize()
+            # The settlement sweep reads the trigger challenger's calls
+            # as a source table; its tables must exist even in a store
+            # the trigger watcher has not run against yet.
+            from parlay_bot.perpetuals.polymarket_trigger import (
+                PolymarketTriggerChallenger,
+            )
+            PolymarketTriggerChallenger(self.store).initialize()
             self._initialized = True
 
     def study(self, notice):
@@ -302,14 +309,18 @@ class PolymarketResearch:
                 "SELECT slug,condition_id,expires_at FROM rival_poly_contest_rounds "
                 "WHERE expires_at<? AND expires_at>=? AND NOT EXISTS ("
                 "SELECT 1 FROM rival_polymarket_ai_outcomes o "
-                "WHERE o.slug=rival_poly_contest_rounds.slug)) c "
+                "WHERE o.slug=rival_poly_contest_rounds.slug) UNION ALL "
+                "SELECT slug,condition_id,expires_at FROM rival_poly_trigger_calls "
+                "WHERE expires_at<? AND expires_at>=? AND NOT EXISTS ("
+                "SELECT 1 FROM rival_polymarket_ai_outcomes o "
+                "WHERE o.slug=rival_poly_trigger_calls.slug)) c "
                 "LEFT JOIN rival_polymarket_resolution_attempts a ON a.slug=c.slug "
                 "ORDER BY COALESCE(a.checked_at,''),c.expires_at LIMIT 200",
                 # Contracts resolve within hours; one still unresolved after
                 # 30 days will not be. Unbounded, the UNION of every call and
                 # observation ever grew to 5 s (84 slow warnings a day, Nov 11).
                 # UNION ALL + the Python dedupe below replaces the SQL UNION:
-                # its dedupe node hashed the whole 30-day window of all three
+                # its dedupe node hashed the whole 30-day window of all four
                 # tables on every 60 s call. The same slug legitimately sits
                 # in several sources (and in ai_calls once per revision), so
                 # fetch a bounded 200 rows, drop duplicate
@@ -328,13 +339,19 @@ class PolymarketResearch:
                 # The branches still hauled the wide evidence heap for
                 # every window row (up to 273 s under load, 2026-11-23);
                 # the (expires_at, slug, condition_id) covering indexes
-                # declared in the three initialize() methods make each
+                # declared in the four initialize() methods make each
                 # branch an index-only scan — same rows, same order,
                 # verified row-for-row on a production-shaped seed
                 # (ai_calls empty, observations/contest at production
                 # volume and row width). A UNION-first single anti-join
                 # was measured 10x worse and rejected.
-                (now.isoformat(), (now - timedelta(days=30)).isoformat()) * 3,
+                # Fourth branch added 2026-12-02 (engine rebuild S1b):
+                # the Desk-trigger challenger's calls are a settlement
+                # source, so a trigger call grades even on a scope no
+                # other lane observed. Its variants share one
+                # (slug, condition_id, expires_at) triple per window, so
+                # the dedupe below still yields one candidate per market.
+                (now.isoformat(), (now - timedelta(days=30)).isoformat()) * 4,
             ).fetchall()
             seen = set()
             unique = []

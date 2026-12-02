@@ -9,8 +9,8 @@ as it stood 2026-12-02 ~04:11Z. The Desk's websocket file is a
 data-path variant that imports this identical rule; the rule ported
 here is the shared one, unchanged, thresholds untuned.
 
-The rule: watch the whole 15-minute window; fire once, the moment spot
-has travelled (|displacement| >= 0.05% vs the window-start reference —
+The rule: watch the whole window; fire once, the moment spot has
+travelled (|displacement| >= 0.05% vs the window-start reference —
 the open of the Coinbase window-start 1m candle) but the travelled
 side's book has not finished repricing (midpoint <= 0.90, book <= 10s
 old, travelled-side ask depth >= 100 shares), no earlier than 120s in
@@ -20,12 +20,37 @@ no asks). One call per window, ever. Windows that never trigger are
 part of the record (a ``no_trigger`` rejection carrying the closest
 approach).
 
+Slice S1b — the pre-registered variant matrix. Tuning lives in RivaL
+as challenger variants around the as-is port: each variant changes
+exactly ONE setting off the base and keeps its own ledger identity
+(the ledger tables carry a ``model`` column; nothing is pooled, no
+variant's record is read off another's):
+
+    polymarket-desk-trigger-v1          BASE (120s / 0.05% / mid <= 0.90)
+    polymarket-desk-trigger-early60-v1  earliest fire 120s -> 60s
+    polymarket-desk-trigger-late180-v1  earliest fire 120s -> 180s
+    polymarket-desk-trigger-disp03-v1   displacement floor 0.05% -> 0.03%
+    polymarket-desk-trigger-disp08-v1   displacement floor 0.05% -> 0.08%
+    polymarket-desk-trigger-cap80-v1    entry cap mid <= 0.90 -> 0.80
+
+Coverage is BTC/ETH/SOL/XRP x 5m/15m/60m: ONE watcher per
+(asset, window) scope evaluating every variant on each shared poll.
+Variant constants are data (``TriggerVariant``), never code forks,
+and are not retuned per window — window length is a scope, not a
+knob. Every variant starts at zero, shadow first, same gate.
+
+One interaction is on the record, not smoothed over: the frozen
+Skeptic's coin-flip check keeps its own floor (``COINFLIP_MIN_MOVE``
+0.05%), so disp03 trigger hits in the 0.03–0.05% band are still
+rejected when the mid sits in the coin-flip band — the variant
+changes one setting, and this is what that means in practice.
+
 Shadow only: this challenger writes its own tables, is graded on
 ``rival_polymarket_ai_outcomes`` like every Polymarket challenger, is
 scored against the market price at issuance (the Dec 1 baseline), and
 is never wired into ``selected()`` or any presented call. ``promoted``
 is always False; promotion, if it ever happens, goes through the
-unchanged gate on this family's own forward record.
+unchanged gate on a family's own forward record.
 
 Desk-side history, context only — it counts as ZERO RivaL evidence:
 the Desk's frozen 15m lane stands at 12 graded / 6 wins / about -5c
@@ -38,6 +63,7 @@ import asyncio
 import hashlib
 import threading
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from parlay_bot.perpetuals.model_checkpoints import canonical
@@ -74,22 +100,59 @@ COINFLIP_MIN_MOVE = 0.0005    # 0.05% — edge must be at least this in the band
 RECHECK_DRIFT = 0.10
 
 
-def evaluate_trigger(poll):
-    """Pure trigger evaluation on one poll dict. Returns (True, 'TRIGGER')
-    or (False, reason). Poll keys: elapsed_s, remaining_s, displacement
-    (signed fraction), mid, book_age_s, ask_depth. Ported 1:1."""
-    if poll["elapsed_s"] < MIN_ELAPSED_S:
-        return False, f"too early: {poll['elapsed_s']}s < {MIN_ELAPSED_S}s"
+@dataclass(frozen=True)
+class TriggerVariant:
+    """One challenger identity in the S1b matrix: the base rule with
+    exactly one setting changed, carried as data."""
+
+    model: str
+    min_elapsed_s: int = MIN_ELAPSED_S
+    min_displacement: float = TRIGGER_MIN_DISPLACEMENT
+    max_mid: float = TRIGGER_MAX_MID
+
+
+BASE_VARIANT = TriggerVariant(MODEL)
+VARIANTS = (
+    BASE_VARIANT,
+    TriggerVariant("polymarket-desk-trigger-early60-v1", min_elapsed_s=60),
+    TriggerVariant("polymarket-desk-trigger-late180-v1", min_elapsed_s=180),
+    TriggerVariant("polymarket-desk-trigger-disp03-v1",
+                   min_displacement=0.0003),
+    TriggerVariant("polymarket-desk-trigger-disp08-v1",
+                   min_displacement=0.0008),
+    TriggerVariant("polymarket-desk-trigger-cap80-v1", max_mid=0.80),
+)
+VARIANTS_BY_MODEL = {variant.model: variant for variant in VARIANTS}
+
+# ---- S1b coverage: scopes are (asset, window); constants never vary
+# per scope. ----
+ASSETS = ("BTC", "ETH", "SOL", "XRP")
+WINDOW_SCOPES = (300, 900, 3600)
+COINBASE_PAIRS = {"BTC": "BTC-USD", "ETH": "ETH-USD",
+                  "SOL": "SOL-USD", "XRP": "XRP-USD"}
+SCOPES = tuple((asset, window) for asset in ASSETS
+               for window in WINDOW_SCOPES)
+
+
+def evaluate_trigger(poll, variant=BASE_VARIANT):
+    """Pure trigger evaluation on one poll dict under one variant's
+    constants. Returns (True, 'TRIGGER') or (False, reason). Poll keys:
+    elapsed_s, remaining_s, displacement (signed fraction), mid,
+    book_age_s, ask_depth. The base variant reproduces the Desk rule
+    1:1; variants differ only in the three constants they carry."""
+    if poll["elapsed_s"] < variant.min_elapsed_s:
+        return False, (f"too early: {poll['elapsed_s']}s < "
+                       f"{variant.min_elapsed_s}s")
     if poll["remaining_s"] < MIN_REMAINING_S:
         return False, (f"too late: {poll['remaining_s']}s remaining < "
                        f"{MIN_REMAINING_S}s")
-    if abs(poll["displacement"]) < TRIGGER_MIN_DISPLACEMENT:
+    if abs(poll["displacement"]) < variant.min_displacement:
         return False, (f"move too small: |displacement| "
                        f"{abs(poll['displacement']):.4%} < "
-                       f"{TRIGGER_MIN_DISPLACEMENT:.2%}")
-    if poll["mid"] is None or poll["mid"] > TRIGGER_MAX_MID:
+                       f"{variant.min_displacement:.2%}")
+    if poll["mid"] is None or poll["mid"] > variant.max_mid:
         return False, (f"already repriced: travelled mid {poll['mid']} > "
-                       f"{TRIGGER_MAX_MID}")
+                       f"{variant.max_mid}")
     if poll["book_age_s"] > TRIGGER_MAX_BOOK_AGE_S:
         return False, (f"book stale: age {poll['book_age_s']:.1f}s > "
                        f"{TRIGGER_MAX_BOOK_AGE_S:.0f}s")
@@ -101,7 +164,9 @@ def evaluate_trigger(poll):
 
 def final_skeptic_check(poll, recheck_mid):
     """The frozen Skeptic filters not subsumed by the trigger, applied
-    at the trigger moment. Returns a rejection string or None. Ported 1:1."""
+    at the trigger moment. Returns a rejection string or None. Ported 1:1.
+    Shared by every variant, unchanged — including its coin-flip floor,
+    which disp03 hits in the 0.03–0.05% band still answer to."""
     mid = poll["mid"]
     if (COINFLIP_BAND[0] <= mid <= COINFLIP_BAND[1]
             and abs(poll["displacement"]) < COINFLIP_MIN_MOVE):
@@ -155,8 +220,53 @@ def book_snapshot(book, mid, *, now_epoch):
     }
 
 
+_CALLS_DDL = """
+    CREATE TABLE IF NOT EXISTS rival_poly_trigger_calls (
+        model TEXT NOT NULL, slug TEXT NOT NULL,
+        condition_id TEXT NOT NULL,
+        asset TEXT NOT NULL, horizon INTEGER NOT NULL,
+        resolution_source TEXT NOT NULL,
+        window_start INTEGER NOT NULL,
+        opens_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+        issued_at TEXT NOT NULL, direction TEXT NOT NULL,
+        entry_price DOUBLE PRECISION NOT NULL,
+        mid_price DOUBLE PRECISION NOT NULL,
+        up_ask DOUBLE PRECISION, down_ask DOUBLE PRECISION,
+        market_baseline DOUBLE PRECISION,
+        displacement DOUBLE PRECISION NOT NULL,
+        reference_price DOUBLE PRECISION NOT NULL,
+        spot_price DOUBLE PRECISION NOT NULL,
+        evidence_sha256 TEXT NOT NULL,
+        evidence_json TEXT NOT NULL,
+        PRIMARY KEY(model, slug)
+    );
+"""
+
+_CALLS_COLUMNS = (
+    "slug", "condition_id", "asset", "horizon", "resolution_source",
+    "window_start", "opens_at", "expires_at", "issued_at", "direction",
+    "entry_price", "mid_price", "up_ask", "down_ask", "market_baseline",
+    "displacement", "reference_price", "spot_price",
+    "evidence_sha256", "evidence_json",
+)
+
+
+def _table_columns(conn, backend, table):
+    """Column names of an existing table, on either store backend."""
+    if backend == "postgres":
+        rows = conn.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_name=?", (table,),
+        ).fetchall()
+        return {str(row["column_name"]) for row in rows}
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return {str(row["name"]) for row in rows}
+
+
 class PolymarketTriggerChallenger:
-    """The ported trigger rule's RivaL ledger: own tables, shadow only."""
+    """The ported trigger rule's RivaL ledger: own tables, shadow only.
+    One instance serves every variant and scope; the ``model`` column
+    is the per-variant ledger identity and nothing is pooled."""
 
     def __init__(self, store):
         self.store = store
@@ -170,27 +280,13 @@ class PolymarketTriggerChallenger:
             if self._initialized:
                 return
             auto_id = self.store.database.auto_increment_primary_key
+            backend = self.store.database.backend
             with self.store.connect() as conn:
                 conn.executescript(f"""
-                    CREATE TABLE IF NOT EXISTS rival_poly_trigger_calls (
-                        slug TEXT PRIMARY KEY, condition_id TEXT NOT NULL,
-                        asset TEXT NOT NULL, horizon INTEGER NOT NULL,
-                        resolution_source TEXT NOT NULL,
-                        window_start INTEGER NOT NULL,
-                        opens_at TEXT NOT NULL, expires_at TEXT NOT NULL,
-                        issued_at TEXT NOT NULL, direction TEXT NOT NULL,
-                        entry_price DOUBLE PRECISION NOT NULL,
-                        mid_price DOUBLE PRECISION NOT NULL,
-                        up_ask DOUBLE PRECISION, down_ask DOUBLE PRECISION,
-                        market_baseline DOUBLE PRECISION,
-                        displacement DOUBLE PRECISION NOT NULL,
-                        reference_price DOUBLE PRECISION NOT NULL,
-                        spot_price DOUBLE PRECISION NOT NULL,
-                        evidence_sha256 TEXT NOT NULL,
-                        evidence_json TEXT NOT NULL
-                    );
+                    {_CALLS_DDL}
                     CREATE TABLE IF NOT EXISTS rival_poly_trigger_rejections (
-                        id {auto_id}, slug TEXT NOT NULL,
+                        id {auto_id}, model TEXT NOT NULL,
+                        slug TEXT NOT NULL,
                         window_start INTEGER NOT NULL,
                         recorded_at TEXT NOT NULL, direction TEXT NOT NULL,
                         reject_reason TEXT NOT NULL,
@@ -200,43 +296,101 @@ class PolymarketTriggerChallenger:
                     CREATE INDEX IF NOT EXISTS idx_poly_trigger_rejections_slug
                         ON rival_poly_trigger_rejections(slug);
                 """)
+                self._migrate_s1_tables(conn, backend)
+                conn.executescript("""
+                    CREATE INDEX IF NOT EXISTS
+                        idx_poly_trigger_rejections_model
+                        ON rival_poly_trigger_rejections(model,slug);
+                    CREATE INDEX IF NOT EXISTS
+                        idx_poly_trigger_calls_expiry_cover
+                        ON rival_poly_trigger_calls(expires_at,slug,condition_id);
+                """)
             self._initialized = True
 
-    def already_fired(self, slug: str) -> bool:
+    def _migrate_s1_tables(self, conn, backend):
+        """Bring the slice-1 tables (keyed by slug alone, no variant
+        identity) onto the S1b shape. Existing rows are the base
+        variant's record — they are re-keyed under its model id, never
+        dropped, never re-attributed. Idempotent: a table already
+        carrying ``model`` is left exactly as it is."""
+        if "model" not in _table_columns(
+                conn, backend, "rival_poly_trigger_calls"):
+            conn.execute(
+                "ALTER TABLE rival_poly_trigger_calls "
+                "RENAME TO rival_poly_trigger_calls_s1_legacy")
+            conn.execute(_CALLS_DDL.replace("IF NOT EXISTS ", ""))
+            columns = ",".join(_CALLS_COLUMNS)
+            conn.execute(
+                f"INSERT INTO rival_poly_trigger_calls (model,{columns}) "
+                f"SELECT ?,{columns} "
+                "FROM rival_poly_trigger_calls_s1_legacy",
+                (MODEL,),
+            )
+            conn.execute("DROP TABLE rival_poly_trigger_calls_s1_legacy")
+        if "model" not in _table_columns(
+                conn, backend, "rival_poly_trigger_rejections"):
+            conn.execute(
+                "ALTER TABLE rival_poly_trigger_rejections "
+                "ADD COLUMN model TEXT")
+            conn.execute(
+                "UPDATE rival_poly_trigger_rejections SET model=? "
+                "WHERE model IS NULL", (MODEL,))
+
+    def already_fired(self, slug: str, model: str = MODEL) -> bool:
         self.initialize()
         with self.store.connect() as conn:
             return conn.execute(
-                "SELECT 1 FROM rival_poly_trigger_calls WHERE slug=?",
-                (slug,),
+                "SELECT 1 FROM rival_poly_trigger_calls "
+                "WHERE model=? AND slug=?",
+                (model, slug),
             ).fetchone() is not None
 
-    def _no_trigger_logged(self, slug: str) -> bool:
+    def fired_models(self, slug: str) -> set:
+        """Every variant identity that already holds this window's call
+        (the restart dedupe, evaluated once per window per scope)."""
+        self.initialize()
+        with self.store.connect() as conn:
+            rows = conn.execute(
+                "SELECT model FROM rival_poly_trigger_calls WHERE slug=?",
+                (slug,),
+            ).fetchall()
+        return {str(row["model"]) for row in rows}
+
+    def _no_trigger_logged(self, slug: str, model: str) -> bool:
         with self.store.connect() as conn:
             return conn.execute(
                 "SELECT 1 FROM rival_poly_trigger_rejections "
-                "WHERE slug=? AND reject_reason LIKE 'no_trigger%'",
-                (slug,),
+                "WHERE model=? AND slug=? "
+                "AND reject_reason LIKE 'no_trigger%'",
+                (model, slug),
             ).fetchone() is not None
 
     def record_call(self, *, slug, condition_id, resolution_source,
                     window_start, issued_at: datetime, direction,
                     entry_price, mid_price, up_ask, down_ask, displacement,
-                    reference_price, spot_price, trigger_meta) -> bool:
-        """Insert the one call for this window; False when it already had
-        one (the Desk's restart dedupe, enforced by the primary key)."""
+                    reference_price, spot_price, trigger_meta,
+                    model: str = MODEL, asset: str = ASSET,
+                    window_seconds: int = WINDOW_SECONDS) -> bool:
+        """Insert the one call for this window under one variant's
+        identity; False when that variant already had one (the Desk's
+        restart dedupe, enforced by the (model, slug) primary key)."""
         self.initialize()
+        variant = VARIANTS_BY_MODEL.get(model, BASE_VARIANT)
         opens = datetime.fromtimestamp(window_start, UTC)
-        expires = datetime.fromtimestamp(window_start + WINDOW_SECONDS, UTC)
+        expires = datetime.fromtimestamp(window_start + window_seconds, UTC)
         baseline = (up_ask / (up_ask + down_ask)
                     if up_ask is not None and down_ask is not None
                     and up_ask + down_ask > 0 else None)
         evidence = canonical({
-            "model": MODEL, "slug": slug, "condition_id": condition_id,
+            "model": model, "slug": slug, "condition_id": condition_id,
             "window_start": window_start, "direction": direction,
             "entry_price": entry_price, "mid_price": mid_price,
             "up_ask": up_ask, "down_ask": down_ask,
             "displacement": displacement, "reference_price": reference_price,
             "spot_price": spot_price, "trigger": trigger_meta,
+            "variant": {"min_elapsed_s": variant.min_elapsed_s,
+                        "min_displacement": variant.min_displacement,
+                        "max_mid": variant.max_mid},
             "rule_source": "trading-desk live_trigger.py/lane_engine.py "
                            "as read 2026-12-02",
         })
@@ -244,14 +398,14 @@ class PolymarketTriggerChallenger:
         with self._lock, self.store.connect() as conn:
             cur = conn.execute(
                 """INSERT INTO rival_poly_trigger_calls
-                   (slug,condition_id,asset,horizon,resolution_source,
+                   (model,slug,condition_id,asset,horizon,resolution_source,
                     window_start,opens_at,expires_at,issued_at,direction,
                     entry_price,mid_price,up_ask,down_ask,market_baseline,
                     displacement,reference_price,spot_price,
                     evidence_sha256,evidence_json)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                   ON CONFLICT(slug) DO NOTHING""",
-                (slug, condition_id, ASSET, WINDOW_SECONDS // 60,
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(model,slug) DO NOTHING""",
+                (model, slug, condition_id, asset, window_seconds // 60,
                  resolution_source, window_start, opens.isoformat(),
                  expires.isoformat(), issued_at.isoformat(),
                  "UP" if direction == "Up" else "DOWN",
@@ -262,39 +416,45 @@ class PolymarketTriggerChallenger:
 
     def record_rejection(self, *, slug, window_start, recorded_at: datetime,
                          direction, reject_reason, mid_price,
-                         trigger_meta) -> bool:
-        """Append a rejection row. A ``no_trigger`` row is written at most
-        once per window (the Desk's idempotence rule); final-check
-        rejections append per failed attempt, as the Desk's ledger does."""
+                         trigger_meta, model: str = MODEL) -> bool:
+        """Append a rejection row under one variant's identity. A
+        ``no_trigger`` row is written at most once per variant per
+        window (the Desk's idempotence rule); final-check rejections
+        append per failed attempt, as the Desk's ledger does."""
         self.initialize()
         if reject_reason.startswith("no_trigger") \
-                and self._no_trigger_logged(slug):
+                and self._no_trigger_logged(slug, model):
             return False
         with self._lock, self.store.connect() as conn:
             conn.execute(
                 """INSERT INTO rival_poly_trigger_rejections
-                   (slug,window_start,recorded_at,direction,reject_reason,
-                    mid_price,trigger_json) VALUES (?,?,?,?,?,?,?)""",
-                (slug, window_start, recorded_at.isoformat(),
+                   (model,slug,window_start,recorded_at,direction,
+                    reject_reason,mid_price,trigger_json)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (model, slug, window_start, recorded_at.isoformat(),
                  "UP" if direction == "Up" else "DOWN", reject_reason,
                  mid_price, canonical(trigger_meta or {})),
             )
         return True
 
-    def summary(self) -> dict:
+    def summary(self, model: str = MODEL) -> dict:
+        """One variant's own record — never pooled across variants."""
         self.initialize()
         with self.store.connect() as conn:
             calls = conn.execute(
                 """SELECT c.*, o.direction AS outcome
                    FROM rival_poly_trigger_calls c
                    LEFT JOIN rival_polymarket_ai_outcomes o
-                     ON o.slug=c.slug AND o.condition_id=c.condition_id"""
+                     ON o.slug=c.slug AND o.condition_id=c.condition_id
+                   WHERE c.model=?""",
+                (model,),
             ).fetchall()
             rejections = conn.execute(
                 "SELECT COUNT(*) AS n, "
                 "SUM(CASE WHEN reject_reason LIKE 'no_trigger%' "
                 "THEN 1 ELSE 0 END) AS no_trigger "
-                "FROM rival_poly_trigger_rejections"
+                "FROM rival_poly_trigger_rejections WHERE model=?",
+                (model,),
             ).fetchone()
         graded = wins = 0
         nets = []
@@ -321,7 +481,7 @@ class PolymarketTriggerChallenger:
                 market_brier += (float(row["market_baseline"]) - y) ** 2
                 brier_n += 1
         return {
-            "model": MODEL,
+            "model": model,
             "calls": len(calls),
             "graded": graded,
             "wins": wins,
@@ -340,30 +500,46 @@ class PolymarketTriggerChallenger:
 async def watch_window(challenger, *, slug, condition_id, resolution_source,
                        window_start, up_token_id, down_token_id,
                        fetch_spot, fetch_book, fetch_recheck,
+                       variants=VARIANTS, window_seconds=WINDOW_SECONDS,
+                       asset=ASSET,
                        now_fn=time.time, sleep_fn=asyncio.sleep,
                        log=lambda message: None):
-    """Supervise ONE window, the Desk watcher's flow exactly, with async
-    fetchers injected. ``fetch_spot()`` returns Coinbase candle rows;
+    """Supervise ONE window for one (asset, window) scope, evaluating
+    every variant on each shared poll — the S1b shared-poll design:
+    one spot/book read per poll serves all variants; each variant
+    fires at most once, under its own identity, and keeps its own
+    rejection record. ``fetch_spot()`` returns Coinbase candle rows;
     ``fetch_book(token_id)`` returns (book dict, midpoint float);
-    ``fetch_recheck(token_id)`` returns a fresh midpoint float. Records
-    into the challenger's ledger and returns a summary dict."""
-    window_end = window_start + WINDOW_SECONDS
-
-    if await asyncio.to_thread(challenger.already_fired, slug):
-        log(f"SKIP: window {window_start} already has a call (idempotent).")
-        return {"outcome": "already_fired", "polls": 0}
+    ``fetch_recheck(token_id)`` returns a fresh midpoint float.
+    Returns a summary dict with a per-variant outcome map."""
+    window_end = window_start + window_seconds
+    states = {variant.model: {"variant": variant, "fired": False,
+                              "already": False, "hits": 0}
+              for variant in variants}
+    fired_at_start = await asyncio.to_thread(challenger.fired_models, slug)
+    for model in fired_at_start:
+        if model in states:
+            states[model]["fired"] = True
+            states[model]["already"] = True
+    if all(state["fired"] for state in states.values()):
+        log(f"SKIP: window {window_start} already has a call under "
+            "every variant (idempotent).")
+        return {"outcome": "already_fired", "polls": 0,
+                "variants": {model: {"outcome": "already_fired",
+                                     "trigger_hits": 0}
+                             for model in states}}
 
     poll_count = 0
-    trigger_hits = 0
     consec_failures = 0
     max_abs_disp = 0.0
     max_disp_direction = None
     min_travelled_mid = None
-    fired = False
 
     while True:
         now = int(now_fn())
         if now >= window_end:
+            break
+        if all(state["fired"] for state in states.values()):
             break
         mono_start = time.monotonic()
         try:
@@ -379,7 +555,10 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
             log(f"poll FAILED ({exc}); consecutive failures: {consec_failures}")
             if consec_failures >= MAX_CONSECUTIVE_POLL_FAILURES:
                 return {"outcome": "error", "polls": poll_count,
-                        "error": str(exc)}
+                        "error": str(exc),
+                        "variants": {model: {"outcome": "error",
+                                             "trigger_hits": state["hits"]}
+                                     for model, state in states.items()}}
             await _sleep_to_cadence(mono_start, sleep_fn)
             continue
         poll_count += 1
@@ -402,16 +581,26 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                                 or mid < min_travelled_mid):
             min_travelled_mid = mid
 
-        ok, reason = evaluate_trigger(poll)
+        _base_ok, base_reason = evaluate_trigger(poll, BASE_VARIANT)
         log(f"poll {poll_count} t={poll['elapsed_s']}s "
-            f"disp {displacement:+.4%} mid {mid} -> {reason}")
-        if ok:
-            trigger_hits += 1
-            try:
-                recheck_mid = await fetch_recheck(token_id)
-            except Exception:  # noqa: BLE001 - Desk: no drift reading
-                recheck_mid = None
-            rejection = final_skeptic_check(poll, recheck_mid)
+            f"disp {displacement:+.4%} mid {mid} -> {base_reason}")
+        recheck_mid = ...
+        skeptic_rejection = ...
+        other_ask = ...
+        for model, state in states.items():
+            if state["fired"]:
+                continue
+            variant = state["variant"]
+            ok, _reason = evaluate_trigger(poll, variant)
+            if not ok:
+                continue
+            state["hits"] += 1
+            if recheck_mid is ...:
+                try:
+                    recheck_mid = await fetch_recheck(token_id)
+                except Exception:  # noqa: BLE001 - Desk: no drift reading
+                    recheck_mid = None
+                skeptic_rejection = final_skeptic_check(poll, recheck_mid)
             trigger_meta = {
                 "poll_count": poll_count,
                 "elapsed_at_trigger_s": poll["elapsed_s"],
@@ -422,18 +611,22 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                 "recheck_mid": recheck_mid,
                 "recheck_drift": (abs(recheck_mid - mid)
                                   if recheck_mid is not None else None),
+                "variant": {"min_elapsed_s": variant.min_elapsed_s,
+                            "min_displacement": variant.min_displacement,
+                            "max_mid": variant.max_mid},
                 "feed": "rest-poll",
             }
-            if rejection is not None:
+            if skeptic_rejection is not None:
                 await asyncio.to_thread(
                     challenger.record_rejection,
                     slug=slug, window_start=window_start,
                     recorded_at=datetime.fromtimestamp(now, UTC),
-                    direction=direction, reject_reason=rejection,
-                    mid_price=mid, trigger_meta=trigger_meta)
-                log(f"TRIGGER but SKEPTIC REJECTED: {rejection} — "
-                    f"keep watching")
-            else:
+                    direction=direction, reject_reason=skeptic_rejection,
+                    mid_price=mid, trigger_meta=trigger_meta, model=model)
+                log(f"TRIGGER but SKEPTIC REJECTED [{model}]: "
+                    f"{skeptic_rejection} — keep watching")
+                continue
+            if other_ask is ...:
                 other_ask = None
                 try:
                     other_book, _other_mid = await fetch_book(
@@ -443,52 +636,87 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                 except Exception:  # noqa: BLE001 - context only, as the Desk
                     log("other-side book unavailable at fire; baseline "
                         "ask for that side stays unknown")
-                up_ask = poll["best_ask"] if direction == "Up" else other_ask
-                down_ask = other_ask if direction == "Up" \
-                    else poll["best_ask"]
-                inserted = await asyncio.to_thread(
-                    challenger.record_call,
-                    slug=slug, condition_id=condition_id,
-                    resolution_source=resolution_source,
-                    window_start=window_start,
-                    issued_at=datetime.fromtimestamp(now, UTC),
-                    direction=direction, entry_price=poll["best_ask"],
-                    mid_price=mid, up_ask=up_ask, down_ask=down_ask,
-                    displacement=displacement, reference_price=reference,
-                    spot_price=spot_now, trigger_meta=trigger_meta)
-                log(f"{'FIRED' if inserted else 'SKIP fire (dedupe)'}: "
-                    f"{slug} {direction} @ {poll['best_ask']} "
-                    f"(trigger t={poll['elapsed_s']}s)")
-                fired = True
-                break
+            up_ask = poll["best_ask"] if direction == "Up" else other_ask
+            down_ask = other_ask if direction == "Up" \
+                else poll["best_ask"]
+            inserted = await asyncio.to_thread(
+                challenger.record_call,
+                slug=slug, condition_id=condition_id,
+                resolution_source=resolution_source,
+                window_start=window_start,
+                issued_at=datetime.fromtimestamp(now, UTC),
+                direction=direction, entry_price=poll["best_ask"],
+                mid_price=mid, up_ask=up_ask, down_ask=down_ask,
+                displacement=displacement, reference_price=reference,
+                spot_price=spot_now, trigger_meta=trigger_meta,
+                model=model, asset=asset, window_seconds=window_seconds)
+            log(f"{'FIRED' if inserted else 'SKIP fire (dedupe)'} "
+                f"[{model}]: {slug} {direction} @ {poll['best_ask']} "
+                f"(trigger t={poll['elapsed_s']}s)")
+            state["fired"] = True
         await _sleep_to_cadence(mono_start, sleep_fn)
 
-    if fired:
-        return {"outcome": "fired", "polls": poll_count,
-                "trigger_hits": trigger_hits}
-    if await asyncio.to_thread(challenger.already_fired, slug):
-        return {"outcome": "already_fired", "polls": poll_count}
-    if trigger_hits > 0:
-        return {"outcome": "triggered_but_rejected", "polls": poll_count,
-                "trigger_hits": trigger_hits}
-    direction = max_disp_direction or "Up"
-    await asyncio.to_thread(
-        challenger.record_rejection,
-        slug=slug, window_start=window_start,
-        recorded_at=datetime.fromtimestamp(int(now_fn()), UTC),
-        direction=direction,
-        reject_reason=(
-            f"no_trigger: trigger conditions never met in {poll_count} "
-            f"polls (max |displacement| {max_abs_disp:.4%}, closest "
-            f"travelled-side mid {min_travelled_mid})"),
-        mid_price=None,
-        trigger_meta={"polls": poll_count,
-                      "max_abs_displacement_pct": max_abs_disp * 100.0,
-                      "min_travelled_mid": min_travelled_mid,
-                      "trigger_hits": 0, "feed": "rest-poll"})
-    return {"outcome": "no_trigger", "polls": poll_count, "trigger_hits": 0,
+    variant_outcomes = {}
+    any_fired = False
+    any_rejected = False
+    for model, state in states.items():
+        if state["already"]:
+            variant_outcomes[model] = {"outcome": "already_fired",
+                                       "trigger_hits": state["hits"]}
+            continue
+        if state["fired"]:
+            variant_outcomes[model] = {"outcome": "fired",
+                                       "trigger_hits": state["hits"]}
+            any_fired = True
+            continue
+        if await asyncio.to_thread(challenger.already_fired, slug, model):
+            variant_outcomes[model] = {"outcome": "already_fired",
+                                       "trigger_hits": state["hits"]}
+            continue
+        if state["hits"] > 0:
+            variant_outcomes[model] = {
+                "outcome": "triggered_but_rejected",
+                "trigger_hits": state["hits"]}
+            any_rejected = True
+            continue
+        direction = max_disp_direction or "Up"
+        await asyncio.to_thread(
+            challenger.record_rejection,
+            slug=slug, window_start=window_start,
+            recorded_at=datetime.fromtimestamp(int(now_fn()), UTC),
+            direction=direction,
+            reject_reason=(
+                f"no_trigger: trigger conditions never met in {poll_count} "
+                f"polls (max |displacement| {max_abs_disp:.4%}, closest "
+                f"travelled-side mid {min_travelled_mid})"),
+            mid_price=None,
+            trigger_meta={"polls": poll_count,
+                          "max_abs_displacement_pct": max_abs_disp * 100.0,
+                          "min_travelled_mid": min_travelled_mid,
+                          "trigger_hits": 0,
+                          "variant": {
+                              "min_elapsed_s": state["variant"].min_elapsed_s,
+                              "min_displacement":
+                                  state["variant"].min_displacement,
+                              "max_mid": state["variant"].max_mid},
+                          "feed": "rest-poll"},
+            model=model)
+        variant_outcomes[model] = {"outcome": "no_trigger",
+                                   "trigger_hits": 0}
+    if any_fired:
+        outcome = "fired"
+    elif all(entry["outcome"] == "already_fired"
+             for entry in variant_outcomes.values()):
+        outcome = "already_fired"
+    elif any_rejected:
+        outcome = "triggered_but_rejected"
+    else:
+        outcome = "no_trigger"
+    return {"outcome": outcome, "polls": poll_count,
+            "trigger_hits": sum(state["hits"] for state in states.values()),
             "max_abs_displacement_pct": max_abs_disp * 100.0,
-            "min_travelled_mid": min_travelled_mid}
+            "min_travelled_mid": min_travelled_mid,
+            "variants": variant_outcomes}
 
 
 async def _sleep_to_cadence(mono_start, sleep_fn):

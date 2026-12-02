@@ -172,6 +172,20 @@ async function main(){
   assert.equal(r.body.training_snapshot.verified_at,trainingOverride.verified_at);
   trainingOverride=null;
   diagOverride=null;
+  // In-bot HMAC feed (2026-12-02): a receipt whose provenance method is
+  // 'hmac-stream' is signed evidence for status purposes, exactly like
+  // the retired GitHub OIDC channel; an unrecognized method is not.
+  receipt={...savedReceipt,captured_at:now,
+    provenance:{method:'hmac-stream',verified:true}};
+  r=await status();
+  assert.equal(r.code,200,'A recent HMAC-stream receipt is checked health');
+  assert.equal(r.body.evidence_recent,true,
+    'HMAC-stream provenance counts as recent signed evidence');
+  receipt={...savedReceipt,captured_at:now,
+    provenance:{method:'carrier-pigeon',verified:true}};
+  r=await status();
+  assert.equal(r.body.evidence_recent,false,
+    'An unrecognized provenance method is not signed evidence');
   receipt=savedReceipt;
   upstreamOk=false;
   d=await diagnostics();

@@ -325,6 +325,7 @@ class RivalDiscordClient(discord.Client):
         self._loop_watch_task: asyncio.Task[None] | None = None
         self._memory_task: asyncio.Task[None] | None = None
         self._container_census_task: asyncio.Task[None] | None = None
+        self._board_receipt_task: asyncio.Task[None] | None = None
         self._context_task: asyncio.Task[None] | None = None
         self._records_task: asyncio.Task[None] | None = None
         self._kalshi_updown_task: asyncio.Task[None] | None = None
@@ -1724,6 +1725,16 @@ class RivalDiscordClient(discord.Client):
             self._container_census_task = self._spawn_worker(
                 self._container_census_loop(), name="rival-container-census",
             )
+        if self._board_receipt_task is None:
+            # The in-bot evidence-board receipt feed lands dark: the
+            # loop exists only under its own env flag, and publishes
+            # only under the second one (board_receipt).
+            from parlay_bot.perpetuals import board_receipt
+
+            if board_receipt.env_flag(board_receipt.ENABLED_ENV):
+                self._board_receipt_task = self._spawn_worker(
+                    self._board_receipt_loop(), name="rival-board-receipt",
+                )
         if self._loop_watch_task is None:
             # First, so a stall during startup is attributed too.
             from parlay_bot.discord_app.loop_watch import LoopStallWatch
@@ -4901,6 +4912,8 @@ class RivalDiscordClient(discord.Client):
                 ("_memory_task", self._memory_receipt_loop, "rival-memory-receipt"),
                 ("_container_census_task", self._container_census_loop,
                  "rival-container-census"),
+                ("_board_receipt_task", self._board_receipt_loop,
+                 "rival-board-receipt"),
             )
             for attr, method, name in workers:
                 task = getattr(self, attr)
@@ -4908,6 +4921,14 @@ class RivalDiscordClient(discord.Client):
                     continue
                 if attr == "_research_loop_task" and not self.settings.rival_research_loop_enabled:
                     continue
+                if attr == "_board_receipt_task":
+                    # Inert by design unless its env flag is set; a
+                    # flag-off boot never spawns it, so there is
+                    # nothing to restart and nothing to fault.
+                    from parlay_bot.perpetuals import board_receipt
+
+                    if not board_receipt.env_flag(board_receipt.ENABLED_ENV):
+                        continue
                 if attr == "_polybolt_task" and self.polybolt.auth_rejected:
                     # Stopped on purpose: Polymarket rejected the credentials.
                     # Re-presenting them 3x an hour cannot help; it needs new
@@ -5196,6 +5217,34 @@ class RivalDiscordClient(discord.Client):
                 _LOG.warning("RivaL container census unavailable", exc_info=True)
             await asyncio.sleep(60)
 
+    async def _board_receipt_loop(self) -> None:
+        """The in-bot evidence-board receipt feed (board_receipt).
+
+        Replaces the GitHub Actions publisher whose Discloud console
+        injections were convicted of killing the bot (2026-12-02
+        death-correlation audit): the receipt payload is computed by
+        the bot's own readers and published over the bot's existing
+        HMAC stream channel. Spawned only when its env flag is set;
+        shadow (validate-only at the collector) unless the push flag
+        is set too. Each cycle runs off the event loop and logs its
+        own before/after VmRSS/VmHWM so the job's memory cost is a
+        measured number, not an assertion.
+        """
+        from parlay_bot.perpetuals import board_receipt
+
+        feed = board_receipt.BoardReceiptFeed(
+            push=board_receipt.env_flag(board_receipt.PUSH_ENV),
+        )
+        await asyncio.sleep(180)  # past the startup burst
+        while not self.is_closed():
+            try:
+                await asyncio.to_thread(feed.run_cycle)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - contained per cycle
+                _LOG.warning("RivaL board receipt cycle unavailable", exc_info=True)
+            await asyncio.sleep(board_receipt.cycle_seconds())
+
     async def _after_startup_burst(self) -> None:
         """Hold optional bulk work until the post-restart burst has passed.
 
@@ -5302,6 +5351,7 @@ class RivalDiscordClient(discord.Client):
         "_records_task", "_kalshi_updown_task",
         "_heartbeat_task", "_status_task", "_benefit_task",
         "_loop_watch_task", "_memory_task", "_container_census_task",
+        "_board_receipt_task",
     )
     _AUXILIARY_TASK_ATTRS = (
         '_database_diagnostic_task', '_regression_task', '_acceptance_log_task',

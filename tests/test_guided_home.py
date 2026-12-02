@@ -58,7 +58,7 @@ async def test_beginner_home_begins_simple_and_keeps_advanced_features(tmp_path)
         assert "simple private home" in bot.tree.get_command("rival").description
         tools = bot.tree.get_command("rival-tools")
         assert tools is not None
-        assert tools.get_command("research") is not None
+        assert tools.get_command("research") is None
         assert tools.get_command("status") is not None
         # Everything the home menu already covers is no longer a separate command.
         for gone in ("picks", "opportunities", "profit-proof", "practice", "paper-open",
@@ -66,7 +66,7 @@ async def test_beginner_home_begins_simple_and_keeps_advanced_features(tmp_path)
                      "leagues", "sport-proof", "health", "source-health", "stream-status"):
             assert tools.get_command(gone) is None, gone
         assert {c.name for c in tools.commands} == {
-            "status", "research", "data", "quote", "sports", "target-proof"}
+            "status", "data", "quote", "sports"}
         assert home.page == "home"
         # Cleanup (Nov 11): five tiles, one per job; Sports and Help are in
         # More, the live panel in Markets and Tracking.
@@ -487,8 +487,8 @@ def test_every_legacy_tool_is_grouped_without_duplicate_global_commands(tmp_path
         names = [c.name for c in group.commands]
         # health, source-health and stream-status became views of status;
         # leagues and sport-proof became views of sports; the rest live in /rival.
-        assert len(names) == len(set(names)) == 6
-        assert set(names) == {"status", "research", "data", "quote", "sports", "target-proof"}
+        assert len(names) == len(set(names)) == 4
+        assert set(names) == {"status", "data", "quote", "sports"}
         assert not {"health", "source-health", "stream-status"} & set(names)
         assert all(not name.startswith("rival-") for name in names)
     finally:

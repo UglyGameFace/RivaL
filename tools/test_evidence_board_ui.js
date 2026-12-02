@@ -591,7 +591,7 @@ assert.match(d3markets,/not a verified contract link/);
 assert.match(d3markets,/DraftKings Predictions is disconnected/);
 assert.match(d3markets,/Source contribution and gaps/);
 assert.match(d3markets,/Quote age/);
-assert.match(d3markets,/1,518 ms/);
+assert.match(d3markets,/1.5 seconds/);
 assert.match(d3markets,/Bid \/ Ask/);
 assert.match(d3markets,/Open interest/);
 assert.match(d3markets,/YES implied/);
@@ -669,7 +669,7 @@ cx.state.evidence.performance.scopes[0].champion_family='market-edge-family';
 cx.state.evidence.performance.scopes[0].champion_promoted_at=at;
 const marketSignals=cx.opsSignals();
 assert.match(marketSignals,/Edge vs market/);
-assert.match(marketSignals,/\+1\.23 error pts/);
+assert.match(marketSignals,/\+1\.23 error points/);
 assert.match(marketSignals,/Champion: market-edge-family/);
 assert.match(marketSignals,/Base-rate comparison/,'The base-rate pair drops to a secondary line when a market headline exists');
 assert.match(cx.opsSignals(),/Perp contexts: unavailable/,'Missing estate data must render as unavailable, never fabricated');
@@ -720,6 +720,34 @@ cx.state.evidence.live_grading.tests[0].recent_calls=[];
 assert.match(cx.opsGrading(),/No calls recorded in the current window set yet/);
 delete cx.state.evidence.live_grading.tests[0].recent_calls;
 assert.doesNotMatch(cx.opsGrading(),/Calls feed/);
+
+
+// WS2 regressions: per-section Signals state, Lab header math, killed
+// candidates listed, Audit tab content, plain-word venue states.
+cx.state.evidence.host.research_loop={status:'recorded',enabled:true,drive_folder_ids_present:true,recent_by_status:{screened:3,discarded:1},recent_submitted_to_drive:1};
+assert.match(cx.opsModels(),/latest 4 recorded/,'Lab header must equal the sum of its status counts');
+assert.doesNotMatch(cx.opsModels(),/latest 16/);
+cx.state.evidence.live_grading.candidates={status:'recorded',counts:{total:3,passed:0,killed:1,not_measurable:1,data_blocked:0},
+ candidates:[{display:'cand-live',screen:'s1',status:'NOT_MEASURABLE'}],
+ stopped_candidates:[{display:'cand-dead',screen:'s1',verdict:'KILL',graded_rows:10,calls:4,days:2}]};
+assert.match(cx.opsGrading(),/Killed candidates \(stopped archive\)/,'Killed candidates must be listed, not only counted');
+assert.match(cx.opsGrading(),/cand-dead/);
+cx.state.evidence.host.recent_forward_calls={status:'observed',captured_at:new Date().toISOString(),window_hours:6,not_trading_calls:true,
+ rows:[{asset:'BTC',horizon:5,venue:'okx',quote:'USDT',issued_at:new Date(Date.now()-120000).toISOString(),
+ target_opened_at:new Date(Date.now()-60000).toISOString(),target_close_at:new Date(Date.now()+180000).toISOString(),
+ probability_up:0.62,baseline_up:0.52,direction:'UP',line_price:97123.45,settled_price:null,
+ status:'open',outcome_up:null,lead_seconds:300,model_version:'prospective-logistic-persistent-v3'}]};
+cx.ops.sig.venue='venue-not-in-feed';cx.ops.sig.page=5;
+assert.match(cx.opsForecastSection(3,'cmd'),/OKX candle line/,'Command preview must not inherit Signals filters or page');
+cx.ops.sig.venue='all';cx.ops.sig.page=0;
+cx.state.diagnostics={collection:{last_scheduled_attempt_at:new Date().toISOString()},
+ incidents:{total_attempts:9,accepted_attempts:8,failed_attempts:1,coalesced_attempts:0,sources_failing:0,sources_tracked:6},
+ alerts:[],attempts:[],training_snapshot:{verified_at:new Date().toISOString(),age_seconds:5}};
+assert.match(cx.opsAuditPanel(),/Collection attempts/);
+assert.match(cx.opsAuditPanel(),/9 total/);
+cx.ops.perps.assets[0].venues.push({venue:'binance',status:'unavailable',reason:'blocked',mid:null,bid:null,ask:null,spread_bps:null,funding:null,open_interest_usd:null,quote_age_ms:null,quote_kind:'unavailable'});
+assert.match(cx.opsMarkets(),/Blocked — the exchange refused the request/,'Venue states render in plain words');
+assert.match(cx.opsMarkets(),/no quote/);
 
 console.log('RivaL operations dashboard UI regressions passed');
 

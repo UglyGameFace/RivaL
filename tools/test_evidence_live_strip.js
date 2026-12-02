@@ -57,6 +57,14 @@ async function main(){
   assert.equal(out.window.__liveState.stream.status,'live',
     'the live view is exposed for in-place section updates');
 
+  out=await drive({...base,stream:{status:'live',age_seconds:3,
+    base_captured_at:new Date(Date.now()-20*60000).toISOString()}});
+  assert.match(out.stripEl.textContent,/^STALE DATA /,
+    'a fresh heartbeat over a 20-minute-old snapshot is stale data, not LIVE');
+  assert.match(out.stripEl.textContent,/20 min old/,'the strip names the data age');
+  assert.match(out.stripEl.textContent,/issued 14468 \(all-time total\)/,
+    'totals are labelled as all-time, distinct from the 24h window counts');
+
   out=await drive({...base,stream:{status:'down',age_seconds:50,
     base_captured_at:new Date().toISOString()}});
   assert.match(out.stripEl.textContent,/^STREAM DOWN /,

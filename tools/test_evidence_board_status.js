@@ -7,13 +7,14 @@ const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname,'..','web','evidence-board','worker.js'),'utf8');
 let receipt;
 let diagOverride = null;
+let trainingOverride = null;
 let upstreamOk = true;
 const context = {
   URL, Request, Response, Date, console, fetch: async () => { throw Error('Unexpected external fetch'); },
   addEventListener() {},
   RIVAL_EVIDENCE_RECEIPTS: {
     fetch: async (url) => ({ok:upstreamOk, status:upstreamOk?200:503,
-      json:async()=>(diagOverride&&String(url).includes('diagnostics'))?diagOverride:receipt})
+      json:async()=>(String(url).includes('training-snapshot')&&trainingOverride)?trainingOverride:(diagOverride&&String(url).includes('diagnostics'))?diagOverride:receipt})
   }
 };
 vm.createContext(context);
@@ -153,6 +154,23 @@ async function main(){
   assert.equal(r.body.collection.last_attempt_at,recentAttempt);
   assert.equal(r.body.collection.last_scheduled_attempt_at,oldSchedule,
     'The raw schedule figure is still reported for Diagnostics');
+  // WS2: a 10-day-old training snapshot and a 4-day-old scheduled
+  // attempt record must surface as alerts even while dispatch attempts
+  // keep the pipeline itself fresh (no schedule_gap wolf-crying).
+  trainingOverride={verified_at:new Date(Date.now()-10*86400000).toISOString()};
+  diagOverride={collection:{
+    last_attempt:{attempted_at:recentAttempt,outcome:'accepted'},
+    last_schedule_attempt:{attempted_at:new Date(Date.now()-4*86400000).toISOString()},
+    last_publication:{captured_at:now}}};
+  r=await status();
+  assert.ok(alertCodes(r.body).includes('training_snapshot_stale'),
+    'A 10-day-old training snapshot must alert');
+  assert.ok(alertCodes(r.body).includes('scheduled_attempt_stale'),
+    'A 4-day-old scheduled attempt record must alert');
+  assert.ok(!alertCodes(r.body).includes('schedule_gap'),
+    'Recent dispatch attempts still clear the gap alert');
+  assert.equal(r.body.training_snapshot.verified_at,trainingOverride.verified_at);
+  trainingOverride=null;
   diagOverride=null;
   receipt=savedReceipt;
   upstreamOk=false;

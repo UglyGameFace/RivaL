@@ -78,6 +78,9 @@ class OutboxChallenger:
     def already_fired(self, slug: str, model: str = trigger.MODEL) -> bool:
         return (model, slug) in self._fired
 
+    def fired_models(self, slug: str) -> set:
+        return {model for (model, s) in self._fired if s == slug}
+
     def record_call(self, *, model: str = trigger.MODEL, **kwargs) -> bool:
         kwargs = {k: _serialize(v) for k, v in kwargs.items()}
         kwargs["trigger_meta"] = {
@@ -213,20 +216,26 @@ async def _scope_loop(outbox: OutboxChallenger,
             await feed.start()
             return feed
 
-        summary = await trigger.watch_window(
-            outbox,
-            slug=notice["slug"], condition_id=notice["condition_id"],
-            resolution_source=notice["resolution_source"],
-            window_start=window_start,
-            up_token_id=notice["up_token_id"],
-            down_token_id=notice["down_token_id"],
-            variants=trigger.VARIANTS,
-            window_seconds=window_seconds, asset=asset,
-            feed_factory=feed_factory,
-            fetch_spot=fetch_spot, fetch_book=fetch_book,
-            fetch_recheck=fetch_recheck,
-            log=lambda message: _LOG.info(
-                "%s %dm %s", asset, horizon, message))
+        try:
+            summary = await trigger.watch_window(
+                outbox,
+                slug=notice["slug"], condition_id=notice["condition_id"],
+                resolution_source=notice["resolution_source"],
+                window_start=window_start,
+                up_token_id=notice["up_token_id"],
+                down_token_id=notice["down_token_id"],
+                variants=trigger.VARIANTS,
+                window_seconds=window_seconds, asset=asset,
+                feed_factory=feed_factory,
+                fetch_spot=fetch_spot, fetch_book=fetch_book,
+                fetch_recheck=fetch_recheck,
+                log=lambda message: _LOG.info(
+                    "%s %dm %s", asset, horizon, message))
+        except Exception:  # noqa: BLE001 - one bad window never loops
+            _LOG.exception("%s %dm window=%d watcher error; skipping",
+                           asset, horizon, window_start)
+            supervised = window_start
+            continue
         supervised = window_start
         _LOG.info("%s %dm window=%d summary=%s",
                   asset, horizon, window_start, summary.get("outcome"))

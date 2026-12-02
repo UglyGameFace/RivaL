@@ -3443,12 +3443,15 @@ class RivalDiscordClient(discord.Client):
         from parlay_bot.perpetuals import (
             polymarket_trigger_measurement as _measurement,
         )
+        from parlay_bot.perpetuals import polymarket_trigger_ws as _trigger_ws
 
         challenger = _trigger.PolymarketTriggerChallenger(self.store)
         measurement = _measurement.TriggerLearnerMeasurement(self.store)
+        parity = _trigger_ws.TriggerParityRecorder(self.store)
         try:
             await asyncio.to_thread(challenger.initialize)
             await asyncio.to_thread(measurement.initialize)
+            await asyncio.to_thread(parity.initialize)
         except Exception:  # noqa: BLE001 - shadow lane never blocks startup
             _LOG.exception("RivaL trigger challenger initialization failed")
             return
@@ -3461,7 +3464,8 @@ class RivalDiscordClient(discord.Client):
         async with httpx.AsyncClient(timeout=httpx.Timeout(8.0)) as client:
             await asyncio.gather(*(
                 self._trigger_scope_loop(
-                    challenger, measurement, measure_tasks, http, client,
+                    challenger, measurement, measure_tasks, parity,
+                    http, client,
                     asset=asset, window_seconds=window_seconds)
                 for asset, window_seconds in _trigger.SCOPES))
 
@@ -3500,12 +3504,13 @@ class RivalDiscordClient(discord.Client):
                            fire.get("slug"))
 
     async def _trigger_scope_loop(self, challenger, measurement,
-                                  measure_tasks, http, client, *,
+                                  measure_tasks, parity, http, client, *,
                                   asset: str, window_seconds: int) -> None:
         """One scope's window supervision: resolve each window's market
         identity, then run the shared-poll watcher for all variants."""
         from parlay_bot.discord_app.polymarket_watch import CLOB as _CLOB
         from parlay_bot.perpetuals import polymarket_trigger as _trigger
+        from parlay_bot.perpetuals import polymarket_trigger_ws as _trigger_ws
 
         horizon = window_seconds // 60
         pair = _trigger.COINBASE_PAIRS[asset]
@@ -3573,6 +3578,17 @@ class RivalDiscordClient(discord.Client):
                     res.raise_for_status()
                     return float(res.json()["mid"])
 
+                async def feed_factory(
+                        _up=notice.up_token_id, _down=notice.down_token_id,
+                        _pair=pair):
+                    feed = _trigger_ws.TriggerFeed(
+                        [_up, _down], _pair,
+                        log=lambda message: _LOG.info(
+                            "RivaL trigger challenger %s %dm %s",
+                            asset, horizon, message))
+                    await feed.start()
+                    return feed
+
                 summary = await _trigger.watch_window(
                     challenger,
                     slug=notice.slug, condition_id=notice.condition_id,
@@ -3583,6 +3599,7 @@ class RivalDiscordClient(discord.Client):
                     variants=_trigger.VARIANTS,
                     window_seconds=window_seconds, asset=asset,
                     fire_observer=fire_observer,
+                    feed_factory=feed_factory, parity_recorder=parity,
                     fetch_spot=fetch_spot, fetch_book=fetch_book,
                     fetch_recheck=fetch_recheck,
                     log=lambda message: _LOG.info(

@@ -75,8 +75,13 @@ SPAN_END = date(2026, 11, 30)
 MONTHS = ("2026-05", "2026-06", "2026-07", "2026-08",
           "2026-09", "2026-10", "2026-11")
 STEP = timedelta(minutes=5)
-OI_UNIT_TOLERANCE = 0.02  # sampled value/price vs sum_open_interest agreement
-OI_UNIT_SAMPLE_EVERY = 48  # ~4h cadence plus first/last row of each file
+OI_UNIT_TOLERANCE = 0.05  # MEDIAN value/price vs sum_open_interest agreement
+# Per-row agreement is noisy: Binance snapshots sum_open_interest_value at
+# a slightly different instant than the 5m bar close, so single rows can
+# disagree by several percent in fast moves (measured XRPUSDT 2026-08-22:
+# median 0.34%, p99 2.8%, max 7.6%). A wrong UNIT disagrees systematically
+# -- by ~the price (quote-denominated) or exactly 2x (both-sides sum) --
+# so the median over the whole file is the fail-closed statistic.
 
 
 def month_days(month: str) -> list[date]:
@@ -174,28 +179,24 @@ def verify_oi_units(metrics: dict[datetime, tuple[float, float]],
     reproduce sum_open_interest within tolerance. A quote-denominated or
     doubled series disagrees by orders of magnitude / a factor of two.
     """
-    stamps = sorted(metrics)
-    sample = stamps[::OI_UNIT_SAMPLE_EVERY]
-    if stamps[-1] not in sample:
-        sample.append(stamps[-1])
-    checked = 0
-    worst = 0.0
-    for when in sample:
+    errors = []
+    for when in sorted(metrics):
         oi, value = metrics[when]
         price = mark_closes.get(when - STEP)
         if price is None or oi <= 0:
             continue
-        rel = abs(value / price - oi) / oi
-        worst = max(worst, rel)
-        checked += 1
-        if rel > OI_UNIT_TOLERANCE:
-            raise HistoryImportError(
-                f"OI unit check failed for {asset} {day}: value/price disagrees "
-                f"with sum_open_interest by {rel:.3f} at {when.isoformat()}")
-    if checked == 0:
+        errors.append(abs(value / price - oi) / oi)
+    if not errors:
         raise HistoryImportError(f"OI unit check had no samples for {asset} {day}")
-    return {"asset": asset, "day": day.isoformat(), "samples_checked": checked,
-            "worst_relative_error": round(worst, 6),
+    errors.sort()
+    median = errors[len(errors) // 2]
+    if median > OI_UNIT_TOLERANCE:
+        raise HistoryImportError(
+            f"OI unit check failed for {asset} {day}: median value/price "
+            f"disagreement with sum_open_interest is {median:.3f}")
+    return {"asset": asset, "day": day.isoformat(), "samples_checked": len(errors),
+            "median_relative_error": round(median, 6),
+            "p99_relative_error": round(errors[int(len(errors) * 0.99)], 6),
             "unit": "base", "tolerance": OI_UNIT_TOLERANCE}
 
 
@@ -284,9 +285,12 @@ async def collect(*, drive, client: httpx.AsyncClient, out_dir: Path,
         "created_at": clock.isoformat(),
         "oi_unit_note": (
             "sum_open_interest verified as BASE units per metrics file: "
-            "sampled sum_open_interest_value / mark close reproduces "
-            f"sum_open_interest within {OI_UNIT_TOLERANCE:.0%} "
-            "(see per-day oi_unit_checks in the asset-month stats)"),
+            "the MEDIAN of sum_open_interest_value / mark close vs "
+            f"sum_open_interest over every row agrees within "
+            f"{OI_UNIT_TOLERANCE:.0%} (per-row snapshot noise reaches "
+            "several percent in fast moves; a wrong unit disagrees "
+            "systematically by ~price or exactly 2x -- see per-day "
+            "oi_unit_checks in the asset-month stats)"),
         "funding_interval_hours": {},
         "source_original_sha256": {},
         "monthly_originals_already_in_drive": [],

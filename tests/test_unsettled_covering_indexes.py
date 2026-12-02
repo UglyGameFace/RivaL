@@ -1,12 +1,13 @@
 """The settlement sweep's window scans must have their covering indexes.
 
 PolymarketResearch._unsettled reads exactly (expires_at, slug,
-condition_id) from each of its three source tables behind a 30-day
-expires_at window. The (expires_at, slug, condition_id) covering
-indexes keep those branches index-only instead of hauling the wide
-evidence heap on every 60 s pass (up to 273 s under load, 2026-11-23).
-The sweep's rows and their (checked_at, expires_at) order are pinned
-by the second test.
+condition_id) from each of its four source tables behind a 30-day
+expires_at window (the fourth — the trigger challenger's calls — was
+added 2026-12-02 with engine rebuild S1b). The (expires_at, slug,
+condition_id) covering indexes keep those branches index-only instead
+of hauling the wide evidence heap on every 60 s pass (up to 273 s
+under load, 2026-11-23). The sweep's rows and their (checked_at,
+expires_at) order are pinned by the second test.
 """
 from __future__ import annotations
 
@@ -117,3 +118,32 @@ def test_unsettled_rows_and_order_pinned(learning_store):
         ("a-open", COND, (NOW - timedelta(hours=1)).isoformat()),
         ("d-attempted", COND, (NOW - timedelta(hours=3)).isoformat()),
     ]
+
+
+def test_unsettled_includes_trigger_calls(learning_store):
+    """S1b: a trigger call is a settlement candidate even when no other
+    lane observed the market; its six variant rows share one triple,
+    so the sweep still yields exactly one candidate per market."""
+    research = PolymarketResearch(learning_store)
+    research.initialize()
+    assert _index_exists(
+        learning_store, "rival_poly_trigger_calls",
+        "idx_poly_trigger_calls_expiry_cover")
+    expires = (NOW - timedelta(hours=1)).isoformat()
+    with learning_store.connect() as conn:
+        for model in ("polymarket-desk-trigger-v1",
+                      "polymarket-desk-trigger-early60-v1"):
+            conn.execute(
+                "INSERT INTO rival_poly_trigger_calls "
+                "(model,slug,condition_id,asset,horizon,resolution_source,"
+                "window_start,opens_at,expires_at,issued_at,direction,"
+                "entry_price,mid_price,displacement,reference_price,"
+                "spot_price,evidence_sha256,evidence_json) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (model, "t-open", COND, "SOL", 5, "src", 0,
+                 NOW.isoformat(), expires, NOW.isoformat(), "UP",
+                 0.4, 0.4, 0.001, 100.0, 100.1, "ev-t", "{}"),
+            )
+    rows = research._unsettled(NOW)
+    assert [(r["slug"], r["condition_id"], r["expires_at"]) for r in rows] \
+        == [("t-open", COND, expires)]

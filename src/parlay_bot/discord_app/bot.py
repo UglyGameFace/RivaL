@@ -3395,8 +3395,9 @@ class RivalDiscordClient(discord.Client):
                 _LOG.exception("RivaL silent Polymarket learning temporarily unavailable")
             await asyncio.sleep(max(1, 90 - (time.monotonic() - started)))
 
-    async def _trigger_window_notice(self, window_start: int):
-        """The validated BTC 15m notice for one window, or None.
+    async def _trigger_window_notice(self, window_start: int,
+                                       asset: str, horizon: int):
+        """The validated notice for one (asset, horizon) window, or None.
 
         The shared reader enumerates the contract; the trigger watcher
         needs its identity (slug, tokens, condition) before it can poll
@@ -3415,7 +3416,7 @@ class RivalDiscordClient(discord.Client):
                           "error=%s", type(exc).__name__)
                 notices = []
             for notice in notices:
-                if (notice.asset == "BTC" and notice.horizon == 15
+                if (notice.asset == asset and notice.horizon == horizon
                         and int(notice.issued.timestamp()) == window_start
                         and notice.condition_id and notice.up_token_id
                         and notice.down_token_id
@@ -3425,16 +3426,17 @@ class RivalDiscordClient(discord.Client):
         return None
 
     async def _poly_trigger_loop(self) -> None:
-        """Shadow-watch BTC 15m windows with the ported Desk trigger rule.
+        """Shadow-watch every trigger scope with the ported Desk rule.
 
-        Engine rebuild slice 1: the trigger challenger supervises each
-        window at the Desk's own ~3s cadence and records into its own
-        ledger tables only. It is never wired into selected() or any
-        presented call; grading and scoring happen in the challenger's
-        summary against recorded terminal outcomes.
+        Engine rebuild slices 1 + S1b: ONE watcher per (asset, window)
+        scope — BTC/ETH/SOL/XRP x 5m/15m/60m — each evaluating every
+        pre-registered variant on each shared ~3s poll and recording
+        into the challenger's own ledger tables only. It is never
+        wired into selected() or any presented call; grading and
+        scoring happen in the challenger's per-variant summaries
+        against recorded terminal outcomes.
         """
         await self.wait_until_ready()
-        from parlay_bot.discord_app.polymarket_watch import CLOB as _CLOB
         from parlay_bot.perpetuals import polymarket_trigger as _trigger
 
         challenger = _trigger.PolymarketTriggerChallenger(self.store)
@@ -3443,88 +3445,110 @@ class RivalDiscordClient(discord.Client):
         except Exception:  # noqa: BLE001 - shadow lane never blocks startup
             _LOG.exception("RivaL trigger challenger initialization failed")
             return
-        _LOG.info("RivaL trigger challenger live (shadow) model=%s: %s",
-                  _trigger.MODEL, _trigger.DESK_HISTORY_NOTE)
+        _LOG.info(
+            "RivaL trigger challenger live (shadow) variants=%s scopes=%d: %s",
+            [variant.model for variant in _trigger.VARIANTS],
+            len(_trigger.SCOPES), _trigger.DESK_HISTORY_NOTE)
         http = self.auto_hunt.polymarket._http()
-        supervised: int | None = None
         async with httpx.AsyncClient(timeout=httpx.Timeout(8.0)) as client:
-            while not self.is_closed():
-                try:
-                    now = int(time.time())
-                    window_start = (now // _trigger.WINDOW_SECONDS) \
-                        * _trigger.WINDOW_SECONDS
-                    if supervised == window_start:
-                        await asyncio.sleep(min(
-                            30.0, window_start + _trigger.WINDOW_SECONDS - now))
-                        continue
-                    notice = await self._trigger_window_notice(window_start)
-                    if notice is None:
-                        _LOG.info(
-                            "RivaL trigger challenger: no BTC 15m market "
-                            "for window=%d; skipping", window_start)
-                        supervised = window_start
-                        continue
+            await asyncio.gather(*(
+                self._trigger_scope_loop(
+                    challenger, http, client,
+                    asset=asset, window_seconds=window_seconds)
+                for asset, window_seconds in _trigger.SCOPES))
 
-                    async def fetch_spot(window_start=window_start):
-                        start_iso = datetime.fromtimestamp(
-                            window_start, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-                        end_iso = datetime.fromtimestamp(
-                            int(time.time()) + 60, UTC).strftime(
-                                "%Y-%m-%dT%H:%M:%SZ")
-                        res = await client.get(
-                            f"{_trigger.COINBASE}/products/"
-                            f"{_trigger.COINBASE_PAIR}/candles",
-                            params={"granularity": 60, "start": start_iso,
-                                    "end": end_iso})
-                        res.raise_for_status()
-                        data = res.json()
-                        if not data:
-                            raise RuntimeError("Coinbase returned no candles")
-                        return data
+    async def _trigger_scope_loop(self, challenger, http, client, *,
+                                  asset: str, window_seconds: int) -> None:
+        """One scope's window supervision: resolve each window's market
+        identity, then run the shared-poll watcher for all variants."""
+        from parlay_bot.discord_app.polymarket_watch import CLOB as _CLOB
+        from parlay_bot.perpetuals import polymarket_trigger as _trigger
 
-                    async def fetch_book(token_id,
-                                         _condition_id=notice.condition_id):
-                        res = await http.get(
-                            f"{_CLOB}/book", params={"token_id": token_id})
-                        res.raise_for_status()
-                        book = res.json()
-                        if (not isinstance(book, dict)
-                                or book.get("asset_id") != token_id
-                                or book.get("market") != _condition_id):
-                            raise RuntimeError("book identity")
-                        mid_res = await http.get(
-                            f"{_CLOB}/midpoint",
-                            params={"token_id": token_id})
-                        mid_res.raise_for_status()
-                        return book, float(mid_res.json()["mid"])
-
-                    async def fetch_recheck(token_id):
-                        res = await http.get(
-                            f"{_CLOB}/midpoint",
-                            params={"token_id": token_id})
-                        res.raise_for_status()
-                        return float(res.json()["mid"])
-
-                    summary = await _trigger.watch_window(
-                        challenger,
-                        slug=notice.slug, condition_id=notice.condition_id,
-                        resolution_source=notice.resolution_source or "",
-                        window_start=window_start,
-                        up_token_id=notice.up_token_id,
-                        down_token_id=notice.down_token_id,
-                        fetch_spot=fetch_spot, fetch_book=fetch_book,
-                        fetch_recheck=fetch_recheck,
-                        log=lambda message: _LOG.info(
-                            "RivaL trigger challenger %s", message))
-                    supervised = window_start
+        horizon = window_seconds // 60
+        pair = _trigger.COINBASE_PAIRS[asset]
+        supervised: int | None = None
+        while not self.is_closed():
+            try:
+                now = int(time.time())
+                window_start = (now // window_seconds) * window_seconds
+                if supervised == window_start:
+                    await asyncio.sleep(min(
+                        30.0, window_start + window_seconds - now))
+                    continue
+                notice = await self._trigger_window_notice(
+                    window_start, asset, horizon)
+                if notice is None:
                     _LOG.info(
-                        "RivaL trigger challenger window=%d summary=%s",
-                        window_start, summary)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:  # noqa: BLE001 - shadow lane isolation
-                    _LOG.exception("RivaL trigger challenger cycle failed")
-                    await asyncio.sleep(10)
+                        "RivaL trigger challenger: no %s %dm market "
+                        "for window=%d; skipping", asset, horizon,
+                        window_start)
+                    supervised = window_start
+                    continue
+
+                async def fetch_spot(window_start=window_start, pair=pair):
+                    start_iso = datetime.fromtimestamp(
+                        window_start, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    end_iso = datetime.fromtimestamp(
+                        int(time.time()) + 60, UTC).strftime(
+                            "%Y-%m-%dT%H:%M:%SZ")
+                    res = await client.get(
+                        f"{_trigger.COINBASE}/products/{pair}/candles",
+                        params={"granularity": 60, "start": start_iso,
+                                "end": end_iso})
+                    res.raise_for_status()
+                    data = res.json()
+                    if not data:
+                        raise RuntimeError("Coinbase returned no candles")
+                    return data
+
+                async def fetch_book(token_id,
+                                     _condition_id=notice.condition_id):
+                    res = await http.get(
+                        f"{_CLOB}/book", params={"token_id": token_id})
+                    res.raise_for_status()
+                    book = res.json()
+                    if (not isinstance(book, dict)
+                            or book.get("asset_id") != token_id
+                            or book.get("market") != _condition_id):
+                        raise RuntimeError("book identity")
+                    mid_res = await http.get(
+                        f"{_CLOB}/midpoint",
+                        params={"token_id": token_id})
+                    mid_res.raise_for_status()
+                    return book, float(mid_res.json()["mid"])
+
+                async def fetch_recheck(token_id):
+                    res = await http.get(
+                        f"{_CLOB}/midpoint",
+                        params={"token_id": token_id})
+                    res.raise_for_status()
+                    return float(res.json()["mid"])
+
+                summary = await _trigger.watch_window(
+                    challenger,
+                    slug=notice.slug, condition_id=notice.condition_id,
+                    resolution_source=notice.resolution_source or "",
+                    window_start=window_start,
+                    up_token_id=notice.up_token_id,
+                    down_token_id=notice.down_token_id,
+                    variants=_trigger.VARIANTS,
+                    window_seconds=window_seconds, asset=asset,
+                    fetch_spot=fetch_spot, fetch_book=fetch_book,
+                    fetch_recheck=fetch_recheck,
+                    log=lambda message: _LOG.info(
+                        "RivaL trigger challenger %s %dm %s",
+                        asset, horizon, message))
+                supervised = window_start
+                _LOG.info(
+                    "RivaL trigger challenger %s %dm window=%d summary=%s",
+                    asset, horizon, window_start, summary)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - shadow lane isolation
+                _LOG.exception(
+                    "RivaL trigger challenger %s %dm cycle failed",
+                    asset, horizon)
+                await asyncio.sleep(10)
 
     async def _poly_board_loop(self) -> None:
         """Automatically roll verified markets and forecasts in existing DMs."""

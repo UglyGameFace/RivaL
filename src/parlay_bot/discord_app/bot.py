@@ -37,6 +37,10 @@ from parlay_bot.discord_app.home import (
 from parlay_bot.discord_app.interaction_scope import install_interaction_scope
 from parlay_bot.discord_app.kalshi_public import KalshiCryptoBrowser
 from parlay_bot.discord_app.owner_gate import OwnerGate, install_owner_gate
+from parlay_bot.discord_app.pmus_panel import (
+    build_pmus_embed,
+    read_pmus_panel,
+)
 from parlay_bot.discord_app.polymarket_live_board import (
     LivePolymarketBoardService,
     LivePolymarketBoardStore,
@@ -906,6 +910,35 @@ class RivalDiscordClient(discord.Client):
                 await interaction.edit_original_response(embed=embed)
             except (discord.NotFound, discord.HTTPException):
                 _LOG.warning("RivaL stock panel response expired")
+
+        @self.tree.command(
+            name="pmus",
+            description="Show the Polymarket US Up/Down lane and its PROVING record.",
+        )
+        async def pmus(interaction: discord.Interaction) -> None:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            try:
+                data = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        read_pmus_panel, self.store,
+                        datetime.now(UTC)),
+                    timeout=10)
+                embed = build_pmus_embed(data)
+            except Exception:  # noqa: BLE001 - never reveal backend details
+                _LOG.exception("RivaL PMUS panel rendering failed")
+                embed = discord.Embed(
+                    title="⏳ PMUS panel temporarily unavailable",
+                    description=(
+                        "The Polymarket US Up/Down evidence could "
+                        "not be verified. No trade instruction was "
+                        "issued."
+                    ),
+                    color=discord.Color.orange(),
+                )
+            try:
+                await interaction.edit_original_response(embed=embed)
+            except (discord.NotFound, discord.HTTPException):
+                _LOG.warning("RivaL PMUS panel response expired")
 
         @self.tree.command(
             name="rival-signal",

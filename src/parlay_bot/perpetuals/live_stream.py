@@ -529,7 +529,8 @@ def seed_counts_from_store(streamer: LiveStreamer, store) -> None:
     with store.connect() as conn:
         row = conn.execute(
             """SELECT COUNT(*) AS issued_total,
-                      COALESCE(SUM(settled_at IS NOT NULL), 0) AS settled_total
+                      COALESCE(SUM(CASE WHEN settled_at IS NOT NULL
+                                        THEN 1 ELSE 0 END), 0) AS settled_total
                FROM perp_forward_audit""",
         ).fetchone()
         issued_marks = [datetime.fromisoformat(str(r["issued_at"]))

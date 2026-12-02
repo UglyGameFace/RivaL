@@ -165,6 +165,13 @@ AGED_TABLES = (
     # markets dimension and (later) calls/grades are permanent.
     ("rival_pmus_market_snapshots", "snapshot_at", 35),
     ("rival_pmus_underlying_snapshots", "snapshot_at", 35),
+    # PMUS price-target snapshots (slice 5, 2026-12-01): same 35-day
+    # rule, registered in the same change that created the tables.
+    # Issuance features are frozen into the target calls table, so
+    # nothing downstream re-reads raw snapshots past this window. The
+    # target markets dimension and calls/grades are permanent.
+    ("rival_pmus_target_snapshots", "snapshot_at", 35),
+    ("rival_pmus_target_surface_snapshots", "snapshot_at", 35),
 )
 
 # A shadow row is folded when a score-hours bucket exists on exactly the

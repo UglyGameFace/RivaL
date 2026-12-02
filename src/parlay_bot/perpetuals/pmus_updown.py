@@ -41,6 +41,15 @@ WTI/NG = Yahoo front-month futures CL=F / NG=F (``yahoo_futures``),
 mirroring the stock lane's Yahoo wrapper.
 
 Calls-only: no order is ever placed from this module.
+
+Collector pacing (fix 2026-12-01, measured diagnosis): the gateway
+rate-limits BBO reads (HTTP 429) partway through an unpaced cycle, and
+the fixed series order (BTC first, NATGAS last) starved the tail
+series -- production held zero WTI market snapshots while BTC rows
+landed. The capture cycle now paces gateway requests, treats a 429
+as a cycle-level throttle (back off, skip the rest of the cycle's
+BBO fetches, keep the rows already fetched), rotates the series
+start each cycle, and fetches BBO for in/near-window markets first.
 """
 from __future__ import annotations
 
@@ -109,6 +118,22 @@ COINBASE_PRODUCTS: dict[str, str] = {
 YAHOO_FUTURES: dict[str, str] = {"WTI": "CL=F", "NATGAS": "NG=F"}
 UNDERLYING_ASSETS: tuple[str, ...] = ("BTC", "ETH", "SOL", "XRP", "WTI", "NATGAS")
 
+# Collector pacing (see module docstring). The gateway's exact limit
+# is not published; these are chosen so a full cycle (~50 gateway
+# calls: 6 searches + a detail and a BBO per discovered market)
+# spreads over ~12s of pacing inside the 30s collection cadence
+# instead of firing back-to-back, which is what tripped the 429s.
+PMUS_REQUEST_DELAY_SECONDS = 0.25
+# A 429's Retry-After is honoured up to this cap: the rest of the
+# cycle is skipped anyway, and the bot loop's own collection interval
+# supplies the remaining cooldown, so a long venue backoff must not
+# stall issuance/settlement steps that share the loop iteration.
+PMUS_MAX_429_BACKOFF_SECONDS = 5.0
+PMUS_DEFAULT_429_BACKOFF_SECONDS = 1.0
+# BBO priority: markets whose window starts within this horizon count
+# as "near" and are fetched ahead of far-future markets.
+PMUS_BBO_NEAR_WINDOW_SECONDS = 120.0
+
 
 def settlement_pin(family: str, index_symbol: str | None) -> str:
     """The per-market settlement pin stored once at discovery."""
@@ -126,6 +151,71 @@ def reference_kind(asset: str) -> str:
 
 def underlying_source(asset: str) -> str:
     return "coinbase_spot" if asset in COINBASE_PRODUCTS else "yahoo_chart"
+
+
+def _is_rate_limited(exc: BaseException) -> bool:
+    response = getattr(exc, "response", None)
+    return getattr(response, "status_code", None) == 429
+
+
+def _retry_after_seconds(exc: BaseException) -> float | None:
+    """The 429's Retry-After delay in seconds, when it is numeric."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None) or {}
+    raw = None
+    for key in ("Retry-After", "retry-after"):
+        try:
+            raw = headers.get(key)
+        except Exception:  # noqa: BLE001 - exotic header mapping
+            raw = None
+        if raw is not None:
+            break
+    if raw is None:
+        return None
+    try:
+        seconds = float(str(raw).strip())
+    except ValueError:
+        return None  # HTTP-date form: fall back to the default backoff
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+
+
+def _parse_window(value) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.utcoffset() is not None else None
+
+
+def bbo_priority(row: dict, *, now: datetime) -> tuple[int, float]:
+    """BBO fetch order: in-window first, then near-window, then rest.
+
+    Returns (bucket, distance_seconds): bucket 0 = window contains
+    ``now``; 1 = window starts within PMUS_BBO_NEAR_WINDOW_SECONDS;
+    2 = anything else (far-future or already ended), ordered by the
+    nearer window edge. Unparseable windows sort last in bucket 2.
+    """
+    start = _parse_window(row.get("window_start"))
+    end = _parse_window(row.get("window_end"))
+    if start is None or end is None:
+        return (2, math.inf)
+    if start <= now < end:
+        return (0, 0.0)
+    if start > now:
+        delta = (start - now).total_seconds()
+        return (1, delta) if delta <= PMUS_BBO_NEAR_WINDOW_SECONDS \
+            else (2, delta)
+    return (2, (now - end).total_seconds())
+
+
+@dataclass
+class _CycleState:
+    """Per-cycle gateway pacing/throttle state, shared across series."""
+
+    throttled: bool = False
+    gateway_requests: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -328,10 +418,17 @@ class PmusUpDownRecorder:
     failure-isolated.
     """
 
-    def __init__(self, store):
+    def __init__(self, store, *,
+                 request_delay_seconds: float = PMUS_REQUEST_DELAY_SECONDS,
+                 max_backoff_seconds: float = PMUS_MAX_429_BACKOFF_SECONDS,
+                 sleep=None):
         self.store = store
         self._lock = threading.RLock()
         self._ready = False
+        self._request_delay_seconds = max(0.0, float(request_delay_seconds))
+        self._max_backoff_seconds = max(0.0, float(max_backoff_seconds))
+        self._sleep = sleep if sleep is not None else asyncio.sleep
+        self._cycle_count = 0
 
     # -- schema ------------------------------------------------------------
 
@@ -458,8 +555,30 @@ CREATE TABLE IF NOT EXISTS rival_pmus_underlying_snapshots (
 
     # -- venue reads -------------------------------------------------------------
 
+    async def _pace(self, state: _CycleState) -> None:
+        """Spread gateway requests out; the first call of a cycle is free."""
+        if state.gateway_requests > 0 and self._request_delay_seconds > 0:
+            await self._sleep(self._request_delay_seconds)
+        state.gateway_requests += 1
+
+    async def _note_rate_limited(self, state: _CycleState,
+                                 exc: BaseException) -> None:
+        """Mark the cycle throttled and back off (Retry-After, capped)."""
+        state.throttled = True
+        backoff = _retry_after_seconds(exc)
+        if backoff is None:
+            backoff = PMUS_DEFAULT_429_BACKOFF_SECONDS
+        backoff = min(backoff, self._max_backoff_seconds)
+        _LOG.warning("pmus gateway 429: backing off %.2fs, skipping the "
+                     "rest of this cycle's gateway fetches", backoff)
+        if backoff > 0:
+            await self._sleep(backoff)
+
     async def _search(self, client: httpx.AsyncClient,
-                      spec: PmusSeriesSpec) -> list[dict]:
+                      spec: PmusSeriesSpec, *,
+                      state: _CycleState | None = None) -> list[dict]:
+        if state is not None:
+            await self._pace(state)
         response = await client.get(
             PMUS_BASE + "/v1/search",
             params={"query": spec.query, "limit": 50})
@@ -467,26 +586,55 @@ CREATE TABLE IF NOT EXISTS rival_pmus_underlying_snapshots (
         payload = response.json()
         return discover_markets(payload, spec)
 
-    async def _detail(self, client: httpx.AsyncClient, slug: str) -> dict | None:
+    async def _detail(self, client: httpx.AsyncClient, slug: str, *,
+                      state: _CycleState | None = None) -> dict | None:
+        if state is not None:
+            await self._pace(state)
         response = await client.get(PMUS_BASE + f"/v1/market/slug/{slug}")
         response.raise_for_status()
         payload = response.json()
         return payload if isinstance(payload, dict) else None
 
-    async def _bbo(self, client: httpx.AsyncClient, slug: str) -> dict | None:
+    async def _bbo(self, client: httpx.AsyncClient, slug: str, *,
+                   state: _CycleState | None = None) -> dict | None:
+        if state is not None:
+            await self._pace(state)
         response = await client.get(PMUS_BASE + f"/v1/markets/{slug}/bbo")
         response.raise_for_status()
         return parse_bbo(response.json())
 
     async def capture_series(self, client: httpx.AsyncClient,
                              spec: PmusSeriesSpec, *,
-                             now: datetime) -> dict:
-        discovered = await self._search(client, spec)
-        receipt: dict = {"discovered": len(discovered), "rows": 0,
-                         "skipped": 0}
-        for item in discovered:
+                             now: datetime,
+                             _state: _CycleState | None = None) -> dict:
+        state = _state if _state is not None else _CycleState()
+        receipt: dict = {"discovered": 0, "rows": 0, "skipped": 0}
+        if state.throttled:
+            receipt["throttled"] = True
+            return receipt
+        try:
+            discovered = await self._search(client, spec, state=state)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if _is_rate_limited(exc):
+                await self._note_rate_limited(state, exc)
+                receipt["throttled"] = True
+                return receipt
+            raise
+        receipt["discovered"] = len(discovered)
+        # Phase 1: detail + dimension rows for every discovered market.
+        # BBO is deferred to phase 2 so fetches can be ordered by how
+        # close each market is to its issuance window (req: prioritise
+        # in/near-window markets), not by discovery order.
+        candidates: list[tuple[dict, int, str]] = []
+        for index, item in enumerate(discovered):
+            if state.throttled:
+                receipt["skipped"] += len(discovered) - index
+                break
             try:
-                detail = await self._detail(client, item["slug"])
+                detail = await self._detail(client, item["slug"],
+                                            state=state)
                 row = market_row(spec, item, detail) if detail else None
                 if row is None:
                     receipt["skipped"] += 1
@@ -496,7 +644,28 @@ CREATE TABLE IF NOT EXISTS rival_pmus_underlying_snapshots (
                 if key is None:
                     receipt["skipped"] += 1
                     continue
-                bbo = await self._bbo(client, item["slug"])
+                candidates.append((row, key, item["slug"]))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - one market stays local
+                if _is_rate_limited(exc):
+                    await self._note_rate_limited(state, exc)
+                    receipt["skipped"] += 1
+                    receipt["skipped"] += len(discovered) - index - 1
+                    break
+                _LOG.warning("pmus capture failed slug=%s error=%s",
+                             item["slug"], type(exc).__name__)
+                receipt["skipped"] += 1
+        # Phase 2: BBO snapshots, in/near-window markets first. A 429
+        # ends the cycle's BBO work gracefully: rows already fetched
+        # stay written and the remaining markets are counted skipped.
+        candidates.sort(key=lambda entry: bbo_priority(entry[0], now=now))
+        for index, (_row, key, slug) in enumerate(candidates):
+            if state.throttled:
+                receipt["skipped"] += len(candidates) - index
+                break
+            try:
+                bbo = await self._bbo(client, slug, state=state)
                 if bbo is None:
                     receipt["skipped"] += 1
                     continue
@@ -506,9 +675,16 @@ CREATE TABLE IF NOT EXISTS rival_pmus_underlying_snapshots (
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - one market stays local
+                if _is_rate_limited(exc):
+                    await self._note_rate_limited(state, exc)
+                    receipt["skipped"] += 1
+                    receipt["skipped"] += len(candidates) - index - 1
+                    break
                 _LOG.warning("pmus capture failed slug=%s error=%s",
-                             item["slug"], type(exc).__name__)
+                             slug, type(exc).__name__)
                 receipt["skipped"] += 1
+        if state.throttled:
+            receipt["throttled"] = True
         return receipt
 
     # -- underlying proxies -------------------------------------------------------
@@ -579,12 +755,22 @@ CREATE TABLE IF NOT EXISTS rival_pmus_underlying_snapshots (
 
     async def capture(self, client: httpx.AsyncClient, *,
                       now: datetime) -> dict:
-        """One snapshot cycle: re-discover every series, then proxies."""
+        """One snapshot cycle: re-discover every series, then proxies.
+
+        The series start rotates by one each cycle, sharing one pacing
+        / throttle state, so a throttled cycle degrades every family in
+        turn instead of starving the fixed tail (SOL/XRP/WTI/NATGAS)
+        on every cycle.
+        """
         receipt: dict = {}
-        for spec in SERIES_SPECS:
+        state = _CycleState()
+        offset = self._cycle_count % len(SERIES_SPECS)
+        self._cycle_count += 1
+        rotated = SERIES_SPECS[offset:] + SERIES_SPECS[:offset]
+        for spec in rotated:
             try:
                 receipt[spec.asset] = await self.capture_series(
-                    client, spec, now=now)
+                    client, spec, now=now, _state=state)
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - one series stays local
@@ -602,11 +788,15 @@ CREATE TABLE IF NOT EXISTS rival_pmus_underlying_snapshots (
 __all__ = [
     "COINBASE_PRODUCTS",
     "PMUS_BASE",
+    "PMUS_BBO_NEAR_WINDOW_SECONDS",
+    "PMUS_MAX_429_BACKOFF_SECONDS",
+    "PMUS_REQUEST_DELAY_SECONDS",
     "ROUNDING_DP",
     "SERIES_SPECS",
     "UNDERLYING_ASSETS",
     "PmusSeriesSpec",
     "PmusUpDownRecorder",
+    "bbo_priority",
     "discover_markets",
     "horizon_of",
     "market_row",

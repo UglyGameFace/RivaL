@@ -52,6 +52,21 @@ Both snapshot tables are registered in ``retention.AGED_TABLES`` at
 35 days in this same change (the N1 recorder tables' no-retention
 growth is the counter-example). Markets/calls/grades are permanent.
 
+Collector pacing (fix 2026-12-02): this lane shipped without the
+gateway pacing the Up/Down lane gained in its 429 fix -- the bot
+loop paced BETWEEN series only, while the ~200 reads inside one
+series fired back-to-back. Measured in the production container on
+2026-12-02: sequential unpaced gateway reads succeed ~45 times,
+then the gateway answers HTTP 429 (Retry-After: 10, Cloudflare
+access-denied body), so each hourly series burst failed nearly
+every market after the first few dozen (1,773 per-market failure
+rows from 02:00Z to 05:09Z, against 88 snapshots landed). Series
+capture now paces gateway requests (0.25 s, the Up/Down/catalog
+value), treats a 429 as series-level information (back off
+honouring Retry-After up to a cap, keep the rows already fetched,
+skip the rest of the series) instead of per-market noise, and
+``capture`` shares one throttle state across its series.
+
 Calls-only: no order is ever placed from this module.
 """
 from __future__ import annotations
@@ -97,6 +112,52 @@ ROUNDING_DP: dict[str, int] = {
 _ROUNDING_RE = re.compile(r"rounded to the nearest (\d+) decimal places")
 
 ONE_TOUCH_MARKET_TYPE = "ASSET_PRICE_MARKET_TYPE_ONE_TOUCH"
+
+# Collector pacing (see module docstring): gateway reads are spread
+# 0.25 s apart, the value proven by the Up/Down and catalog lanes on
+# this gateway, instead of firing back-to-back, which is what tripped
+# the 429s.
+TARGET_REQUEST_DELAY_SECONDS = 0.25
+# A 429's Retry-After is honoured up to this cap: the rest of the
+# series is skipped anyway, and the bot loop's own collection
+# interval supplies the remaining cooldown, so a long venue backoff
+# must not stall the lane steps that share the loop iteration.
+TARGET_MAX_429_BACKOFF_SECONDS = 5.0
+TARGET_DEFAULT_429_BACKOFF_SECONDS = 1.0
+
+
+def _is_rate_limited(exc: BaseException) -> bool:
+    response = getattr(exc, "response", None)
+    return getattr(response, "status_code", None) == 429
+
+
+def _retry_after_seconds(exc: BaseException) -> float | None:
+    """The 429's Retry-After delay in seconds, when it is numeric."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None) or {}
+    raw = None
+    for key in ("Retry-After", "retry-after"):
+        try:
+            raw = headers.get(key)
+        except Exception:  # noqa: BLE001 - exotic header mapping
+            raw = None
+        if raw is not None:
+            break
+    if raw is None:
+        return None
+    try:
+        seconds = float(str(raw).strip())
+    except ValueError:
+        return None  # HTTP-date form: fall back to the default backoff
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+
+
+@dataclass
+class _CycleState:
+    """Per-cycle gateway pacing/throttle state, shared across series."""
+
+    throttled: bool = False
+    gateway_requests: int = 0
 
 
 def scope_for_asset(asset: str) -> str:
@@ -411,10 +472,18 @@ class PmusTargetsRecorder:
     cadence while BBO capture runs faster.
     """
 
-    def __init__(self, store):
+    def __init__(self, store, *,
+                 request_delay_seconds: float =
+                 TARGET_REQUEST_DELAY_SECONDS,
+                 max_backoff_seconds: float =
+                 TARGET_MAX_429_BACKOFF_SECONDS,
+                 sleep=None):
         self.store = store
         self._lock = threading.RLock()
         self._ready = False
+        self._request_delay_seconds = max(0.0, float(request_delay_seconds))
+        self._max_backoff_seconds = max(0.0, float(max_backoff_seconds))
+        self._sleep = sleep if sleep is not None else asyncio.sleep
 
     # -- schema ------------------------------------------------------------
 
@@ -568,8 +637,31 @@ CREATE INDEX IF NOT EXISTS idx_pmus_target_surface_asset
 
     # -- venue reads -------------------------------------------------------------
 
+    async def _pace(self, state: _CycleState) -> None:
+        """Spread gateway requests out; the first call of a cycle is free."""
+        if state.gateway_requests > 0 and self._request_delay_seconds > 0:
+            await self._sleep(self._request_delay_seconds)
+        state.gateway_requests += 1
+
+    async def _note_rate_limited(self, state: _CycleState,
+                                 exc: BaseException) -> None:
+        """Mark the cycle throttled and back off (Retry-After, capped)."""
+        state.throttled = True
+        backoff = _retry_after_seconds(exc)
+        if backoff is None:
+            backoff = TARGET_DEFAULT_429_BACKOFF_SECONDS
+        backoff = min(backoff, self._max_backoff_seconds)
+        _LOG.warning("pmus target gateway 429: backing off %.2fs, "
+                     "skipping the rest of this series' gateway fetches",
+                     backoff)
+        if backoff > 0:
+            await self._sleep(backoff)
+
     async def _search(self, client: httpx.AsyncClient,
-                      spec: PmusTargetSeriesSpec) -> list[dict]:
+                      spec: PmusTargetSeriesSpec, *,
+                      state: _CycleState | None = None) -> list[dict]:
+        if state is not None:
+            await self._pace(state)
         response = await client.get(
             PMUS_BASE + "/v1/search",
             params={"query": spec.query, "limit": 50})
@@ -577,30 +669,57 @@ CREATE INDEX IF NOT EXISTS idx_pmus_target_surface_asset
         payload = response.json()
         return discover_markets(payload, spec)
 
-    async def _detail(self, client: httpx.AsyncClient, slug: str) -> dict | None:
+    async def _detail(self, client: httpx.AsyncClient, slug: str, *,
+                      state: _CycleState | None = None) -> dict | None:
+        if state is not None:
+            await self._pace(state)
         response = await client.get(PMUS_BASE + f"/v1/market/slug/{slug}")
         response.raise_for_status()
         payload = response.json()
         return payload if isinstance(payload, dict) else None
 
-    async def _bbo(self, client: httpx.AsyncClient, slug: str) -> dict | None:
+    async def _bbo(self, client: httpx.AsyncClient, slug: str, *,
+                   state: _CycleState | None = None) -> dict | None:
+        if state is not None:
+            await self._pace(state)
         response = await client.get(PMUS_BASE + f"/v1/markets/{slug}/bbo")
         response.raise_for_status()
         return parse_bbo(response.json())
 
     async def capture_series(self, client: httpx.AsyncClient,
                              spec: PmusTargetSeriesSpec, *,
-                             now: datetime) -> dict:
-        discovered = await self._search(client, spec)
-        receipt: dict = {"discovered": len(discovered), "rows": 0,
-                         "skipped": 0}
+                             now: datetime,
+                             _state: _CycleState | None = None) -> dict:
+        state = _state if _state is not None else _CycleState()
+        receipt: dict = {"discovered": 0, "rows": 0, "skipped": 0}
+        if state.throttled:
+            receipt["throttled"] = True
+            return receipt
+        try:
+            discovered = await self._search(client, spec, state=state)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if _is_rate_limited(exc):
+                await self._note_rate_limited(state, exc)
+                receipt["throttled"] = True
+                return receipt
+            raise
+        items: list[dict] = []
         seen_slugs: set[str] = set()
         for item in discovered:
             if item["slug"] in seen_slugs:
                 continue
             seen_slugs.add(item["slug"])
+            items.append(item)
+        receipt["discovered"] = len(items)
+        for index, item in enumerate(items):
+            if state.throttled:
+                receipt["skipped"] += len(items) - index
+                break
             try:
-                detail = await self._detail(client, item["slug"])
+                detail = await self._detail(client, item["slug"],
+                                            state=state)
                 row = (target_market_row(spec, item, detail)
                        if detail else None)
                 if row is None:
@@ -611,7 +730,7 @@ CREATE INDEX IF NOT EXISTS idx_pmus_target_surface_asset
                 if key is None:
                     receipt["skipped"] += 1
                     continue
-                bbo = await self._bbo(client, item["slug"])
+                bbo = await self._bbo(client, item["slug"], state=state)
                 if bbo is None:
                     receipt["skipped"] += 1
                     continue
@@ -621,9 +740,16 @@ CREATE INDEX IF NOT EXISTS idx_pmus_target_surface_asset
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - one market stays local
+                if _is_rate_limited(exc):
+                    await self._note_rate_limited(state, exc)
+                    receipt["skipped"] += 1
+                    receipt["skipped"] += len(items) - index - 1
+                    break
                 _LOG.warning("pmus target capture failed slug=%s error=%s",
                              item["slug"], type(exc).__name__)
                 receipt["skipped"] += 1
+        if state.throttled:
+            receipt["throttled"] = True
         return receipt
 
     # -- Deribit surface -------------------------------------------------------
@@ -696,9 +822,11 @@ CREATE INDEX IF NOT EXISTS idx_pmus_target_surface_asset
                       now: datetime) -> dict:
         """One cycle: re-discover every series, then the Deribit surface."""
         receipt: dict = {}
+        state = _CycleState()
         for spec in SERIES_SPECS:
             try:
-                part = await self.capture_series(client, spec, now=now)
+                part = await self.capture_series(client, spec, now=now,
+                                                 _state=state)
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - one series stays local
@@ -724,6 +852,9 @@ __all__ = [
     "ROUNDING_DP",
     "SERIES_SPECS",
     "SUB_ASSETS",
+    "TARGET_DEFAULT_429_BACKOFF_SECONDS",
+    "TARGET_MAX_429_BACKOFF_SECONDS",
+    "TARGET_REQUEST_DELAY_SECONDS",
     "PmusTargetSeriesSpec",
     "PmusTargetsRecorder",
     "deribit_currency",

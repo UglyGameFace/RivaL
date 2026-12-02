@@ -499,7 +499,17 @@ def _venue_stream_coverage(store, now: datetime) -> dict:
         return {"status": "read_unavailable", "venues": []}
 
 
-def read_receipt() -> dict:
+def read_receipt(*, live_grading_fn=None) -> dict:
+    """Assemble the host report.
+
+    ``live_grading_fn`` is the in-bot evidence-board feed's seam
+    (board_receipt): the board's live-grading section must come from
+    the lean streaming computation, not the fat materializing reader,
+    so the feed injects its own reader here. The injected reader owes
+    the same contract as ``_live_grading`` -- it returns the section
+    dict and degrades to the read_unavailable schema on failure. With
+    no injection the behavior is exactly the historical one.
+    """
     settings = Settings()
     if settings.rival_storage_backend != "postgres" or settings.rival_database_url is None:
         return {"outcome": "unverified", "reason": "postgres_not_configured"}
@@ -530,7 +540,11 @@ def read_receipt() -> dict:
             "forward_proof": forward_proof,
             "perp_contexts": _perp_contexts(store, now),
             "venue_streams": _venue_stream_coverage(store, now),
-            "live_grading": _live_grading(store, now),
+            "live_grading": (
+                live_grading_fn(store, now)
+                if live_grading_fn is not None
+                else _live_grading(store, now)
+            ),
             "path_targets": _path_target_progress(store, now),
             "polymarket_contest": _contest_progress(store, now),
             "xmarket": xmarket,

@@ -857,8 +857,8 @@ function build(payload,identity){
   return {
     schema_version:1,
     captured_at:at,received_at:received,
-    provenance:{method:'github-actions-oidc',verified:true,repository:REPO,run_id:identity.runId,workflow:'evidence-board-receipt.yml',
-      source_url:'https://github.com/UglyGameFace/RivaL/actions/runs/'+identity.runId},
+    provenance:{method:identity.method||'github-actions-oidc',verified:true,repository:REPO,run_id:identity.runId,workflow:identity.workflow||'evidence-board-receipt.yml',
+      source_url:identity.sourceUrl!==undefined?identity.sourceUrl:'https://github.com/UglyGameFace/RivaL/actions/runs/'+identity.runId},
     collection:cleanCollection(payload.collection),
     sources:cleanSources(payload.sources),
     host:{status:oneOf(h.status,['verified','unverified','unavailable']),
@@ -987,6 +987,63 @@ function streamHexEqual(a,b){
   if(typeof a!=='string'||typeof b!=='string'||a.length!==b.length)return false;
   let diff=0;for(let i=0;i<a.length;i++)diff|=a.charCodeAt(i)^b.charCodeAt(i);
   return diff===0;
+}
+async function sha256Hex(text){
+  const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map(b=>b.toString(16).padStart(2,'0')).join('');
+}
+// Store one cleaned receipt: the base snapshot, the bounded metrics
+// series, the github/training side snapshots when the receipt carries
+// them, and the reliability bookkeeping. Shared verbatim by the GitHub
+// OIDC /ingest channel and the bot's HMAC /stream/receipt channel so
+// both publication paths store identically; only the provenance
+// build() stamped differs. Returns the outcome object the caller
+// replies with.
+async function publishReceipt(env,clean,runId){
+  const latest=await storeGetJson(env,'latest');
+  if(latest&&Date.parse(latest.captured_at)>Date.parse(clean.captured_at))return {status:'stale_ignored'};
+  await storePut(env,'latest',JSON.stringify(clean));
+  const series=await storeGetJson(env,'metrics-series');
+  let entries=Array.isArray(series)?series:[];
+  entries=entries.filter(e=>e&&e.run_id!==runId&&Date.parse(e.captured_at)<Date.parse(clean.captured_at));
+  // History keeps only bounded trend inputs, not full receipts: 72 points
+  // (~1 day at the 10-minute cadence). Drive reports are NOT retained
+  // per-point beyond these counts, and per-run full receipts live 90 days
+  // under run:<id>. Trend comparisons must gate on schema_version and on
+  // the performance sampling_policy carried per point.
+  const driveReports=Array.isArray(clean.drive.reports)?clean.drive.reports:[];
+  entries.push({schema_version:1,run_id:runId,captured_at:clean.captured_at,
+    host:clean.host,database:clean.database,performance:clean.performance,
+    drive:{status:clean.drive.status,reports_considered:clean.drive.reports_considered,
+      accepted:driveReports.filter(r=>r.status==='accepted').length,
+      rejected:driveReports.filter(r=>r.status==='rejected').length,
+      blocked:driveReports.filter(r=>r.status==='blocked').length,
+      fitted:driveReports.filter(r=>r.status==='fitted').length}});
+  entries=entries.slice(-72);
+  await storePut(env,'metrics-series',JSON.stringify(entries));
+
+  if(clean.github){await storePut(env,'github-snapshot',JSON.stringify(clean.github));}
+  if(clean.training){await storePut(env,'training-report-latest',JSON.stringify(clean.training));}
+  // Reliability bookkeeping (Delivery 1): the last successful signed
+  // publication, per-source last-success / last-error, and the attempt
+  // history are kept apart from the snapshot so a failed run can still
+  // be explained after the fact. An attempt never overwrites 'latest'.
+  // Stored as ONE consolidated value (see readBookkeeping): this whole
+  // block used to cost five puts plus a write-only per-run archive.
+  const attemptEntry={run_id:runId,
+    event:clean.collection?clean.collection.event:'unknown',
+    dispatch_type:clean.collection?clean.collection.dispatch_type:null,
+    attempted_at:clean.collection?clean.collection.attempted_at:clean.captured_at,
+    received_at:clean.received_at,outcome:'accepted',reason:null};
+  const book=await readBookkeeping(env);
+  book.source_health=rollupSourceHealth(book.source_health,clean.sources,clean.received_at);
+  book.attempt_history=appendAttempt(book.attempt_history,attemptEntry);
+  book.last_publication={run_id:runId,captured_at:clean.captured_at,
+    received_at:clean.received_at,event:attemptEntry.event};
+  book.last_attempt=attemptEntry;
+  if(isScheduledCadence(attemptEntry))book.last_schedule_attempt=attemptEntry;
+  await writeBookkeeping(env,book);
+  return {status:'accepted',run_id:runId,captured_at:clean.captured_at};
 }
 export class BoardLiveDO{
   constructor(state,env){this.state=state;this.env=env;this._loaded=false;
@@ -1272,6 +1329,67 @@ export default {
       {method:'POST',headers:{'content-type':'application/json'},body:raw}));
     return reply(await res.json(),res.status);
   }
+  // Receipt channel over the bot's HMAC stream (2026-12-02): the base
+  // layer's GitHub OIDC publisher is retired -- its Discloud console
+  // injections into the bot container were convicted of repeatedly
+  // killing the bot -- so the bot now computes the same bounded receipt
+  // payload in-process and publishes it here, authenticated by the same
+  // HMAC secret as the stream batches above. No GitHub identity is
+  // involved and no credential moves: the receipt's provenance names
+  // this channel (method 'hmac-stream'), its run_id is the capture
+  // instant itself, and storage runs through the same publishReceipt
+  // the OIDC path uses. With the X-Receipt-Mode: validate header the
+  // payload is cleaned by the real build() and reported back WITHOUT
+  // storing anything -- the shadow gate the in-bot feed must pass
+  // before its push flag is set. build()'s own timestamp gates (5 min
+  // future / 24 h past) bound what either mode can accept.
+  if(req.method==='POST'&&u.pathname==='/stream/receipt'){
+    const secret=env.RIVAL_STREAM_HMAC_SECRET;
+    if(!secret||typeof secret!=='string'||secret.length<32){
+      return reply({error:'stream_not_provisioned'},503);
+    }
+    const length=Number(req.headers.get('content-length')||0);
+    if(length>128000)return reply({error:'payload_too_large'},413);
+    const raw=await req.text();
+    if(raw.length>128000)return reply({error:'payload_too_large'},413);
+    const provided=(req.headers.get('X-Stream-Signature')||'').toLowerCase();
+    let verified=streamHexEqual(provided,await streamHmacHex(secret,raw));
+    if(!verified&&env.RIVAL_STREAM_HMAC_SECRET_PREVIOUS)
+      verified=streamHexEqual(provided,
+        await streamHmacHex(env.RIVAL_STREAM_HMAC_SECRET_PREVIOUS,raw));
+    if(!verified)return reply({error:'unverified_stream'},403);
+    let payload;try{payload=JSON.parse(raw);}catch(_){
+      return reply({error:'invalid_receipt',reason:'invalid_json'},400);}
+    const capturedMs=Date.parse(payload&&payload.captured_at||'');
+    const identity={runId:Number.isFinite(capturedMs)?String(capturedMs):'0',
+      method:'hmac-stream',workflow:'in-bot-board-feed',sourceUrl:null};
+    let clean;
+    try{clean=build(payload,identity)}catch(e){return reply({error:'invalid_receipt',reason:e.message},400)}
+    if((req.headers.get('X-Receipt-Mode')||'').toLowerCase()==='validate'){
+      const grading=[...(clean.live_grading&&Array.isArray(clean.live_grading.tests)?clean.live_grading.tests:[]),
+        ...(clean.live_grading&&Array.isArray(clean.live_grading.completed_tests)?clean.live_grading.completed_tests:[])]
+        .map(b=>b&&b.id).filter(Boolean);
+      return reply({status:'validated',captured_at:clean.captured_at,
+        digest:await sha256Hex(JSON.stringify(clean)),
+        sections:{host:clean.host.status,database:clean.database.status,
+          drive:clean.drive.status,
+          performance:clean.performance?clean.performance.status:null,
+          live_grading_blocks:grading,
+          sources:Object.fromEntries(Object.entries(clean.sources||{})
+            .map(([k,v])=>[k,v&&v.status]))}},200,'no-store');
+    }
+    const outcome=await publishReceipt(env,clean,identity.runId);
+    if(outcome.status==='stale_ignored')return reply(outcome,200);
+    // The live layer's base snapshot adopts the new capture at once
+    // rather than at its next epoch check. Best effort: the stream
+    // state read also adopts on epoch change.
+    if(env.BOARD_LIVE){
+      try{const stub=env.BOARD_LIVE.get(env.BOARD_LIVE.idFromName('board'));
+        await stub.fetch(new Request('https://board-live.internal/adopt-base',
+          {method:'POST'}));}catch(_){}
+    }
+    return reply(outcome,202);
+  }
   if(req.method==='GET'&&(u.pathname==='/stream/state'||u.pathname==='/stream/status'
       ||u.pathname==='/stream/ws')){
     if(!env.BOARD_LIVE)return reply({stream:{status:'unavailable',
@@ -1337,50 +1455,9 @@ export default {
     if(raw.length>128000)return reply({error:'payload_too_large'},413);
     let clean;
     try{clean=build(JSON.parse(raw),identity)}catch(e){return reply({error:'invalid_receipt',reason:e.message},400)}
-    const latest=await storeGetJson(env,'latest');
-    if(latest&&Date.parse(latest.captured_at)>Date.parse(clean.captured_at))return reply({status:'stale_ignored'},200);
-    await storePut(env,'latest',JSON.stringify(clean));
-    const series=await storeGetJson(env,'metrics-series');
-    let entries=Array.isArray(series)?series:[];
-    entries=entries.filter(e=>e&&e.run_id!==identity.runId&&Date.parse(e.captured_at)<Date.parse(clean.captured_at));
-    // History keeps only bounded trend inputs, not full receipts: 72 points
-    // (~1 day at the 10-minute cadence). Drive reports are NOT retained
-    // per-point beyond these counts, and per-run full receipts live 90 days
-    // under run:<id>. Trend comparisons must gate on schema_version and on
-    // the performance sampling_policy carried per point.
-    const driveReports=Array.isArray(clean.drive.reports)?clean.drive.reports:[];
-    entries.push({schema_version:1,run_id:identity.runId,captured_at:clean.captured_at,
-      host:clean.host,database:clean.database,performance:clean.performance,
-      drive:{status:clean.drive.status,reports_considered:clean.drive.reports_considered,
-        accepted:driveReports.filter(r=>r.status==='accepted').length,
-        rejected:driveReports.filter(r=>r.status==='rejected').length,
-        blocked:driveReports.filter(r=>r.status==='blocked').length,
-        fitted:driveReports.filter(r=>r.status==='fitted').length}});
-    entries=entries.slice(-72);
-    await storePut(env,'metrics-series',JSON.stringify(entries));
-
-    if(clean.github){await storePut(env,'github-snapshot',JSON.stringify(clean.github));}
-    if(clean.training){await storePut(env,'training-report-latest',JSON.stringify(clean.training));}
-    // Reliability bookkeeping (Delivery 1): the last successful signed
-    // publication, per-source last-success / last-error, and the attempt
-    // history are kept apart from the snapshot so a failed run can still
-    // be explained after the fact. An attempt never overwrites 'latest'.
-    // Stored as ONE consolidated value (see readBookkeeping): this whole
-    // block used to cost five puts plus a write-only per-run archive.
-    const attemptEntry={run_id:identity.runId,
-      event:clean.collection?clean.collection.event:'unknown',
-      dispatch_type:clean.collection?clean.collection.dispatch_type:null,
-      attempted_at:clean.collection?clean.collection.attempted_at:clean.captured_at,
-      received_at:clean.received_at,outcome:'accepted',reason:null};
-    const book=await readBookkeeping(env);
-    book.source_health=rollupSourceHealth(book.source_health,clean.sources,clean.received_at);
-    book.attempt_history=appendAttempt(book.attempt_history,attemptEntry);
-    book.last_publication={run_id:identity.runId,captured_at:clean.captured_at,
-      received_at:clean.received_at,event:attemptEntry.event};
-    book.last_attempt=attemptEntry;
-    if(isScheduledCadence(attemptEntry))book.last_schedule_attempt=attemptEntry;
-    await writeBookkeeping(env,book);
-    return reply({status:'accepted',run_id:identity.runId,captured_at:clean.captured_at},202);
+    const outcome=await publishReceipt(env,clean,identity.runId);
+    if(outcome.status==='stale_ignored')return reply(outcome,200);
+    return reply(outcome,202);
   }
   if(req.method==='POST'&&u.pathname==='/ingest-attempt'){
     const auth=req.headers.get('Authorization')||'';

@@ -233,7 +233,6 @@ def test_ladder_is_one_line_not_one_per_strike(tmp_path):
     assert len(ladder_lines) == 1
     assert "above $735" in ladder_lines[0]
     assert "not above $740" in ladder_lines[0]
-    assert "5 prices watched" in ladder_lines[0]
 
 
 def test_calls_are_summarized_not_listed(tmp_path):
@@ -243,7 +242,7 @@ def test_calls_are_summarized_not_listed(tmp_path):
     text = _render(store)
     assert "We made 3 calls today" in text
     assert "Score so far: 1 win · 1 loss" in text
-    assert "1 more waiting for final answers" in text
+    assert "1 still waiting for final answers" in text
     # Biggest difference first, in plain words.
     assert ("Nvidia (NVDA): we said 45% chance of going up — "
             "traders said 96%") in text
@@ -527,3 +526,207 @@ def test_pick_view_covers_the_whole_lane(tmp_path):
                      "polymarket:SPY", "polymarket:NVDA",
                      "polymarket:META"):
         assert expected in values
+
+
+# ---------------------------------------------------------------------------
+# Final-state honesty (2026-12-01 fix-forward): a decided market is
+# never shown as a live chance, backup-price calls are never
+# showcased, and the whole render fits 18 lines on a full day.
+# ---------------------------------------------------------------------------
+
+AFTER_CLOSE = datetime(2026, 12, 2, 1, 0, tzinfo=UTC)  # 20:00 ET Dec 1
+PIN_STAMP = "2026-12-01T20:50:00+00:00"
+
+
+def _pin(store, key, price, stamp=PIN_STAMP):
+    """A later snapshot with the price pinned near 0 or 1."""
+    with store.connect() as conn:
+        conn.execute(
+            "INSERT INTO rival_stock_market_snapshots (market_key, "
+            "snapshot_at, yes_bid, yes_ask, no_bid, no_ask, "
+            "yes_bid_size, yes_ask_size, last_price) VALUES "
+            "(?, ?, ?, ?, NULL, NULL, NULL, NULL, ?)",
+            (key, stamp, max(price - 0.005, 0.0),
+             min(price + 0.005, 1.0), price))
+
+
+def _insert_call(store, call_id, key, window, direction, p_yes, mkt,
+                 ref_kind, outcome=None, venue_result=None):
+    import json
+
+    features = json.dumps({"reference_kind": ref_kind})
+    with store.connect() as conn:
+        conn.execute(
+            "INSERT INTO rival_stock_calls (call_id, market_key, "
+            "model, issued_at, issued_window, direction, "
+            "probability_yes, probability, market_yes_at_issue, "
+            "price_kind, strike_used, underlying_level, "
+            "features_json, features_sha256) VALUES (?, ?, "
+            "'stock-baseline-v1', ?, ?, ?, ?, ?, ?, 'mid', NULL, "
+            "NULL, ?, 'x')",
+            (call_id, key, STAMP, window, direction, p_yes,
+             p_yes if direction == "yes" else 1.0 - p_yes, mkt,
+             features))
+        if outcome is not None:
+            conn.execute(
+                "INSERT INTO rival_stock_grades (call_id, market_key, "
+                "graded_at, venue_result, expiration_value, outcome, "
+                "outcome_value, brier_model, brier_market, "
+                "edge_vs_market, fee_rate_used, fee_at_issue, "
+                "after_cost_edge, settlement_disputed) VALUES (?, ?, "
+                "?, ?, NULL, ?, ?, 0.1, 0.2, 0.1, NULL, NULL, NULL, 0)",
+                (call_id, key, STAMP, venue_result, outcome,
+                 1.0 if outcome == "win" else 0.0))
+
+
+def _assert_panel_clean(text: str) -> None:
+    assert len(text.splitlines()) <= MAX_RENDER_LINES
+    lowered = text.lower()
+    for word in BANNED_JARGON:
+        assert word not in lowered, f"jargon leaked: {word}"
+
+
+def test_after_close_shows_results_not_chances(tmp_path):
+    store = _store(tmp_path)
+    keys = _seed(store)
+    _seed_calls(store, keys)
+    _pin(store, keys[("kalshi", "SPX", "dud")], 0.995)
+    _pin(store, keys[("polymarket", "NVDA", "dud")], 0.999)
+    data = read_stock_panel(store, AFTER_CLOSE)
+    assert data["day_done"] is True
+    text = render_text(build_stock_embed(data))
+    _assert_panel_clean(text)
+    assert "Markets are closed — these are today's final results." in text
+    assert "Kalshi ended UP today (final)" in text
+    assert "Ended UP: Nvidia" in text
+    # The decided markets are never dressed as live chances.
+    assert "100% chance of going up" not in text
+    assert "Nvidia 62%" not in text
+
+
+def test_fallback_calls_hidden_from_differences_and_flagged(tmp_path):
+    store = _store(tmp_path)
+    keys = _seed(store)
+    StockCalls(store).initialize()
+    StockOutcomeSettler(store).initialize()
+    # The wild disagreement is a backup-price call: never showcased.
+    _insert_call(store, 1, keys[("polymarket", "NVDA", "dud")],
+                 "10:00", "no", 0.45, 0.96, "session_first_stamp")
+    _insert_call(store, 2, keys[("kalshi", "SPX", "dud")],
+                 "10:00", "yes", 0.78, 0.50, "venue_strike")
+    text = _render(store)
+    _assert_panel_clean(text)
+    assert ("1 of today's calls used a backup starting price — the "
+            "learning helper does not learn from those.") in text
+    assert ("S&P 500: we said 78% chance of going up — traders said "
+            "50%") in text
+    assert "traders said 96%" not in text
+
+
+def test_no_clean_calls_says_so_plainly(tmp_path):
+    store = _store(tmp_path)
+    keys = _seed(store)
+    StockCalls(store).initialize()
+    StockOutcomeSettler(store).initialize()
+    _insert_call(store, 1, keys[("polymarket", "NVDA", "dud")],
+                 "10:00", "no", 0.45, 0.96, "session_first_stamp")
+    text = _render(store)
+    _assert_panel_clean(text)
+    assert ("No clean calls to compare today — today's Polymarket "
+            "calls used a backup starting price, so we don't count "
+            "them here.") in text
+
+
+def _seed_full_day(store, *, graded: bool) -> dict:
+    StockThresholdsRecorder(store).initialize()
+    StockCalls(store).initialize()
+    StockOutcomeSettler(store).initialize()
+    keys = {}
+    prices = {
+        ("kalshi", "SPX"): 0.55, ("kalshi", "NDX"): 0.45,
+        ("polymarket", "SPX"): 0.60, ("polymarket", "SPY"): 0.40,
+        ("polymarket", "NVDA"): 0.80, ("polymarket", "AAPL"): 0.30,
+        ("polymarket", "MSFT"): 0.65, ("polymarket", "TSLA"): 0.52,
+        ("polymarket", "GOOGL"): 0.48, ("polymarket", "AMZN"): 0.70,
+        ("polymarket", "META"): 0.35,
+    }
+    for (venue, underlying), price in prices.items():
+        keys[(venue, underlying)] = _insert_market(
+            store, venue=venue, market_id=f"{venue}-{underlying}-dud",
+            underlying=underlying, family="dud", price=price)
+    for strike, price in ((705, 0.99), (720, 0.95), (735, 0.80),
+                          (740, 0.30), (755, 0.05)):
+        _insert_market(store, venue="polymarket",
+                       market_id=f"spy-above-{strike}", underlying="SPY",
+                       family="closes_above", strike_low=strike,
+                       price=price)
+    for strike, price in ((150, 0.90), (160, 0.60), (170, 0.20)):
+        _insert_market(store, venue="polymarket",
+                       market_id=f"nvda-above-{strike}",
+                       underlying="NVDA", family="closes_above",
+                       strike_low=strike, price=price)
+    for i in range(3):
+        _insert_market(store, venue="kalshi", market_id=f"range-{i}",
+                       underlying="SPX", family="range", price=0.5)
+    call_id = 0
+    for (venue, underlying), price in prices.items():
+        up = price >= 0.5
+        for window in ("10:00", "13:00"):
+            call_id += 1
+            ref = ("venue_strike" if venue == "kalshi"
+                   else "session_first_stamp")
+            outcome = venue_result = None
+            if graded:
+                venue_result = "yes" if up else "no"
+                outcome = "win"
+            _insert_call(
+                store, call_id, keys[(venue, underlying)], window,
+                "yes" if up else "no", price, min(price + 0.05, 0.99),
+                ref, outcome=outcome, venue_result=venue_result)
+        if graded:
+            _pin(store, keys[(venue, underlying)],
+                 0.999 if up else 0.001)
+    return keys
+
+
+def test_full_day_render_fits_cap_live_and_after_close(tmp_path):
+    store = _store(tmp_path)
+    _seed_full_day(store, graded=False)
+    live = _render(store)
+    _assert_panel_clean(live)
+    assert "Traders say — UP:" in live
+
+    store2 = _store(tmp_path / "done")
+    _seed_full_day(store2, graded=True)
+    text = render_text(build_stock_embed(
+        read_stock_panel(store2, AFTER_CLOSE)))
+    _assert_panel_clean(text)
+    assert "Markets are closed — these are today's final results." in text
+    assert "Ended UP:" in text and "Ended DOWN:" in text
+    assert ("18 of today's calls used a backup starting price — the "
+            "learning helper does not learn from those.") in text
+    # Backup-price calls are never showcased, even on a full day.
+    assert "Microsoft (MSFT): we said" not in text
+    assert "100% chance of going up" not in text
+
+
+def test_pick_box_after_close_shows_result(tmp_path):
+    store = _store(tmp_path)
+    keys = _seed(store)
+    _seed_pick_call(store, keys[("polymarket", "NVDA", "dud")])
+    with store.connect() as conn:
+        conn.execute(
+            "INSERT INTO rival_stock_grades (call_id, market_key, "
+            "graded_at, venue_result, expiration_value, outcome, "
+            "outcome_value, brier_model, brier_market, "
+            "edge_vs_market, fee_rate_used, fee_at_issue, "
+            "after_cost_edge, settlement_disputed) VALUES (7, ?, "
+            "?, 'yes', NULL, 'win', 1.0, 0.1, 0.2, 0.1, NULL, NULL, "
+            "NULL, 0)",
+            (keys[("polymarket", "NVDA", "dud")], STAMP))
+    data = read_stock_pick(store, AFTER_CLOSE, "polymarket", "NVDA")
+    assert data["final"] == "up"
+    text = render_text(build_pick_embed(data))
+    _assert_clean(text)
+    assert "ended UP today (final)" in text
+    assert "Final score: we were right." in text

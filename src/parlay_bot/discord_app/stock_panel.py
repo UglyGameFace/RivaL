@@ -21,10 +21,21 @@ module can change without touching the others:
 Plain language rules for every user-facing string here: short words,
 "chance" instead of probability-speak, and no jargon (no edge /
 Brier / coverage / settled / calibration / superiority / PROVING).
-The whole render is capped at roughly one phone screen (~25 lines);
-a module with nothing new shows one short line, never a list. Calls
-only: no order is ever placed, and scores come only from the venues'
+The whole render is capped at one phone screen (18 lines); a module
+with nothing new shows one short line, never a list. Calls only: no
+order is ever placed, and scores come only from the venues'
 published results.
+
+Final-state honesty (2026-12-01 fix-forward): a decided market is
+never dressed as a live chance. Once a market's close has passed,
+the boxes show the RESULT ("ended UP today (final)") -- taken from
+the venue's own published result on the lane's graded calls when one
+exists (the strongest signal the lane stores; the markets and
+snapshot tables carry no status of their own), else from a price
+pinned at/near 0 or 100. Calls priced off the backup starting price
+(``reference_kind='session_first_stamp'``) are kept out of the
+biggest-difference box, and the score box says plainly when they
+exist -- the learning helper does not learn from those rows either.
 """
 from __future__ import annotations
 
@@ -57,7 +68,15 @@ PLAIN_NAMES = {
 }
 VENUE_NAMES = {"kalshi": "Kalshi", "polymarket": "Polymarket"}
 
-MAX_RENDER_LINES = 25
+MAX_RENDER_LINES = 18
+
+# A latest price this close to 0 or 1, once the close has passed,
+# is a result wearing a price tag -- not a live chance.
+FINAL_PIN = 0.99
+
+# The backup starting price: the first level seen that morning
+# instead of yesterday's close. Rows priced off it are not clean.
+FALLBACK_REFERENCE = "session_first_stamp"
 
 
 def _parse_time(value) -> datetime | None:
@@ -137,6 +156,22 @@ def read_stock_panel(store, now: datetime) -> dict:
         call["outcome"] = grade.get("outcome") if grade else None
         call["edge_vs_market"] = (
             grade.get("edge_vs_market") if grade else None)
+        call["venue_result"] = (
+            grade.get("venue_result") if grade else None)
+        call["reference_kind"] = _features(call).get("reference_kind")
+    # The venue's own published answer, per market, when any of
+    # today's calls on it has been graded -- the final-state signal.
+    results: dict[int, str] = {}
+    for call in calls:
+        if call.get("venue_result"):
+            results.setdefault(call["market_key"],
+                               str(call["venue_result"]))
+    for market in markets:
+        market["venue_result"] = results.get(market["market_key"])
+    duds = [m for m in markets if m["family"] == "dud"]
+    day_done = bool(duds) and all(
+        (close := _parse_time(m.get("close_at"))) is not None
+        and close <= now for m in duds)
 
     gate: dict = {}
     try:
@@ -148,12 +183,57 @@ def read_stock_panel(store, now: datetime) -> dict:
 
     return {
         "today": today,
+        "now": now,
         "trading_day": is_trading_day(today),
+        "day_done": day_done,
         "markets": markets,
         "calls": calls,
+        "fallback_calls": sum(
+            1 for c in calls
+            if c.get("reference_kind") == FALLBACK_REFERENCE),
         "gate": gate,
         "learner": read_stock_learner(store),
     }
+
+
+def _final_state(market: dict, now: datetime) -> str | None:
+    """'up' / 'down' / 'tie' once a market's day is final, else None.
+
+    Final means the close has passed AND the day is decided: the
+    venue's published result on a graded call first (strongest),
+    else a latest price pinned at/near 0 or 100.
+    """
+    close = _parse_time(market.get("close_at"))
+    if close is None or close > now:
+        return None
+    result = market.get("venue_result")
+    if result == "yes":
+        return "up"
+    if result == "no":
+        return "down"
+    if result == "50-50":
+        return "tie"
+    price = market.get("price")
+    if price is not None:
+        value = float(price)
+        if value >= FINAL_PIN:
+            return "up"
+        if value <= 1.0 - FINAL_PIN:
+            return "down"
+    return None
+
+
+def _final_words(state: str) -> str:
+    if state == "up":
+        return "ended UP today (final)"
+    if state == "down":
+        return "ended DOWN today (final)"
+    return "ended in a tie today (final)"
+
+
+def _short_name(underlying: str) -> str:
+    """The plain name without the ticker: 'S&P 500', 'Nvidia'."""
+    return _plain_name(underlying).split(" (")[0]
 
 
 # ---------------------------------------------------------------------------
@@ -175,119 +255,198 @@ def _score_module(data: dict) -> str:
                 "at 10 in the morning and 1 in the afternoon.")
     wins = sum(1 for c in calls if c.get("outcome") == "win")
     losses = sum(1 for c in calls if c.get("outcome") == "loss")
-    scored = wins + losses
-    first = (f"We made {_plural(len(calls), 'call')} today. "
-             f"{scored} have a final score so far.")
-    lines = [first]
-    waiting = len(calls) - scored
-    if scored:
-        line = (f"Score so far: {_plural(wins, 'win')} · "
-                f"{_plural(losses, 'loss')}")
-        if waiting:
-            line += (f" ({waiting} more waiting for final answers "
-                     "after the market closes)")
-        lines.append(line)
-    elif waiting:
-        lines.append(f"Still waiting on {_plural(waiting, 'call')} — "
-                     "the final answers come in after the market "
-                     "closes.")
+    ties = sum(1 for c in calls
+               if str(c.get("outcome") or "").startswith("push"))
+    graded = wins + losses + ties
+    waiting = len(calls) - graded
+    score = (f"{_plural(wins, 'win')} · {_plural(losses, 'loss')}"
+             + (f" · {_plural(ties, 'tie')}" if ties else ""))
+    if not waiting:
+        lines = [(f"We made {_plural(len(calls), 'call')} today — "
+                  f"all scored: {score}.")]
+    elif graded:
+        lines = [
+            (f"We made {_plural(len(calls), 'call')} today. "
+             f"{graded} have a final score so far."),
+            (f"Score so far: {score} "
+             f"({waiting} still waiting for final answers)."),
+        ]
+    else:
+        lines = [
+            f"We made {_plural(len(calls), 'call')} today.",
+            (f"Still waiting on {_plural(waiting, 'call')} — the "
+             "final answers come in after the market closes."),
+        ]
+    fallback = data.get("fallback_calls") or 0
+    if fallback:
+        lines.append(
+            f"{fallback} of today's calls used a backup starting "
+            "price — the learning helper does not learn from those.")
     return "\n".join(lines)
 
 
-def _ladder_line(markets: list[dict], prefix: str = "") -> str | None:
-    """One line for a whole strike ladder: where traders draw the line."""
+def _ladder_final(markets: list[dict], now: datetime) -> bool:
+    """True when every priced rung is past its close and pinned."""
+    priced = [m for m in markets if m.get("price") is not None
+              and m.get("strike_low") is not None]
+    if not priced:
+        return False
+    for market in priced:
+        close = _parse_time(market.get("close_at"))
+        if close is None or close > now:
+            return False
+        value = float(market["price"])
+        if not (value >= FINAL_PIN or value <= 1.0 - FINAL_PIN):
+            return False
+    return True
+
+
+def _ladder_sentence(markets: list[dict], now: datetime) -> str | None:
+    """One short sentence for a whole strike ladder."""
     priced = [m for m in markets if m.get("price") is not None
               and m.get("strike_low") is not None]
     if not priced:
         return None
-    name = ("" if prefix else
-            _plain_name(priced[0]["underlying"]).split(" (")[0] + " ")
+    final = _ladder_final(markets, now)
     likely = [m for m in priced if float(m["price"]) >= 0.5]
     unlikely = [m for m in priced if float(m["price"]) < 0.5]
     if likely and unlikely:
         top = max(float(m["strike_low"]) for m in likely)
         bottom = min(float(m["strike_low"]) for m in unlikely)
-        return (f"{prefix}{name}price ladder: traders think it ends "
-                f"the day above ${top:,.0f}, but not above "
-                f"${bottom:,.0f} ({len(priced)} prices watched).")
+        if final:
+            return (f"price ladder: it ended the day above "
+                    f"${top:,.0f}, but not above ${bottom:,.0f} "
+                    "(final)")
+        return (f"price ladder: traders think it ends the day above "
+                f"${top:,.0f}, but not above ${bottom:,.0f}")
     if likely:
         top = max(float(m["strike_low"]) for m in likely)
-        return (f"{prefix}{name}price ladder: traders think it ends "
-                f"the day above every price on the ladder, even "
-                f"${top:,.0f} ({len(priced)} prices watched).")
+        if final:
+            return (f"price ladder: it ended the day above every "
+                    f"price on the ladder, even ${top:,.0f} (final)")
+        return (f"price ladder: traders think it ends the day above "
+                f"every price on the ladder, even ${top:,.0f}")
     bottom = min(float(m["strike_low"]) for m in unlikely)
-    return (f"{prefix}{name}price ladder: traders think it ends "
-            f"the day below every price on the ladder, even "
-            f"${bottom:,.0f} ({len(priced)} prices watched).")
+    if final:
+        return (f"price ladder: it ended the day below every price "
+                f"on the ladder, even ${bottom:,.0f} (final)")
+    return (f"price ladder: traders think it ends the day below "
+            f"every price on the ladder, even ${bottom:,.0f}")
 
 
 def _indexes_module(data: dict) -> str | None:
-    """Module 3: the big indexes in a couple of lines, ladders folded."""
+    """Module 3: one line per index, both venues on the same line."""
     markets = [m for m in data["markets"]
                if m["underlying"] in INDEX_UNDERLYINGS]
     if not markets:
         return None
+    now = data["now"]
     lines = []
     for underlying in INDEX_UNDERLYINGS:
         duds = [m for m in markets if m["underlying"] == underlying
                 and m["family"] == "dud"]
         ladders = [m for m in markets if m["underlying"] == underlying
                    and m["family"] == "closes_above"]
-        ladder = _ladder_line(ladders) if ladders else None
-        if duds and ladder:
-            # One line per index: the up-chance rides on the ladder
-            # line instead of taking a line of its own.
-            chances = "".join(
-                f"traders say {_pct(m.get('price'))} chance of going "
-                f"up ({_venue(m['venue'])}); " for m in duds)
-            prefix = f"{_plain_name(underlying)}: {chances}"
-            lines.append(_ladder_line(ladders, prefix=prefix))
-        elif duds:
-            chances = " · ".join(
-                f"{_pct(m.get('price'))} chance of going up "
-                f"({_venue(m['venue'])})" for m in duds)
-            lines.append(f"{_plain_name(underlying)}: {chances}")
-        elif ladder:
-            lines.append(ladder)
+        parts = []
+        for market in duds:
+            state = _final_state(market, now)
+            if state:
+                parts.append(
+                    f"{_venue(market['venue'])} {_final_words(state)}")
+            else:
+                parts.append(
+                    f"{_venue(market['venue'])} "
+                    f"{_pct(market.get('price'))} chance of going up")
+        ladder = _ladder_sentence(ladders, now) if ladders else None
+        if ladder:
+            parts.append(ladder)
+        if parts:
+            lines.append(
+                f"{_short_name(underlying)}: " + "; ".join(parts))
     ranges = [m for m in markets if m["family"] == "range"]
-    if ranges:
-        lines.append(f"We are also watching {len(ranges)} index price "
-                     "ranges today — just watching, no calls on those.")
+    if ranges and lines:
+        lines[-1] += (f" · Also {len(ranges)} index ranges, "
+                      "no calls on those.")
     return "\n".join(lines) if lines else None
 
 
 def _stocks_module(data: dict) -> str | None:
-    """Module 4: the big stocks, a few names per line, never a list."""
+    """Module 4: the big stocks, grouped by direction, never a list."""
     duds = [m for m in data["markets"]
             if m["underlying"] in NAME_UNDERLYINGS
             and m["family"] == "dud"]
     if not duds:
         return None
+    now = data["now"]
     by_name = {}
     for market in duds:
         by_name.setdefault(market["underlying"], market)
-    parts = [f"{u}: {_pct(by_name[u].get('price'))} chance of going up"
-             for u in NAME_UNDERLYINGS if u in by_name]
-    lines = [" · ".join(parts[i:i + 4]) for i in range(0, len(parts), 4)]
+    ended_up, ended_down, ended_tie, live_up, live_down = [], [], [], [], []
+    for underlying in NAME_UNDERLYINGS:
+        market = by_name.get(underlying)
+        if market is None:
+            continue
+        state = _final_state(market, now)
+        name = _short_name(underlying)
+        if state == "up":
+            ended_up.append(name)
+        elif state == "down":
+            ended_down.append(name)
+        elif state == "tie":
+            ended_tie.append(name)
+        elif float(market.get("price") or 0) >= 0.5:
+            live_up.append(f"{name} {_pct(market.get('price'))}")
+        else:
+            live_down.append(f"{name} {_pct(market.get('price'))}")
+    lines = []
+    if ended_up or ended_down or ended_tie:
+        groups = []
+        if ended_up:
+            groups.append("Ended UP: " + " · ".join(ended_up))
+        if ended_down:
+            groups.append("Ended DOWN: " + " · ".join(ended_down))
+        if ended_tie:
+            groups.append("Ended in a tie: " + " · ".join(ended_tie))
+        lines.append(" — ".join(groups))
+    if live_up or live_down:
+        groups = []
+        if live_up:
+            groups.append("UP: " + " · ".join(live_up))
+        if live_down:
+            groups.append("DOWN: " + " · ".join(live_down))
+        lines.append("Traders say — " + " — ".join(groups))
     ladders = [m for m in data["markets"]
                if m["underlying"] in NAME_UNDERLYINGS
                and m["family"] == "closes_above"]
-    if ladders:
-        lines.append(f"Plus {len(ladders)} stock price ladders — "
-                     "just watching those, no calls yet.")
+    if ladders and lines:
+        lines[-1] += f" · Plus {len(ladders)} stock ladders, no calls."
     return "\n".join(lines)
 
 
-def _calls_module(data: dict) -> str | None:
-    """Module 5: our calls -- a summary and the biggest differences."""
+def _calls_module(data: dict, max_examples: int = 3) -> str | None:
+    """Module 5: our calls -- a summary and the biggest differences.
+
+    The difference examples come only from clean calls (priced off
+    yesterday's close or the site's own line). Backup-price calls
+    disagree wildly for a known, boring reason, so showcasing them
+    would mislead; when there are no clean calls, the box says so.
+    """
     calls = data["calls"]
     if not calls:
         return None
     ups = sum(1 for c in calls if str(c["direction"]).lower() == "yes")
     downs = len(calls) - ups
     lines = [f"We said UP on {ups} calls and DOWN on {downs}."]
+    clean = [c for c in calls
+             if c.get("reference_kind") != FALLBACK_REFERENCE]
+    if not clean:
+        lines.append(
+            "No clean calls to compare today — today's Polymarket "
+            "calls used a backup starting price, so we don't count "
+            "them here.")
+        return "\n".join(lines)
     ranked_all = sorted(
-        calls,
+        clean,
         key=lambda c: abs(float(c["probability_yes"])
                           - float(c["market_yes_at_issue"])),
         reverse=True)
@@ -301,21 +460,19 @@ def _calls_module(data: dict) -> str | None:
             continue
         seen.add(key)
         ranked.append(call)
-        if len(ranked) == 3:
+        if len(ranked) == max_examples:
             break
-    if ranked:
-        lines.append("Where we differed most from traders:")
-        for call in ranked:
-            ours = float(call["probability_yes"])
-            theirs = float(call["market_yes_at_issue"])
-            line = (f"{_plain_name(call['underlying'])}: we said "
-                    f"{_pct(ours)} chance of going up — traders said "
-                    f"{_pct(theirs)}")
-            if call.get("outcome") == "win":
-                line += " → we were right"
-            elif call.get("outcome") == "loss":
-                line += " → we were wrong"
-            lines.append(line)
+    for call in ranked:
+        ours = float(call["probability_yes"])
+        theirs = float(call["market_yes_at_issue"])
+        line = (f"{_plain_name(call['underlying'])}: we said "
+                f"{_pct(ours)} chance of going up — traders said "
+                f"{_pct(theirs)}")
+        if call.get("outcome") == "win":
+            line += " → we were right"
+        elif call.get("outcome") == "loss":
+            line += " → we were wrong"
+        lines.append(line)
     return "\n".join(lines)
 
 
@@ -330,15 +487,14 @@ def _trust_module(data: dict) -> str | None:
     dud = [s for s in scopes.values() if s.get("family") == "dud"]
     if not dud:
         return None
-    lines = [(f"To be trusted, each site needs {MIN_SETTLED} scored "
-              f"calls over {MIN_TRADING_DAYS} market days. "
-              "We are not there yet.")]
-    for scope in sorted(dud, key=lambda s: s["venue"]):
-        lines.append(
-            f"{_venue(scope['venue'])}: "
-            f"{_plural(scope['settled'], 'scored call')} · day "
-            f"{scope['trading_days']} of {MIN_TRADING_DAYS}")
-    return "\n".join(lines)
+    progress = " · ".join(
+        f"{_venue(scope['venue'])}: "
+        f"{_plural(scope['settled'], 'scored call')} · day "
+        f"{scope['trading_days']} of {MIN_TRADING_DAYS}"
+        for scope in sorted(dud, key=lambda s: s["venue"]))
+    return (f"To be trusted, each site needs {MIN_SETTLED} scored "
+            f"calls over {MIN_TRADING_DAYS} market days — we are "
+            f"not there yet. {progress}")
 
 
 def _learner_status_line(learner: dict | None) -> str:
@@ -357,16 +513,34 @@ def _learner_status_line(learner: dict | None) -> str:
             "is waiting for final scores.")
 
 
-def build_stock_embed(data: dict) -> discord.Embed:
-    """Assemble the one-screen panel from its modules."""
+def _status_description(data: dict) -> str:
+    """The status line; after the close it says the day is final."""
+    if data.get("day_done"):
+        return (
+            "**Still learning — not proven yet.**\n"
+            "Markets are closed — these are today's final results. "
+            "Next calls come on the next market day."
+            + _learner_status_line(data.get("learner"))
+        )
+    return (
+        "**Still learning — not proven yet.** We guess if big "
+        "stocks and indexes go up or down today, and we keep "
+        "score honestly."
+        + _learner_status_line(data.get("learner"))
+    )
+
+
+def build_stock_embed(data: dict, _max_examples: int = 3) -> discord.Embed:
+    """Assemble the one-screen panel from its modules.
+
+    If a full day's render would pass the line cap, the biggest-
+    difference examples are trimmed first (fewest kept that fit) --
+    the summary always stays, and every call is still one tap away
+    in Pick a stock.
+    """
     embed = discord.Embed(
         title="RivaL • Stock Prediction Markets",
-        description=(
-            "**Still learning — not proven yet.** We guess if big "
-            "stocks and indexes go up or down today, and we keep "
-            "score honestly."
-            + _learner_status_line(data.get("learner"))
-        ),
+        description=_status_description(data),
         color=discord.Color.blurple(),
     )
     if not data["markets"]:
@@ -388,7 +562,7 @@ def build_stock_embed(data: dict) -> discord.Embed:
         if stocks:
             embed.add_field(name="Big stocks", value=stocks,
                             inline=False)
-        calls = _calls_module(data)
+        calls = _calls_module(data, max_examples=_max_examples)
         if calls:
             embed.add_field(name="Our calls", value=calls, inline=False)
     trust = _trust_module(data)
@@ -398,6 +572,9 @@ def build_stock_embed(data: dict) -> discord.Embed:
     embed.set_footer(
         text="We only make calls — we never place bets. Scores come "
              "from Kalshi and Polymarket's own final results.")
+    if _max_examples > 0 and \
+            len(render_text(embed).splitlines()) > MAX_RENDER_LINES:
+        return build_stock_embed(data, _max_examples - 1)
     return embed
 
 
@@ -563,6 +740,7 @@ def read_stock_pick(store, now: datetime, venue: str,
     price = None
     call = None
     outcome = None
+    venue_result = None
     if market is not None:
         snaps = _safe_rows(
             store,
@@ -590,16 +768,22 @@ def read_stock_pick(store, now: datetime, venue: str,
             grade = grades.get(call["call_id"])
             outcome = _plain_outcome(
                 grade.get("outcome") if grade else None)
+            venue_result = grade.get("venue_result") if grade else None
     levels = _safe_rows(
         store,
         "SELECT * FROM rival_stock_underlying_snapshots "
         "WHERE underlying=? ORDER BY snapshot_at",
         (yahoo_symbol(underlying),))
     level = float(levels[-1]["level"]) if levels else None
+    final = None
+    if market is not None:
+        final = _final_state(
+            {"close_at": market["close_at"], "price": price,
+             "venue_result": venue_result}, now)
     return {
         "venue": venue, "underlying": underlying, "today": today,
         "market": market, "price": price, "call": call,
-        "outcome": outcome, "level": level,
+        "outcome": outcome, "level": level, "final": final,
         "closed": bool(market is not None
                        and _parse_time(market["close_at"]) <= now),
     }
@@ -618,7 +802,9 @@ def build_pick_embed(data: dict) -> discord.Embed:
             inline=False)
         return embed
     lines = []
-    if data["price"] is not None:
+    if data.get("final"):
+        lines.append(f"On {venue}, this one {_final_words(data['final'])}.")
+    elif data["price"] is not None:
         lines.append(f"Traders on {venue} say {_pct(data['price'])} "
                      "chance of going up right now.")
     call = data["call"]
@@ -987,6 +1173,8 @@ def render_text(embed: discord.Embed) -> str:
 
 __all__ = [
     "BEATING_MIN_SCORED",
+    "FALLBACK_REFERENCE",
+    "FINAL_PIN",
     "INDEX_UNDERLYINGS",
     "MAX_RENDER_LINES",
     "NAME_UNDERLYINGS",

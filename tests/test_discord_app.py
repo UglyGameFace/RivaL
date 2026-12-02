@@ -134,7 +134,7 @@ async def test_discord_client_registers_rival_and_data_status_without_message_in
         }
         tools = client.tree.get_command("rival-tools")
         assert {c.name for c in tools.commands} == {
-            "data", "research", "status", "quote", "sports", "target-proof",
+            "data", "status", "quote", "sports",
         }
         assert tools.get_command("data").description == (
             "Open the private RivaL market data dashboard."

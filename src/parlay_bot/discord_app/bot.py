@@ -104,7 +104,6 @@ from parlay_bot.perpetuals.pmus_updown import PmusUpDownRecorder
 from parlay_bot.perpetuals.polybolt_twap import PolyBoltTWAP
 from parlay_bot.perpetuals.polymarket_research import PolymarketResearch
 from parlay_bot.perpetuals.pooled_model import PooledModelSet
-from parlay_bot.perpetuals.price_hit_evidence import evaluate_price_hit_model
 from parlay_bot.perpetuals.profit_proof import ProspectiveQuoteProfitMonitor
 from parlay_bot.perpetuals.regime2_model import Regime2ModelSet, is_regime2_document
 from parlay_bot.perpetuals.runtime_health import RuntimeHealthMonitor
@@ -1404,59 +1403,6 @@ class RivalDiscordClient(discord.Client):
                     content="⛔ Could not verify a live bid/ask. PASS.",
                 )
 
-        @tools_group.command(
-            name="target-proof",
-            description="Independent forward evidence for your saved exact-price target.",
-        )
-        async def rival_target_proof(interaction: discord.Interaction) -> None:
-            await interaction.response.defer(ephemeral=True, thinking=True)
-            try:
-                target = await asyncio.to_thread(
-                    self.direction_targets.store.get, str(interaction.user.id),
-                )
-                if target is None or target.price_goal is None:
-                    await interaction.edit_original_response(
-                        content="No saved exact-price target. Set one in /rival → More → Manual Price Target."
-                    )
-                    return
-                market = self.perp_collector.market if self.perp_collector else None
-                result = await asyncio.to_thread(
-                    evaluate_price_hit_model, market,
-                    goal=target.price_goal, horizon_minutes=target.horizon_minutes,
-                )
-                embed = discord.Embed(
-                    title=f"RivaL • {target.asset} {target.horizon_minutes}m target proof",
-                    description=result.reason,
-                    color=discord.Color.blurple() if result.qualified
-                          else discord.Color.orange(),
-                )
-                embed.add_field(
-                    name="Price-touch model",
-                    value=(f"Research P(HIT): **{result.probability:.1%}**"
-                           if result.qualified else
-                           "**NOT QUALIFIED** • No trustworthy target-hit probability"),
-                    inline=False,
-                )
-                embed.add_field(
-                    name="Independent chronological evaluation",
-                    value=(
-                        f"Train {result.trained} • Holdout {result.holdout} "
-                        f"across {result.holdout_days} UTC days\\n"
-                        f"Brier {result.brier if result.brier is not None else 'n/a'} "
-                        f"vs baseline "
-                        f"{result.baseline_brier if result.baseline_brier is not None else 'n/a'}"
-                    ), inline=False,
-                )
-                embed.set_footer(
-                    text="Shadow empirical research, not a cost-positive bet or model promotion."
-                )
-                await interaction.edit_original_response(embed=embed)
-            except Exception:  # noqa: BLE001
-                _LOG.exception("RivaL target research proof query unavailable")
-                await interaction.edit_original_response(
-                    content="⛔ Target probability research unavailable; no estimate published."
-                )
-
         @self.tree.command(
             name="rival-stop",
             description="Stop all your personal RivaL notifications and tracking.",
@@ -1624,17 +1570,6 @@ class RivalDiscordClient(discord.Client):
         async def rival_data(interaction: discord.Interaction) -> None:
             await interaction.response.defer(ephemeral=True, thinking=True)
             dashboard = self._build_data_dashboard(interaction.user.id)
-            await interaction.edit_original_response(
-                embed=await dashboard.render(), view=dashboard,
-            )
-
-        @tools_group.command(
-            name="research",
-            description="Live crypto opportunities first, with deeper math and accuracy on tap.",
-        )
-        async def rival_research(interaction: discord.Interaction) -> None:
-            await interaction.response.defer(ephemeral=True, thinking=True)
-            dashboard = self._build_research_dashboard(interaction.user.id)
             await interaction.edit_original_response(
                 embed=await dashboard.render(), view=dashboard,
             )

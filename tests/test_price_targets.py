@@ -304,7 +304,7 @@ async def test_slash_command_keeps_direction_mode_and_adds_optional_price(tmp_pa
         tools = client.tree.get_command("rival-tools")
         # Exact-price targets are set from /rival -> Help -> Advanced Tools now.
         assert tools.get_command("target") is None
-        assert tools.get_command("target-proof") is not None
+        assert tools.get_command("target-proof") is None
         sports = tools.get_command("sports")
         assert [p.name for p in sports.parameters] == ["view", "sport", "league"]
         assert all(not p.required for p in sports.parameters)

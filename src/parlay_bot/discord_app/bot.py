@@ -47,6 +47,7 @@ from parlay_bot.discord_app.sports_discovery import sports_discovery_embed
 from parlay_bot.discord_app.stale_dashboards import build_stale_dashboard_views
 from parlay_bot.discord_app.status_card import StatusFacts, build_embed
 from parlay_bot.discord_app.stock_panel import (
+    StockPanelView,
     build_stock_embed,
     read_stock_panel,
 )
@@ -884,6 +885,7 @@ class RivalDiscordClient(discord.Client):
         )
         async def stocks(interaction: discord.Interaction) -> None:
             await interaction.response.defer(ephemeral=True, thinking=True)
+            view = None
             try:
                 data = await asyncio.wait_for(
                     asyncio.to_thread(
@@ -891,6 +893,8 @@ class RivalDiscordClient(discord.Client):
                         datetime.now(UTC)),
                     timeout=10)
                 embed = build_stock_embed(data)
+                view = StockPanelView(
+                    self.store, user_id=interaction.user.id)
             except Exception:  # noqa: BLE001 - never reveal backend details
                 _LOG.exception("RivaL stock panel rendering failed")
                 embed = discord.Embed(
@@ -903,7 +907,8 @@ class RivalDiscordClient(discord.Client):
                     color=discord.Color.orange(),
                 )
             try:
-                await interaction.edit_original_response(embed=embed)
+                await interaction.edit_original_response(
+                    embed=embed, view=view)
             except (discord.NotFound, discord.HTTPException):
                 _LOG.warning("RivaL stock panel response expired")
 

@@ -13,11 +13,23 @@ import pytest
 
 from parlay_bot.discord_app.stock_panel import (
     MAX_RENDER_LINES,
+    PICK_CHOICES,
+    StockPanelView,
+    StockPickView,
+    build_history_embed,
+    build_learner_embed,
+    build_pick_embed,
     build_stock_embed,
+    build_why_embed,
+    read_stock_history,
+    read_stock_learner,
     read_stock_panel,
+    read_stock_pick,
+    read_stock_why,
     render_text,
 )
 from parlay_bot.perpetuals.stock_calls import StockCalls
+from parlay_bot.perpetuals.stock_learner import StockLearner
 from parlay_bot.perpetuals.stock_outcomes import StockOutcomeSettler
 from parlay_bot.perpetuals.stock_thresholds import (
     KALSHI_SERIES,
@@ -266,3 +278,252 @@ def test_panel_tolerates_missing_calls_tables(tmp_path):
     assert data["calls"] == []
     text = _render(store)
     assert "No calls yet today" in text
+
+
+# ---------------------------------------------------------------------------
+# Button views (2026-12-01): Today / Learner / Pick a stock / History /
+# Why. Details live behind the tap; every box obeys the same rules as
+# the main panel -- modular, one screen, plain words, no jargon.
+# ---------------------------------------------------------------------------
+
+SUBVIEW_MAX_LINES = 14
+
+
+def _assert_clean(text: str) -> None:
+    assert len(text.splitlines()) <= SUBVIEW_MAX_LINES
+    lowered = text.lower()
+    for word in BANNED_JARGON:
+        assert word not in lowered, f"jargon leaked: {word}"
+
+
+def _seed_learner(store, *, graded=0, ungraded=0, learner_brier=0.04,
+                  market_brier=0.25, stamps=(STAMP,)):
+    StockLearner(store).initialize()
+    with store.connect() as conn:
+        cid = 0
+        for i in range(graded):
+            cid += 1
+            conn.execute(
+                "INSERT INTO rival_stock_learner_calls (call_id, "
+                "baseline_call_id, market_key, venue, underlying, "
+                "family, issued_at, issued_window, direction, "
+                "probability_yes, raw_probability_yes, "
+                "market_yes_at_issue, baseline_probability_yes, "
+                "features_json, features_sha256, outcome_value, "
+                "graded_at, brier_learner, brier_market) VALUES "
+                "(?, ?, 1, 'kalshi', 'SPX', 'dud', ?, '10:00', 'yes', "
+                "0.8, 0.8, 0.5, 0.6, '{}', 'x', 1.0, ?, ?, ?)",
+                (cid, 1000 + cid, stamps[i % len(stamps)],
+                 stamps[i % len(stamps)], learner_brier, market_brier))
+        for i in range(ungraded):
+            cid += 1
+            conn.execute(
+                "INSERT INTO rival_stock_learner_calls (call_id, "
+                "baseline_call_id, market_key, venue, underlying, "
+                "family, issued_at, issued_window, direction, "
+                "probability_yes, raw_probability_yes, "
+                "market_yes_at_issue, baseline_probability_yes, "
+                "features_json, features_sha256, outcome_value, "
+                "graded_at, brier_learner, brier_market) VALUES "
+                "(?, ?, 1, 'kalshi', 'SPX', 'dud', ?, '13:00', 'yes', "
+                "0.8, 0.8, 0.5, 0.6, '{}', 'x', NULL, NULL, NULL, NULL)",
+                (cid, 2000 + cid, STAMP))
+
+
+def test_learner_box_counts_progress_and_verdict(tmp_path):
+    store = _store(tmp_path)
+    _seed_learner(store, graded=12, ungraded=2,
+                  stamps=(STAMP, "2026-11-30T15:00:00+00:00"))
+    learner = read_stock_learner(store)
+    assert learner["issued"] == 14
+    assert learner["scored"] == 12
+    assert learner["days"] == 2
+    assert learner["verdict"] == "yes"
+    text = render_text(build_learner_embed(learner))
+    _assert_clean(text)
+    assert "Scored calls so far: 12 of 150" in text
+    assert "Market days so far: 2 of 21" in text
+    assert "2 practice calls waiting for final scores" in text
+    assert "So far, yes" in text
+    assert "closer to the final answers" in text
+
+
+def test_learner_box_not_enough_scores_yet(tmp_path):
+    store = _store(tmp_path)
+    _seed_learner(store, graded=3)
+    learner = read_stock_learner(store)
+    assert learner["verdict"] == "early"
+    text = render_text(build_learner_embed(learner))
+    _assert_clean(text)
+    assert "Not enough scores yet to tell" in text
+
+
+def test_learner_box_losing_and_empty_states(tmp_path):
+    store = _store(tmp_path)
+    _seed_learner(store, graded=12, learner_brier=0.30,
+                  market_brier=0.10)
+    text = render_text(build_learner_embed(read_stock_learner(store)))
+    _assert_clean(text)
+    assert "Not yet — the traders' prices have been closer" in text
+
+    empty = _store(tmp_path / "other")
+    learner = read_stock_learner(empty)
+    assert learner["issued"] == 0
+    text = render_text(build_learner_embed(learner))
+    _assert_clean(text)
+    assert "has not made any practice calls yet" in text
+
+
+def test_main_panel_gets_one_compact_learner_line(tmp_path):
+    store = _store(tmp_path)
+    keys = _seed(store)
+    _seed_calls(store, keys)
+    _seed_learner(store, graded=12)
+    text = _render(store)
+    assert "learning helper has 12 scored calls" in text
+    assert len(text.splitlines()) <= MAX_RENDER_LINES
+    headers = [f.name for f in
+               build_stock_embed(read_stock_panel(store, T0)).fields]
+    assert headers == [h for h in MODULE_HEADERS if h in headers]
+
+
+def _seed_pick_call(store, key) -> None:
+    StockCalls(store).initialize()
+    StockOutcomeSettler(store).initialize()
+    features = (
+        '{"reference_kind": "yahoo_prior_close", "level": 131.2, '
+        '"strike_used": 129.5, "sigma_daily": 0.02, '
+        '"hours_to_close": 6.0}')
+    with store.connect() as conn:
+        conn.execute(
+            "INSERT INTO rival_stock_calls (call_id, market_key, "
+            "model, issued_at, issued_window, direction, "
+            "probability_yes, probability, market_yes_at_issue, "
+            "price_kind, strike_used, underlying_level, "
+            "features_json, features_sha256) VALUES (7, ?, "
+            "'stock-baseline-v1', ?, '10:00', 'yes', 0.70, 0.70, "
+            "0.55, 'mid', 129.5, 131.2, ?, 'x')",
+            (key, STAMP, features))
+        conn.execute(
+            "INSERT INTO rival_stock_underlying_snapshots "
+            "(underlying, snapshot_at, level, source) VALUES "
+            "('NVDA', ?, 132.0, 'yahoo')", (STAMP,))
+
+
+def test_pick_box_shows_traders_vs_us_line_and_status(tmp_path):
+    store = _store(tmp_path)
+    keys = _seed(store)
+    _seed_pick_call(store, keys[("polymarket", "NVDA", "dud")])
+    data = read_stock_pick(store, T0, "polymarket", "NVDA")
+    text = render_text(build_pick_embed(data))
+    _assert_clean(text)
+    assert "Traders on Polymarket say 62% chance of going up" in text
+    assert "Our call (10 in the morning): we said 70%" in text
+    assert ("The line to beat: $129.50 — yesterday's closing price "
+            "(from Yahoo).") in text
+    assert "Latest price we saw: $132.00 (from Yahoo)." in text
+    assert "final answers come after the market closes" in text
+
+
+def test_pick_box_without_a_market_today(tmp_path):
+    store = _store(tmp_path)
+    _seed(store)
+    data = read_stock_pick(store, T0, "kalshi", "NVDA")
+    text = render_text(build_pick_embed(data))
+    _assert_clean(text)
+    assert "No market for this one on Kalshi today." in text
+
+
+def _seed_history(store, keys) -> None:
+    StockCalls(store).initialize()
+    StockOutcomeSettler(store).initialize()
+    past = "2026-11-30T15:00:00+00:00"  # Mon Nov 30, 10:00 ET
+    # Distinct (market, window) pairs: the calls table is unique on
+    # (market_key, model, issued_window).
+    rows = [(50, keys[("kalshi", "SPX", "dud")], "10:00", "win", 1.0),
+            (51, keys[("kalshi", "SPX", "dud")], "13:00", "loss", 0.0),
+            (52, keys[("polymarket", "NVDA", "dud")], "10:00",
+             "push_fifty_fifty", 0.5)]
+    with store.connect() as conn:
+        for call_id, key, window, outcome, value in rows:
+            conn.execute(
+                "INSERT INTO rival_stock_calls (call_id, market_key, "
+                "model, issued_at, issued_window, direction, "
+                "probability_yes, probability, market_yes_at_issue, "
+                "price_kind, strike_used, underlying_level, "
+                "features_json, features_sha256) VALUES (?, ?, "
+                "'stock-baseline-v1', ?, ?, 'yes', 0.6, 0.6, "
+                "0.5, 'mid', NULL, NULL, NULL, NULL)",
+                (call_id, key, past, window))
+            conn.execute(
+                "INSERT INTO rival_stock_grades (call_id, market_key, "
+                "graded_at, venue_result, expiration_value, outcome, "
+                "outcome_value, brier_model, brier_market, "
+                "edge_vs_market, fee_rate_used, fee_at_issue, "
+                "after_cost_edge, settlement_disputed) VALUES (?, ?, "
+                "?, 'yes', NULL, ?, ?, 0.1, 0.2, 0.1, NULL, NULL, "
+                "NULL, 0)",
+                (call_id, key, past, outcome, value))
+
+
+def test_history_box_sums_past_days_not_calls(tmp_path):
+    store = _store(tmp_path)
+    keys = _seed(store)
+    _seed_history(store, keys)
+    data = read_stock_history(store, T0)
+    assert len(data["days"]) == 1
+    day, bucket = data["days"][0]
+    assert day.isoformat() == "2026-11-30"
+    assert bucket == {"calls": 3, "wins": 1, "losses": 1, "ties": 1}
+    text = render_text(build_history_embed(data))
+    _assert_clean(text)
+    assert "Mon, Nov 30 — 3 calls: 1 win · 1 loss · 1 tie" in text
+    assert "All days so far" in text
+    assert "3 calls: 1 win · 1 loss · 1 tie" in text
+
+
+def test_history_box_first_day_state(tmp_path):
+    store = _store(tmp_path)
+    _seed(store)
+    text = render_text(build_history_embed(read_stock_history(store, T0)))
+    _assert_clean(text)
+    assert "No past days yet" in text
+
+
+def test_why_box_explains_with_one_real_example(tmp_path):
+    store = _store(tmp_path)
+    keys = _seed(store)
+    _seed_pick_call(store, keys[("polymarket", "NVDA", "dud")])
+    text = render_text(build_why_embed(read_stock_why(store)))
+    _assert_clean(text)
+    assert "Three things we look at" in text
+    assert "Nvidia (NVDA) on Polymarket" in text
+    assert "The price was $131.20 and the line was $129.50" in text
+    assert "yesterday's closing price (from Yahoo)" in text
+    assert ("We said 70% chance of going up. Traders said 55%.") in text
+    assert "No final score for this one yet." in text
+
+
+def test_why_box_without_any_calls(tmp_path):
+    store = _store(tmp_path)
+    text = render_text(build_why_embed(read_stock_why(store)))
+    _assert_clean(text)
+    assert "No calls yet, so there is no example to show." in text
+
+
+def test_panel_view_has_the_five_buttons(tmp_path):
+    view = StockPanelView(_store(tmp_path))
+    labels = [child.label for child in view.children]
+    assert labels == ["Today", "Learner", "Pick a stock", "History",
+                      "Why"]
+
+
+def test_pick_view_covers_the_whole_lane(tmp_path):
+    view = StockPickView(_store(tmp_path))
+    select = view.children[0]
+    values = [option.value for option in select.options]
+    assert len(values) == len(PICK_CHOICES) == 11
+    for expected in ("kalshi:SPX", "kalshi:NDX", "polymarket:SPX",
+                     "polymarket:SPY", "polymarket:NVDA",
+                     "polymarket:META"):
+        assert expected in values

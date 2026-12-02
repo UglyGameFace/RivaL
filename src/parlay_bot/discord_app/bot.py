@@ -3438,10 +3438,15 @@ class RivalDiscordClient(discord.Client):
         """
         await self.wait_until_ready()
         from parlay_bot.perpetuals import polymarket_trigger as _trigger
+        from parlay_bot.perpetuals import (
+            polymarket_trigger_measurement as _measurement,
+        )
 
         challenger = _trigger.PolymarketTriggerChallenger(self.store)
+        measurement = _measurement.TriggerLearnerMeasurement(self.store)
         try:
             await asyncio.to_thread(challenger.initialize)
+            await asyncio.to_thread(measurement.initialize)
         except Exception:  # noqa: BLE001 - shadow lane never blocks startup
             _LOG.exception("RivaL trigger challenger initialization failed")
             return
@@ -3450,14 +3455,50 @@ class RivalDiscordClient(discord.Client):
             [variant.model for variant in _trigger.VARIANTS],
             len(_trigger.SCOPES), _trigger.DESK_HISTORY_NOTE)
         http = self.auto_hunt.polymarket._http()
+        measure_tasks: set = set()
         async with httpx.AsyncClient(timeout=httpx.Timeout(8.0)) as client:
             await asyncio.gather(*(
                 self._trigger_scope_loop(
-                    challenger, http, client,
+                    challenger, measurement, measure_tasks, http, client,
                     asset=asset, window_seconds=window_seconds)
                 for asset, window_seconds in _trigger.SCOPES))
 
-    async def _trigger_scope_loop(self, challenger, http, client, *,
+    async def _measure_trigger_fire(self, measurement, fire) -> None:
+        """Slice S2: read the full-context learner at one trigger fire.
+
+        Runs off the watcher's poll loop (scheduled by the fire
+        observer) so measurement latency never delays a poll. The
+        notice and oracle reference are captured fresh at fire time —
+        the same inputs the learner itself studies from — and the read
+        is stored even when the learner cannot be evaluated, with the
+        state saying why. Issuance is never touched here."""
+        try:
+            try:
+                notices = await asyncio.wait_for(
+                    self.auto_hunt.polymarket.active(), timeout=16,
+                )
+            except Exception:  # noqa: BLE001 - recorded as missing inputs
+                notices = []
+            notice = next(
+                (n for n in notices if n.slug == fire["slug"]), None)
+            reference = None
+            if notice is not None and self.settings.rival_polybolt_enabled:
+                try:
+                    reference = self.polybolt.reference(notice)
+                except Exception:  # noqa: BLE001 - recorded as missing
+                    reference = None
+            state = await asyncio.to_thread(
+                measurement.record_for_fire,
+                fire=fire, notice=notice, reference=reference)
+            _LOG.info(
+                "RivaL trigger S2 measurement slug=%s variant=%s state=%s",
+                fire["slug"], fire["trigger_model"], state)
+        except Exception:  # noqa: BLE001 - measurement only, never fatal
+            _LOG.exception("RivaL trigger S2 measurement failed slug=%s",
+                           fire.get("slug"))
+
+    async def _trigger_scope_loop(self, challenger, measurement,
+                                  measure_tasks, http, client, *,
                                   asset: str, window_seconds: int) -> None:
         """One scope's window supervision: resolve each window's market
         identity, then run the shared-poll watcher for all variants."""
@@ -3467,6 +3508,12 @@ class RivalDiscordClient(discord.Client):
         horizon = window_seconds // 60
         pair = _trigger.COINBASE_PAIRS[asset]
         supervised: int | None = None
+
+        async def fire_observer(fire):
+            task = asyncio.create_task(
+                self._measure_trigger_fire(measurement, fire))
+            measure_tasks.add(task)
+            task.add_done_callback(measure_tasks.discard)
         while not self.is_closed():
             try:
                 now = int(time.time())
@@ -3533,6 +3580,7 @@ class RivalDiscordClient(discord.Client):
                     down_token_id=notice.down_token_id,
                     variants=_trigger.VARIANTS,
                     window_seconds=window_seconds, asset=asset,
+                    fire_observer=fire_observer,
                     fetch_spot=fetch_spot, fetch_book=fetch_book,
                     fetch_recheck=fetch_recheck,
                     log=lambda message: _LOG.info(

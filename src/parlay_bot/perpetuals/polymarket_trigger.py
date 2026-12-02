@@ -501,7 +501,7 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                        window_start, up_token_id, down_token_id,
                        fetch_spot, fetch_book, fetch_recheck,
                        variants=VARIANTS, window_seconds=WINDOW_SECONDS,
-                       asset=ASSET,
+                       asset=ASSET, fire_observer=None,
                        now_fn=time.time, sleep_fn=asyncio.sleep,
                        log=lambda message: None):
     """Supervise ONE window for one (asset, window) scope, evaluating
@@ -511,6 +511,9 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
     rejection record. ``fetch_spot()`` returns Coinbase candle rows;
     ``fetch_book(token_id)`` returns (book dict, midpoint float);
     ``fetch_recheck(token_id)`` returns a fresh midpoint float.
+    ``fire_observer`` (slice S2) is an optional async callback invoked
+    once per recorded call with the fire's context dict; it is pure
+    measurement — a failing observer never affects issuance.
     Returns a summary dict with a per-variant outcome map."""
     window_end = window_start + window_seconds
     states = {variant.model: {"variant": variant, "fired": False,
@@ -654,6 +657,21 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                 f"[{model}]: {slug} {direction} @ {poll['best_ask']} "
                 f"(trigger t={poll['elapsed_s']}s)")
             state["fired"] = True
+            if inserted and fire_observer is not None:
+                try:
+                    await fire_observer({
+                        "trigger_model": model, "slug": slug,
+                        "condition_id": condition_id, "asset": asset,
+                        "horizon": window_seconds // 60,
+                        "resolution_source": resolution_source,
+                        "issued_at": datetime.fromtimestamp(now, UTC),
+                        "direction": "UP" if direction == "Up" else "DOWN",
+                        "entry_price": poll["best_ask"],
+                        "mid_price": mid, "displacement": displacement,
+                    })
+                except Exception:  # noqa: BLE001 - S2 measurement only
+                    log(f"fire observer failed [{model}] — "
+                        "issuance unaffected")
         await _sleep_to_cadence(mono_start, sleep_fn)
 
     variant_outcomes = {}

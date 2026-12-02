@@ -16,6 +16,9 @@ import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+from parlay_bot.perpetuals.polymarket_full_context import (
+    PolymarketFullContextChallenger,
+)
 from parlay_bot.perpetuals.polymarket_learning import PolymarketOutcomeLearner
 from parlay_bot.perpetuals.polymarket_oracle import (
     OracleReference,
@@ -58,6 +61,7 @@ class PolymarketResearch:
         self.store = store
         self.learner = PolymarketOutcomeLearner(store)
         self.oracle_challenger = PolymarketOracleChallenger(store)
+        self.full_context_challenger = PolymarketFullContextChallenger(store)
         self._learning_tasks: dict[str, asyncio.Task[bool]] = {}
         # Thread workers must finish before the bot closes the database pool.
         self._study_workers: set[asyncio.Task] = set()
@@ -110,6 +114,7 @@ class PolymarketResearch:
                 """)
             self.learner.initialize()
             self.oracle_challenger.initialize()
+            self.full_context_challenger.initialize()
             from parlay_bot.perpetuals.model_league import Contest
             Contest(self.store).initialize()
             self._initialized = True
@@ -130,6 +135,13 @@ class PolymarketResearch:
             except ValueError:
                 _LOG.info(
                     "RivaL oracle challenger input rejected asset=%s horizon=%s",
+                    notice.asset, notice.horizon,
+                )
+            try:
+                self.full_context_challenger.observe(notice, reference)
+            except Exception:  # noqa: BLE001 - shadow challenger never blocks study
+                _LOG.exception(
+                    "RivaL full-context challenger unavailable asset=%s horizon=%s",
                     notice.asset, notice.horizon,
                 )
         return result

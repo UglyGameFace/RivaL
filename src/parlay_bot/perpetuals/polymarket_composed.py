@@ -41,6 +41,12 @@ S2 read — a decision row cannot exist without its learner read
 behind it, because composition reads the read row (and the trigger
 call row it joins) out of the ledger and chains both evidence hashes
 into its own.
+
+Slice S5b: each decision also carries its read's ``provenance``
+(``read_provenance``). A decision composed from an ``ingest_asof``
+read (a watcher-origin or orphaned fire whose fire-moment inputs
+were never recorded) is an ``unavailable`` decision whose provenance
+says why — never dressed up as a fire-moment judgment.
 """
 from __future__ import annotations
 
@@ -57,6 +63,7 @@ from parlay_bot.perpetuals.polymarket_learning import (
     polymarket_scheduled_fee_rate,
 )
 from parlay_bot.perpetuals.polymarket_trigger import MODEL as PROPOSER_MODEL
+from parlay_bot.perpetuals.polymarket_trigger import _table_columns
 
 MODEL = "polymarket-composed-engine-v1"
 DECISIONS = ("agree", "veto", "cold", "unavailable")
@@ -93,6 +100,7 @@ class PolymarketComposedEngine:
             if self._initialized:
                 return
             auto_id = self.store.database.auto_increment_primary_key
+            backend = self.store.database.backend
             with self.store.connect() as conn:
                 conn.executescript(f"""
                     CREATE TABLE IF NOT EXISTS
@@ -114,6 +122,7 @@ class PolymarketComposedEngine:
                         learner_direction TEXT,
                         weights_sha256 TEXT, weights_updates INTEGER,
                         decision TEXT NOT NULL,
+                        read_provenance TEXT,
                         evidence_sha256 TEXT NOT NULL,
                         evidence_json TEXT NOT NULL,
                         UNIQUE(trigger_model, slug)
@@ -122,6 +131,29 @@ class PolymarketComposedEngine:
                         idx_poly_composed_decisions_slug
                         ON rival_poly_composed_decisions(slug);
                 """)
+                if "read_provenance" not in _table_columns(
+                        conn, backend, "rival_poly_composed_decisions"):
+                    # S5b additive migration, then backfill from the
+                    # joined read: every pre-S5b read is fire_moment,
+                    # and the join states each row's own truth.
+                    conn.execute(
+                        "ALTER TABLE rival_poly_composed_decisions "
+                        "ADD COLUMN read_provenance TEXT")
+                    if "provenance" in _table_columns(
+                            conn, backend,
+                            "rival_poly_trigger_learner_reads"):
+                        conn.execute(
+                            """UPDATE rival_poly_composed_decisions
+                               SET read_provenance=(
+                                   SELECT r.provenance
+                                   FROM rival_poly_trigger_learner_reads r
+                                   WHERE r.trigger_model=
+                                             rival_poly_composed_decisions
+                                                 .trigger_model
+                                     AND r.slug=
+                                             rival_poly_composed_decisions
+                                                 .slug)
+                               WHERE read_provenance IS NULL""")
             self._initialized = True
 
     # ---- composition -------------------------------------------------
@@ -136,6 +168,12 @@ class PolymarketComposedEngine:
             learner_state=read["learner_state"],
             learner_direction=read["learner_direction"],
             trigger_direction=call["direction"])
+        # Reads written before provenance existed are fire-moment
+        # reads by construction (the observer was the only writer).
+        try:
+            provenance = read["provenance"] or "fire_moment"
+        except (KeyError, IndexError):
+            provenance = "fire_moment"
         stamp = datetime.now(UTC)
         evidence = canonical({
             "model": MODEL, "trigger_model": read["trigger_model"],
@@ -144,6 +182,7 @@ class PolymarketComposedEngine:
             "entry_price": call["entry_price"],
             "issued_at": str(call["issued_at"]),
             "read_recorded_at": str(read["recorded_at"]),
+            "read_provenance": provenance,
             "read_evidence_sha256": read["evidence_sha256"],
             "call_evidence_sha256": call["evidence_sha256"],
             "learner_model": LEARNER_MODEL,
@@ -164,8 +203,8 @@ class PolymarketComposedEngine:
                     trigger_direction,entry_price,learner_model,
                     learner_state,state_detail,probability_up,
                     learner_direction,weights_sha256,weights_updates,
-                    decision,evidence_sha256,evidence_json)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    decision,read_provenance,evidence_sha256,evidence_json)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(trigger_model,slug) DO NOTHING""",
                 (MODEL, read["trigger_model"], read["slug"],
                  read["condition_id"], read["asset"],
@@ -175,7 +214,7 @@ class PolymarketComposedEngine:
                  read["learner_state"], read["state_detail"],
                  read["probability_up"], read["learner_direction"],
                  read["weights_sha256"], read["weights_updates"],
-                 decision, digest, evidence),
+                 decision, provenance, digest, evidence),
             )
         return decision if cur.rowcount > 0 else None
 
@@ -277,6 +316,18 @@ class PolymarketComposedEngine:
                      ON r.trigger_model=d.trigger_model
                     AND r.slug=d.slug
                    WHERE d.trigger_model=? AND r.slug IS NULL""")
+            reads_by_provenance = {}
+            if "provenance" in _table_columns(
+                    conn, self.store.database.backend,
+                    "rival_poly_trigger_learner_reads"):
+                for row in conn.execute(
+                        """SELECT provenance, COUNT(*) AS n
+                           FROM rival_poly_trigger_learner_reads
+                           WHERE trigger_model=?
+                           GROUP BY provenance""",
+                        (PROPOSER_MODEL,)).fetchall():
+                    reads_by_provenance[str(row["provenance"])] = \
+                        int(row["n"])
         return {
             "proposer_model": PROPOSER_MODEL,
             "base_trigger_calls": base_calls,
@@ -286,6 +337,7 @@ class PolymarketComposedEngine:
             "reads_without_decision": reads_without_decision,
             "reads_without_call": reads_without_call,
             "decisions_without_read": decisions_without_read,
+            "reads_by_provenance": reads_by_provenance,
         }
 
     def summary(self, *, callmaker: bool = False) -> dict:

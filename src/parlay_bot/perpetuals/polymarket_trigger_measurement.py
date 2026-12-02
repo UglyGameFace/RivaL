@@ -31,6 +31,27 @@ Probabilities are recorded whenever valid weights exist (ok and cold
 alike, the state tells them apart); agreement/veto/Brier in the
 summary are computed over ``ok`` reads only — the state the S5
 composition would actually gate on.
+
+Slice S5b — the watcher-read seam. Every read row carries a
+``provenance``: ``fire_moment`` for the reads above (scored from the
+live notice + oracle reference at the fire), and ``ingest_asof`` for
+reads recorded after the fact for fires the fire-moment path never
+reached — Virginia-watcher-origin fires (the observer above runs
+only on the in-bot watcher's own fires) and in-bot orphans (a lost
+measurement task, a container death between fire and read). An
+as-of read is NOT a reconstructed fire-moment scoring: the notice
+and the verified oracle reference a fire-moment read scores are
+recorded nowhere the bot can reach after the fact (the reference
+lives in an in-memory tick stream with a 25-second freshness
+window), so no probability is ever fabricated for one. What CAN be
+proven as of the fire — the perp-estate features under their
+recording-time bars, and whether the learner's weights as of the
+fire are knowable at all — is computed under those bars and carried
+in the read's evidence, and the read itself lands in the honest
+state that vocabulary already has for unformable inputs:
+``missing_features``. Coverage becomes total (every fire has a
+read; the S5 composition composes every read) without a single
+invented number.
 """
 from __future__ import annotations
 
@@ -38,13 +59,14 @@ import hashlib
 import json
 import math
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from parlay_bot.perpetuals.learning import _sigmoid
 from parlay_bot.perpetuals.model_checkpoints import canonical
 from parlay_bot.perpetuals.polymarket_full_context import (
     MIN_LABELS,
     full_context_features,
+    perp_context_features_asof,
 )
 from parlay_bot.perpetuals.polymarket_full_context import (
     MODEL as LEARNER_MODEL,
@@ -53,8 +75,22 @@ from parlay_bot.perpetuals.polymarket_learning import (
     polymarket_fee,
     polymarket_scheduled_fee_rate,
 )
+from parlay_bot.perpetuals.polymarket_trigger import _table_columns
 
 STATES = ("ok", "cold", "no_weights", "missing_features", "error")
+
+PROVENANCE_FIRE_MOMENT = "fire_moment"
+PROVENANCE_INGEST_ASOF = "ingest_asof"
+# The state detail every ingest-asof read carries: the inputs a
+# fire-moment read scores (a fresh listing notice and a verified
+# oracle reference at the fire) were never recorded, so the read
+# records that fact instead of a probability.
+ASOF_STATE_DETAIL = "no_recorded_fire_moment_inputs"
+# A fire younger than this may still get its fire-moment read from
+# the in-bot observer (its notice fetch alone can take ~16 s); the
+# as-of sweep only touches fires older than the grace window, so a
+# late fire-moment read always wins its own row.
+ASOF_GRACE_SECONDS = 180
 
 
 def learner_read(store, *, asset: str, horizon: int,
@@ -103,6 +139,58 @@ def learner_read(store, *, asset: str, horizon: int,
     return result
 
 
+def weights_asof_status(store, *, asset: str, horizon: int,
+                        resolution_source: str, as_of: datetime) -> dict:
+    """Whether the learner's weights AS OF a past moment are knowable
+    from the current weights row — a verdict about the row's clock,
+    never a scoring.
+
+    The weights row is rewritten in place on every training update
+    and every rewrite stamps ``trained_at``; rows are never deleted.
+    So: no row now means no row then (``absent``); ``trained_at`` at
+    or before the moment means the current row IS the moment's row
+    (``asof`` — with the ok/cold state its update count would carry);
+    a later ``trained_at`` means the row moved after the moment and
+    the moment's weights are unrecoverable (``advanced``)."""
+    result = {"status": "absent", "would_be_state": None,
+              "weights_sha256": None, "weights_updates": None,
+              "trained_at": None}
+    try:
+        with store.connect() as conn:
+            row = conn.execute(
+                """SELECT weights_sha256,updates,trained_at
+                   FROM rival_poly_fullctx_weights
+                   WHERE asset=? AND horizon=? AND resolution_source=?
+                     AND model_version=?""",
+                (asset, horizon, resolution_source, LEARNER_MODEL),
+            ).fetchone()
+    except Exception as exc:  # noqa: BLE001 - a missing table is a state
+        result.update(status="error",
+                      detail=f"weights_read:{type(exc).__name__}")
+        return result
+    if row is None:
+        return result
+    result["trained_at"] = str(row["trained_at"])
+    try:
+        trained = datetime.fromisoformat(str(row["trained_at"]))
+        if trained.tzinfo is None or trained.utcoffset() is None:
+            raise ValueError("naive trained_at")
+    except (TypeError, ValueError):
+        result.update(status="error", detail="trained_at_unparseable")
+        return result
+    if trained > as_of:
+        result["status"] = "advanced"
+        return result
+    result.update(
+        status="asof",
+        would_be_state=("ok" if int(row["updates"]) >= MIN_LABELS
+                        else "cold"),
+        weights_sha256=row["weights_sha256"],
+        weights_updates=int(row["updates"]),
+    )
+    return result
+
+
 class TriggerLearnerMeasurement:
     """The S2 ledger: one learner read per trigger fire, keyed by
     (trigger variant, slug) so every variant's fires are measured."""
@@ -119,6 +207,7 @@ class TriggerLearnerMeasurement:
             if self._initialized:
                 return
             auto_id = self.store.database.auto_increment_primary_key
+            backend = self.store.database.backend
             with self.store.connect() as conn:
                 conn.executescript(f"""
                     CREATE TABLE IF NOT EXISTS
@@ -138,6 +227,7 @@ class TriggerLearnerMeasurement:
                         learner_direction TEXT,
                         weights_sha256 TEXT, weights_updates INTEGER,
                         features_json TEXT,
+                        provenance TEXT NOT NULL DEFAULT 'fire_moment',
                         evidence_sha256 TEXT NOT NULL,
                         evidence_json TEXT NOT NULL,
                         UNIQUE(trigger_model, slug)
@@ -146,6 +236,15 @@ class TriggerLearnerMeasurement:
                         idx_poly_trigger_learner_reads_slug
                         ON rival_poly_trigger_learner_reads(slug);
                 """)
+                if "provenance" not in _table_columns(
+                        conn, backend, "rival_poly_trigger_learner_reads"):
+                    # S5b additive migration: every read written before
+                    # provenance existed came from the fire-moment
+                    # observer — the column default says exactly that.
+                    conn.execute(
+                        "ALTER TABLE rival_poly_trigger_learner_reads "
+                        "ADD COLUMN provenance TEXT NOT NULL "
+                        "DEFAULT 'fire_moment'")
             self._initialized = True
 
     def record_for_fire(self, *, fire: dict, notice=None,
@@ -205,6 +304,7 @@ class TriggerLearnerMeasurement:
             "weights_sha256": read["weights_sha256"],
             "weights_updates": read["weights_updates"],
             "features": features,
+            "provenance": PROVENANCE_FIRE_MOMENT,
         })
         digest = hashlib.sha256(evidence.encode()).hexdigest()
         try:
@@ -217,8 +317,8 @@ class TriggerLearnerMeasurement:
                         entry_price,learner_model,learner_state,
                         state_detail,probability_up,learner_direction,
                         weights_sha256,weights_updates,features_json,
-                        evidence_sha256,evidence_json)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        provenance,evidence_sha256,evidence_json)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                        ON CONFLICT(trigger_model,slug) DO NOTHING""",
                     (fire["trigger_model"], fire["slug"],
                      fire["condition_id"], fire["asset"],
@@ -228,11 +328,143 @@ class TriggerLearnerMeasurement:
                      read["probability_up"], read["direction"],
                      read["weights_sha256"], read["weights_updates"],
                      canonical(features) if features is not None else None,
-                     digest, evidence),
+                     PROVENANCE_FIRE_MOMENT, digest, evidence),
                 )
         except Exception:  # noqa: BLE001 - the read is lost, never fatal
             return "error"
         return state
+
+    def record_asof_for_call(self, call) -> str:
+        """Record the read for a fire the fire-moment path never
+        reached (slice S5b). ``call`` is the trigger call row (a
+        mapping with the calls table's columns).
+
+        The read is provenance ``ingest_asof`` and state
+        ``missing_features``: the fresh notice and verified oracle
+        reference a fire-moment read scores were never recorded, so
+        no probability, direction, or feature vector is claimed.
+        What the bot's recorded history CAN prove as of the fire —
+        the perp-estate features under their recording-time bars and
+        the knowability of the learner's weights at the fire — is
+        computed under those bars and carried in the evidence, so
+        the record shows exactly what was and was not knowable.
+        Returns the recorded state; ``duplicate`` when a read already
+        exists for the fire (nothing written); ``error`` (nothing
+        written) when the fire's own timestamp cannot be parsed."""
+        try:
+            issued = call["issued_at"]
+            fire_at = (issued if isinstance(issued, datetime)
+                       else datetime.fromisoformat(str(issued)))
+            if fire_at.tzinfo is None or fire_at.utcoffset() is None:
+                raise ValueError("fire timestamp must be timezone-aware")
+            fire_at = fire_at.astimezone(UTC)
+        except (TypeError, ValueError, KeyError):
+            return "error"
+        stamp = datetime.now(UTC)
+        estate = perp_context_features_asof(
+            self.store, str(call["asset"]), as_of=fire_at)
+        weights = weights_asof_status(
+            self.store, asset=str(call["asset"]),
+            horizon=int(call["horizon"]),
+            resolution_source=str(call["resolution_source"]),
+            as_of=fire_at)
+        origin = None
+        try:
+            origin = (json.loads(call["evidence_json"] or "{}")
+                      .get("trigger") or {}).get("origin")
+        except (TypeError, ValueError):
+            origin = None
+        evidence = canonical({
+            "trigger_model": call["model"], "slug": call["slug"],
+            "condition_id": call["condition_id"],
+            "trigger_direction": call["direction"],
+            "entry_price": call["entry_price"],
+            "issued_at": fire_at.isoformat(),
+            "learner_model": LEARNER_MODEL,
+            "learner_state": "missing_features",
+            "state_detail": ASOF_STATE_DETAIL,
+            "probability_up": None, "learner_direction": None,
+            "weights_sha256": None, "weights_updates": None,
+            "features": None,
+            "provenance": PROVENANCE_INGEST_ASOF,
+            "origin": origin,
+            "asof_proof": {
+                "estate_features": estate,
+                "estate_bars": {
+                    "candles": "closed_at<=fire AND "
+                               "first_observed_at<=fire "
+                               "(recording-time bar)",
+                    "contexts": "observed_at<=fire (no recording "
+                                "stamp exists; observed_at is the "
+                                "collector batch clock and rows are "
+                                "never rewritten)",
+                },
+                "weights": weights,
+                "missing_inputs": ["fresh_notice", "oracle_reference"],
+            },
+        })
+        digest = hashlib.sha256(evidence.encode()).hexdigest()
+        try:
+            self.initialize()
+            with self._lock, self.store.connect() as conn:
+                cur = conn.execute(
+                    """INSERT INTO rival_poly_trigger_learner_reads
+                       (trigger_model,slug,condition_id,asset,horizon,
+                        resolution_source,recorded_at,trigger_direction,
+                        entry_price,learner_model,learner_state,
+                        state_detail,probability_up,learner_direction,
+                        weights_sha256,weights_updates,features_json,
+                        provenance,evidence_sha256,evidence_json)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                       ON CONFLICT(trigger_model,slug) DO NOTHING""",
+                    (call["model"], call["slug"], call["condition_id"],
+                     call["asset"], int(call["horizon"]),
+                     call["resolution_source"], stamp.isoformat(),
+                     call["direction"], call["entry_price"],
+                     LEARNER_MODEL, "missing_features", ASOF_STATE_DETAIL,
+                     None, None, None, None, None,
+                     PROVENANCE_INGEST_ASOF, digest, evidence),
+                )
+        except Exception:  # noqa: BLE001 - a lost read is retried by the sweep
+            return "error"
+        return "missing_features" if cur.rowcount > 0 else "duplicate"
+
+    def record_missing_reads(self, *, limit: int = 500,
+                             grace_seconds: int = ASOF_GRACE_SECONDS
+                             ) -> dict:
+        """As-of reads for every trigger call that has none yet —
+        watcher-origin fires and in-bot orphans alike, any variant.
+        Fires younger than the grace window are left for the
+        fire-moment observer. Exactly-once is the reads table's
+        UNIQUE key plus insert-on-conflict-do-nothing, so this sweep,
+        the ingest receivers, and the fire-moment observer can race
+        freely; whichever read lands first is the fire's read, and
+        its provenance says which kind it is."""
+        self.initialize()
+        cutoff = (datetime.now(UTC)
+                  - timedelta(seconds=int(grace_seconds))).isoformat()
+        with self.store.connect() as conn:
+            calls = conn.execute(
+                """SELECT c.* FROM rival_poly_trigger_calls c
+                   LEFT JOIN rival_poly_trigger_learner_reads r
+                     ON r.trigger_model=c.model AND r.slug=c.slug
+                   WHERE r.slug IS NULL AND c.issued_at<=?
+                   ORDER BY c.issued_at LIMIT ?""",
+                (cutoff, int(limit)),
+            ).fetchall()
+        counts = {"recorded": 0, "by_state": {}, "errors": 0,
+                  "duplicates": 0}
+        for call in calls:
+            state = self.record_asof_for_call(call)
+            if state == "error":
+                counts["errors"] += 1
+                continue
+            if state == "duplicate":
+                counts["duplicates"] += 1
+                continue
+            counts["recorded"] += 1
+            counts["by_state"][state] = counts["by_state"].get(state, 0) + 1
+        return counts
 
     def summary(self) -> dict:
         """The S2 evidence: agreement / veto / Brier over ``ok`` reads,

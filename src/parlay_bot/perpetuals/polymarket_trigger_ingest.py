@@ -162,10 +162,14 @@ def summarize(results: list[dict]) -> dict:
     return counts
 
 
-def make_http_app(challenger, *, secret: str):
+def make_http_app(challenger, *, secret: str, after_apply=None):
     """The bot-host endpoint: POST /trigger-ingest with a JSON body
     {"lines": [...]} returns {"results": [...], "counts": {...}}.
-    Every line is individually signature-verified; no other route."""
+    Every line is individually signature-verified; no other route.
+    ``after_apply`` (slice S5b) is an optional receiver-side hook run
+    with the per-record results after a batch lands — the bot uses
+    it to record as-of learner reads for the fires just ingested.
+    A failing hook never fails the ingest."""
     from aiohttp import web
 
     async def ingest(request):
@@ -178,6 +182,11 @@ def make_http_app(challenger, *, secret: str):
         except Exception:  # noqa: BLE001 - one shape for bad input
             return web.json_response({"error": "bad_request"}, status=400)
         results = apply_signed_records(lines, challenger, secret=secret)
+        if after_apply is not None:
+            try:
+                after_apply(results)
+            except Exception:  # noqa: BLE001 - hook is additive only
+                _LOG.exception("trigger ingest after_apply hook failed")
         return web.json_response({"results": results,
                                   "counts": summarize(results)})
 
@@ -186,12 +195,14 @@ def make_http_app(challenger, *, secret: str):
     return app
 
 
-async def start_http_endpoint(challenger, *, secret: str, port: int):
+async def start_http_endpoint(challenger, *, secret: str, port: int,
+                              after_apply=None):
     """Bind the ingest endpoint; returns the runner (kept alive by
     the caller). Only called when a secret is configured."""
     from aiohttp import web
 
-    runner = web.AppRunner(make_http_app(challenger, secret=secret))
+    runner = web.AppRunner(make_http_app(
+        challenger, secret=secret, after_apply=after_apply))
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()

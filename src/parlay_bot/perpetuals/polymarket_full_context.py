@@ -59,14 +59,10 @@ def perp_context_features(store, asset: str, *, now: datetime) -> tuple[float, .
     candles must already be closed, contexts already observed.
     """
     window_start = now - timedelta(minutes=30)
-    returns: dict[str, float] = {}
-    fundings: dict[str, float] = {}
-    gaps: dict[str, float] = {}
-    ois: dict[str, float] = {}
     try:
         with store.connect() as conn:
             candle_rows, context_rows = _estate_rows(conn, asset)
-    except Exception:  # estate tables not yet created in this store: absence = zeros
+    except Exception:  # noqa: BLE001 - estate tables may not exist yet in this store: absence = zeros
         return (0., 0., 0., 0., 0., 0., 0.)
     return _estate_features(candle_rows, context_rows, now=now, window_start=window_start)
 

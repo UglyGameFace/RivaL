@@ -4,7 +4,6 @@ The challenger must (a) build 20 features = book 10 + oracle 3 + perp
 estate 7 from already-collected rows, (b) update its own weights ONLY from
 terminal payout outcomes, and (c) stay shadow (promoted is always False).
 """
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 from parlay_bot.perpetuals.model_checkpoints import canonical
@@ -16,7 +15,6 @@ from parlay_bot.perpetuals.polymarket_full_context import (
     full_context_features,
     perp_context_features,
 )
-from parlay_bot.perpetuals.polymarket_oracle import OracleReference
 from parlay_bot.storage.hot import SQLiteHotStore
 from tests.test_polymarket_oracle_challenger import current_inputs
 

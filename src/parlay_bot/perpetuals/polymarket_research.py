@@ -16,10 +16,10 @@ import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from parlay_bot.perpetuals.polymarket_learning import PolymarketOutcomeLearner
 from parlay_bot.perpetuals.polymarket_full_context import (
     PolymarketFullContextChallenger,
 )
+from parlay_bot.perpetuals.polymarket_learning import PolymarketOutcomeLearner
 from parlay_bot.perpetuals.polymarket_oracle import (
     OracleReference,
     PolymarketOracleChallenger,

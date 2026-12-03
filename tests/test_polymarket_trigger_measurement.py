@@ -262,3 +262,20 @@ def test_watch_window_fire_observer_measures_without_touching_issuance(
         now_fn=clock2.now, sleep_fn=clock2.sleep))
     assert result["outcome"] == "fired"
     assert challenger2.summary()["calls"] == 1
+
+
+def test_record_for_fire_records_the_reference_failure_reason(tmp_path):
+    store, _ = _store(tmp_path)
+    market, _ref = current_inputs(datetime.now(UTC))
+    measurement = TriggerLearnerMeasurement(store)
+    assert measurement.record_for_fire(
+        fire=_fire(market), notice=market,
+        reference_reason="tick_stale") == "missing_features"
+    with store.connect() as conn:
+        row = conn.execute(
+            "SELECT state_detail,evidence_json "
+            "FROM rival_poly_trigger_learner_reads").fetchone()
+    assert row["state_detail"] == "no_oracle_reference:tick_stale"
+    import json as _json
+    evidence = _json.loads(row["evidence_json"])
+    assert evidence["reference_reason"] == "tick_stale"

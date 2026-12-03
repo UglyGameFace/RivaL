@@ -248,17 +248,24 @@ class TriggerLearnerMeasurement:
             self._initialized = True
 
     def record_for_fire(self, *, fire: dict, notice=None,
-                        reference=None) -> str:
+                        reference=None, reference_reason: str | None = None
+                        ) -> str:
         """Evaluate the learner for one trigger fire and store the read.
 
         ``fire`` carries the trigger's own record (trigger_model, slug,
         condition_id, asset, horizon, resolution_source, issued_at,
         direction, entry_price). ``notice`` is a FRESH listing notice
         for the same market and ``reference`` its verified oracle
-        reference, both captured at fire time by the caller. Returns
-        the recorded learner state; never raises — a measurement
-        failure is itself recorded (best effort) and reported as the
-        state, because issuance must never depend on this module."""
+        reference, both captured at fire time by the caller.
+        ``reference_reason`` is the diagnostic bar a failed reference
+        hit (from ``PolyBoltTWAP.reference_diagnostic``); when present
+        it refines the recorded ``no_oracle_reference`` detail to
+        ``no_oracle_reference:<reason>`` so the failure split is
+        measured per condition instead of pooled under one label.
+        Returns the recorded learner state; never raises — a
+        measurement failure is itself recorded (best effort) and
+        reported as the state, because issuance must never depend on
+        this module."""
         stamp = datetime.now(UTC)
         state = "missing_features"
         detail = None
@@ -270,6 +277,8 @@ class TriggerLearnerMeasurement:
                 detail = "no_fresh_notice"
             elif reference is None:
                 detail = "no_oracle_reference"
+                if reference_reason:
+                    detail = f"no_oracle_reference:{reference_reason}"
             else:
                 try:
                     features = full_context_features(
@@ -299,6 +308,8 @@ class TriggerLearnerMeasurement:
             if isinstance(fire.get("issued_at"), datetime) else None,
             "learner_model": LEARNER_MODEL, "learner_state": state,
             "state_detail": detail,
+            "reference_reason": reference_reason if reference is None
+            else None,
             "probability_up": read["probability_up"],
             "learner_direction": read["direction"],
             "weights_sha256": read["weights_sha256"],

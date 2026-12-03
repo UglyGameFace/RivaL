@@ -3628,14 +3628,17 @@ class RivalDiscordClient(discord.Client):
             notice = next(
                 (n for n in notices if n.slug == fire["slug"]), None)
             reference = None
+            reference_reason = None
             if notice is not None and self.settings.rival_polybolt_enabled:
                 try:
-                    reference = self.polybolt.reference(notice)
+                    reference, reference_reason = (
+                        self.polybolt.reference_diagnostic(notice))
                 except Exception:  # noqa: BLE001 - recorded as missing
-                    reference = None
+                    reference, reference_reason = None, None
             state = await asyncio.to_thread(
                 measurement.record_for_fire,
-                fire=fire, notice=notice, reference=reference)
+                fire=fire, notice=notice, reference=reference,
+                reference_reason=reference_reason)
             _LOG.info(
                 "RivaL trigger S2 measurement slug=%s variant=%s state=%s",
                 fire["slug"], fire["trigger_model"], state)

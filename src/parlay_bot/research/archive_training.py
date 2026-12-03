@@ -1220,21 +1220,44 @@ def _restore_perp_contexts(args) -> tuple[list | None, dict | None]:
     """
     try:
         from parlay_bot.config import Settings
-        from parlay_bot.research.perp_context_export import restore_contexts
+        from parlay_bot.research.perp_context_export import (
+            merge_context_rows,
+            restore_context_backfill,
+            restore_contexts,
+        )
         from parlay_bot.research.publish import _drive
+
+        cache = args.out.parent / "data" / "perp-context-cache"
 
         async def _restore():
             drive = _drive(Settings())
             try:
-                return await restore_contexts(
-                    drive, cache=args.out.parent / "data" / "perp-context-cache")
+                live = await restore_contexts(drive, cache=cache)
+                try:
+                    backfill = await restore_context_backfill(
+                        drive, cache=cache)
+                except Exception as exc:  # noqa: BLE001 - backfill is additive only
+                    print(f"perp context backfill unavailable: "
+                          f"{type(exc).__name__}: {exc}")
+                    backfill = None
+                return live, backfill
             finally:
                 await drive.aclose()
 
-        rows, coverage = asyncio.run(_restore())
+        (rows, coverage), backfill = asyncio.run(_restore())
         print(f"perp context export restored: {len(rows)} rows, "
               f"{coverage.get('days_restored')} day files "
               f"({coverage.get('first_day')}..{coverage.get('last_day')})")
+        if backfill is not None:
+            backfill_rows, backfill_coverage = backfill
+            # Live rows win on key conflict; backfilled rows keep their
+            # provenance labels and stay out of the census readiness
+            # verdict (census_section counts live rows only).
+            rows = merge_context_rows(rows, backfill_rows)
+            coverage = dict(coverage)
+            coverage["backfill"] = backfill_coverage
+            print(f"perp context backfill merged: {len(backfill_rows)} "
+                  f"backfilled rows, {len(rows)} rows total")
         return rows, coverage
     except Exception as exc:  # noqa: BLE001 - auxiliary context, never fatal
         print(f"perp context export unavailable: {type(exc).__name__}: {exc}")

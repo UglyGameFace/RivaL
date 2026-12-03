@@ -61,6 +61,11 @@ from pathlib import Path
 
 TABLE = "perp_market_contexts"
 BACKFILL_TABLE = "perp_market_contexts_backfill"
+# The Hyperliquid segment landed in its own table (same Drive history
+# folder, naming, row shape and provenance): the shared table's day
+# files are Binance-only by the Binance importer's verify, and its May--
+# Jul filenames were already occupied. See hyperliquid_context_backfill.
+HYPERLIQUID_BACKFILL_TABLE = "perp_market_contexts_backfill_hyperliquid"
 EXPORT_COLUMNS = (
     "venue", "contract", "quote", "observed_at",
     "mark_price", "oracle_price", "funding_rate", "open_interest_base",
@@ -110,7 +115,8 @@ def parse_context_payloads(payloads: list[bytes]) -> list[dict]:
     return [rows[key] for key in sorted(rows, key=lambda k: (k[3], k[0], k[1]))]
 
 
-def parse_backfill_payloads(payloads: list[bytes]) -> list[dict]:
+def parse_backfill_payloads(payloads: list[bytes], *,
+                            allow_null_prices: bool = False) -> list[dict]:
     """Normalize backfill day payloads into raw context rows.
 
     Same shape and duplicate discipline as ``parse_context_payloads``,
@@ -119,6 +125,14 @@ def parse_backfill_payloads(payloads: list[bytes]) -> list[dict]:
     those labels are preserved on the returned rows so consumers can
     exclude backfilled rows end-to-end (as-of / census logic). A row
     missing or mislabeling provenance fails closed.
+
+    ``allow_null_prices`` is scoped to the Hyperliquid segment: its
+    source legitimately records null mark/oracle on hours where OI
+    exists (landed as nulls, never interpolated), so those two fields
+    may be null there and normalize to None (the frame builder reads
+    them as NaN). Funding and open interest stay mandatory and finite
+    in every segment, and the default keeps every other segment
+    fail-closed on null prices.
     """
     rows: dict[tuple, dict] = {}
     for payload in payloads:
@@ -129,7 +143,8 @@ def parse_backfill_payloads(payloads: list[bytes]) -> list[dict]:
             raw = json.loads(line)
             if not isinstance(raw, dict):
                 raise TypeError("perp context backfill row is not an object")
-            row = _normalize_row(raw, backfill=True)
+            row = _normalize_row(raw, backfill=True,
+                                 allow_null_prices=allow_null_prices)
             key = (row["venue"], row["contract"], row["quote"], row["observed_at"])
             if key in rows and rows[key] != row:
                 raise ValueError("conflicting perp context backfill rows for one key")
@@ -168,15 +183,24 @@ def merge_context_rows(live_rows: list[dict],
     return [merged[key] for key in sorted(merged, key=lambda k: (k[3], k[0], k[1]))]
 
 
-def _normalize_row(raw: dict, *, backfill: bool = False) -> dict:
+def _normalize_row(raw: dict, *, backfill: bool = False,
+                   allow_null_prices: bool = False) -> dict:
+    def _price(value):
+        # Null prices are tolerated only where the caller scoped them
+        # (the Hyperliquid segment); everywhere else float(None) raises
+        # TypeError and is converted below, exactly as before.
+        if value is None and allow_null_prices:
+            return None
+        return float(value)
+
     try:
         row = {
             "venue": str(raw["venue"]),
             "contract": str(raw["contract"]),
             "quote": str(raw["quote"]),
             "observed_at": str(raw["observed_at"]),
-            "mark_price": float(raw["mark_price"]),
-            "oracle_price": float(raw["oracle_price"]),
+            "mark_price": _price(raw["mark_price"]),
+            "oracle_price": _price(raw["oracle_price"]),
             "funding_rate": float(raw["funding_rate"]),
             "open_interest_base": float(raw["open_interest_base"]),
         }
@@ -199,9 +223,11 @@ def _normalize_row(raw: dict, *, backfill: bool = False) -> dict:
     if "T" not in row["observed_at"]:
         raise ValueError("perp context export row has a malformed observed_at")
     if not all(math.isfinite(row[k]) for k in
-               ("mark_price", "oracle_price", "funding_rate", "open_interest_base")):
+               ("mark_price", "oracle_price", "funding_rate",
+                "open_interest_base") if row[k] is not None):
         raise ValueError("perp context export row has a non-finite value")
-    if row["mark_price"] <= 0 or row["oracle_price"] <= 0:
+    if (row["mark_price"] is not None and row["mark_price"] <= 0) or \
+            (row["oracle_price"] is not None and row["oracle_price"] <= 0):
         raise ValueError("perp context export row has a non-positive price")
     return row
 
@@ -320,16 +346,18 @@ async def restore_contexts(drive, *, cache: Path,
     return rows, coverage
 
 
-async def restore_context_backfill(drive, *, cache: Path,
-                                   days: int = RESTORE_DAYS) -> tuple[list[dict], dict]:
-    """Restore the landed backfill family, integrity-verified.
+async def _restore_backfill_table(drive, *, cache: Path, days: int,
+                                  table: str,
+                                  allow_null_prices: bool = False
+                                  ) -> tuple[list[dict], dict]:
+    """Restore one landed backfill segment table, integrity-verified.
 
-    Reads ``perp_market_contexts_backfill`` day files through the same
-    warehouse path as the live export. Every returned row keeps its
-    provenance labels (source / backfill=true / source_ref). Raises on
-    any integrity or provenance failure -- callers merge the result
-    with live rows via ``merge_context_rows`` (live wins) and must not
-    feed it to the live daily-track readiness verdict (see
+    Shared by every segment restore: day files come back through the
+    same warehouse path as the live export, every returned row keeps
+    its provenance labels (source / backfill=true / source_ref), and
+    any integrity or provenance failure raises. Callers merge the
+    result with live rows via ``merge_context_rows`` (live wins) and
+    must not feed it to the live daily-track readiness verdict (see
     ``census_section``).
     """
     from parlay_bot.research.training_warehouse import TrainingWarehouse
@@ -340,14 +368,45 @@ async def restore_context_backfill(drive, *, cache: Path,
     last_day = datetime.now(UTC).date()
     first_day = last_day - timedelta(days=days - 1)
     payloads = await warehouse.records(
-        BACKFILL_TABLE, max_files=400, first_day=first_day, last_day=last_day,
+        table, max_files=400, first_day=first_day, last_day=last_day,
         require_sha256=True)
-    rows = parse_backfill_payloads(payloads)
-    coverage = dict(warehouse.stats.get(f"records_{BACKFILL_TABLE}_coverage") or {})
-    receipts = warehouse.record_provenance.get(BACKFILL_TABLE) or []
+    rows = parse_backfill_payloads(payloads,
+                                   allow_null_prices=allow_null_prices)
+    coverage = dict(warehouse.stats.get(f"records_{table}_coverage") or {})
+    receipts = warehouse.record_provenance.get(table) or []
+    coverage["table"] = table
     coverage["days_restored"] = len(receipts)
     coverage["rows"] = len(rows)
     coverage["first_day"] = receipts[0]["day"] if receipts else None
     coverage["last_day"] = receipts[-1]["day"] if receipts else None
     coverage["backfill"] = True
     return rows, coverage
+
+
+async def restore_context_backfill(drive, *, cache: Path,
+                                   days: int = RESTORE_DAYS) -> tuple[list[dict], dict]:
+    """Restore the landed Binance-segment backfill family.
+
+    Reads ``perp_market_contexts_backfill`` day files; see
+    ``_restore_backfill_table`` for the shared discipline.
+    """
+    return await _restore_backfill_table(
+        drive, cache=cache, days=days, table=BACKFILL_TABLE)
+
+
+async def restore_context_backfill_hyperliquid(
+        drive, *, cache: Path,
+        days: int = RESTORE_DAYS) -> tuple[list[dict], dict]:
+    """Restore the landed Hyperliquid-segment backfill table.
+
+    Reads ``perp_market_contexts_backfill_hyperliquid`` day files
+    under the same discipline as the Binance segment (integrity-
+    verified warehouse path, fail-closed provenance, live wins at
+    merge, excluded from the readiness verdict). The one scoped
+    difference: the segment's source legitimately records null
+    mark/oracle on hours where OI exists, so null prices are
+    tolerated here and only here (see ``parse_backfill_payloads``).
+    """
+    return await _restore_backfill_table(
+        drive, cache=cache, days=days, table=HYPERLIQUID_BACKFILL_TABLE,
+        allow_null_prices=True)

@@ -60,6 +60,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 TABLE = "perp_market_contexts"
+BACKFILL_TABLE = "perp_market_contexts_backfill"
 EXPORT_COLUMNS = (
     "venue", "contract", "quote", "observed_at",
     "mark_price", "oracle_price", "funding_rate", "open_interest_base",
@@ -109,7 +110,65 @@ def parse_context_payloads(payloads: list[bytes]) -> list[dict]:
     return [rows[key] for key in sorted(rows, key=lambda k: (k[3], k[0], k[1]))]
 
 
-def _normalize_row(raw: dict) -> dict:
+def parse_backfill_payloads(payloads: list[bytes]) -> list[dict]:
+    """Normalize backfill day payloads into raw context rows.
+
+    Same shape and duplicate discipline as ``parse_context_payloads``,
+    plus provenance: every row must carry ``source``, ``backfill=true``
+    and ``source_ref`` (as landed by ``binance_context_backfill``), and
+    those labels are preserved on the returned rows so consumers can
+    exclude backfilled rows end-to-end (as-of / census logic). A row
+    missing or mislabeling provenance fails closed.
+    """
+    rows: dict[tuple, dict] = {}
+    for payload in payloads:
+        text = gzip.decompress(payload).decode("utf-8")
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            raw = json.loads(line)
+            if not isinstance(raw, dict):
+                raise TypeError("perp context backfill row is not an object")
+            row = _normalize_row(raw, backfill=True)
+            key = (row["venue"], row["contract"], row["quote"], row["observed_at"])
+            if key in rows and rows[key] != row:
+                raise ValueError("conflicting perp context backfill rows for one key")
+            rows[key] = row
+    return [rows[key] for key in sorted(rows, key=lambda k: (k[3], k[0], k[1]))]
+
+
+def merge_context_rows(live_rows: list[dict],
+                       backfill_rows: list[dict]) -> list[dict]:
+    """Merge live and backfilled context rows; LIVE rows win per key.
+
+    Key is the table primary key (venue, contract, quote, observed_at).
+    A backfilled row never overwrites or displaces a live-recorded row
+    for the same key. Backfilled rows must keep their provenance labels
+    (``backfill=true`` plus source/source_ref); an unlabeled row passed
+    as backfill, or a backfill-labeled row passed as live, fails closed.
+    Returns rows oldest first, in the shape ``_context_frame`` consumes.
+    """
+    merged: dict[tuple, dict] = {}
+    for row in backfill_rows:
+        if row.get("backfill") is not True or not row.get("source") \
+                or not row.get("source_ref"):
+            raise ValueError("backfill row passed to merge lacks provenance labels")
+        key = (row["venue"], row["contract"], row["quote"], row["observed_at"])
+        if key in merged and merged[key] != row:
+            raise ValueError("conflicting backfill rows for one key in merge")
+        merged[key] = row
+    for row in live_rows:
+        if row.get("backfill") is True:
+            raise ValueError("backfill-labeled row passed as live in merge")
+        key = (row["venue"], row["contract"], row["quote"], row["observed_at"])
+        if key in merged and merged[key].get("backfill") is not True \
+                and merged[key] != row:
+            raise ValueError("conflicting live rows for one key in merge")
+        merged[key] = row  # live wins over any backfilled row for this key
+    return [merged[key] for key in sorted(merged, key=lambda k: (k[3], k[0], k[1]))]
+
+
+def _normalize_row(raw: dict, *, backfill: bool = False) -> dict:
     try:
         row = {
             "venue": str(raw["venue"]),
@@ -121,7 +180,19 @@ def _normalize_row(raw: dict) -> dict:
             "funding_rate": float(raw["funding_rate"]),
             "open_interest_base": float(raw["open_interest_base"]),
         }
+        if backfill:
+            if raw.get("backfill") is not True:
+                raise ValueError("backfill row is not labeled backfill=true")
+            source = str(raw["source"])
+            source_ref = str(raw["source_ref"])
+            if not source or not source_ref:
+                raise ValueError("backfill row has empty provenance")
+            row["source"] = source
+            row["backfill"] = True
+            row["source_ref"] = source_ref
     except (KeyError, TypeError, ValueError) as exc:
+        if isinstance(exc, ValueError) and "backfill" in str(exc):
+            raise
         raise ValueError("perp context export row lacks the table shape") from exc
     if not row["venue"] or not row["contract"] or not row["quote"]:
         raise ValueError("perp context export row has an empty identity field")
@@ -200,10 +271,20 @@ def census_section(rows: list[dict], *, coverage: dict | None = None) -> dict:
         perp_context_history_section,
     )
 
-    section = perp_context_history_section(context_history_from_rows(rows))
+    # Readiness is a LIVE-track verdict: backfilled days must never make
+    # a live track look ready/complete, so the history feeding the
+    # verdict counts live-recorded rows only. Backfilled rows are
+    # reported separately, never folded into the day counts.
+    live_rows = [r for r in rows if r.get("backfill") is not True]
+    backfill_rows = [r for r in rows if r.get("backfill") is True]
+    section = perp_context_history_section(context_history_from_rows(live_rows))
     section["source"] = "records_backup_export"
     section["funding_interval_hours"] = dict(FUNDING_INTERVAL_HOURS)
     section["funding_interval_note"] = FUNDING_INTERVAL_NOTE
+    section["backfill_rows"] = len(backfill_rows)
+    section["backfill_days"] = len({str(r["observed_at"])[:10]
+                                     for r in backfill_rows})
+    section["backfill_excluded_from_readiness"] = True
     if coverage is not None:
         section["export_coverage"] = coverage
     return section
@@ -236,4 +317,37 @@ async def restore_contexts(drive, *, cache: Path,
     coverage["rows"] = len(rows)
     coverage["first_day"] = receipts[0]["day"] if receipts else None
     coverage["last_day"] = receipts[-1]["day"] if receipts else None
+    return rows, coverage
+
+
+async def restore_context_backfill(drive, *, cache: Path,
+                                   days: int = RESTORE_DAYS) -> tuple[list[dict], dict]:
+    """Restore the landed backfill family, integrity-verified.
+
+    Reads ``perp_market_contexts_backfill`` day files through the same
+    warehouse path as the live export. Every returned row keeps its
+    provenance labels (source / backfill=true / source_ref). Raises on
+    any integrity or provenance failure -- callers merge the result
+    with live rows via ``merge_context_rows`` (live wins) and must not
+    feed it to the live daily-track readiness verdict (see
+    ``census_section``).
+    """
+    from parlay_bot.research.training_warehouse import TrainingWarehouse
+
+    if not 28 <= days <= 400:
+        raise ValueError("perp context restore window must be 28..400 days")
+    warehouse = TrainingWarehouse(drive, Path(cache))
+    last_day = datetime.now(UTC).date()
+    first_day = last_day - timedelta(days=days - 1)
+    payloads = await warehouse.records(
+        BACKFILL_TABLE, max_files=400, first_day=first_day, last_day=last_day,
+        require_sha256=True)
+    rows = parse_backfill_payloads(payloads)
+    coverage = dict(warehouse.stats.get(f"records_{BACKFILL_TABLE}_coverage") or {})
+    receipts = warehouse.record_provenance.get(BACKFILL_TABLE) or []
+    coverage["days_restored"] = len(receipts)
+    coverage["rows"] = len(rows)
+    coverage["first_day"] = receipts[0]["day"] if receipts else None
+    coverage["last_day"] = receipts[-1]["day"] if receipts else None
+    coverage["backfill"] = True
     return rows, coverage

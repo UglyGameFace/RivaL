@@ -5,6 +5,7 @@ price at issuance as the baseline). The S1b matrix adds five
 one-setting variants as separate challenger identities on shared
 polls; each variant's record stays its own."""
 import asyncio
+import json
 from datetime import UTC, datetime
 
 import pytest
@@ -286,7 +287,11 @@ def test_watch_window_skeptic_rejection_keeps_watching(tmp_path):
 # ---- S1b: the variant matrix ----
 
 def test_variant_matrix_is_six_one_setting_variants():
-    assert [v.model for v in VARIANTS] == [
+    # The S1b six lead the registry, in order, unchanged: each is the
+    # base rule with exactly one setting changed, evaluated in every
+    # scope (no window scoping, the base remaining floor).
+    s1b = VARIANTS[:6]
+    assert [v.model for v in s1b] == [
         "polymarket-desk-trigger-v1",
         "polymarket-desk-trigger-early60-v1",
         "polymarket-desk-trigger-late180-v1",
@@ -297,7 +302,10 @@ def test_variant_matrix_is_six_one_setting_variants():
     base = (BASE_VARIANT.min_elapsed_s, BASE_VARIANT.min_displacement,
             BASE_VARIANT.max_mid)
     assert base == (120, 0.0005, 0.90)
-    for variant in VARIANTS[1:]:
+    for variant in s1b:
+        assert variant.windows == ()
+        assert variant.min_remaining_s == 45
+    for variant in s1b[1:]:
         changed = sum(
             getattr(variant, field) != getattr(BASE_VARIANT, field)
             for field in ("min_elapsed_s", "min_displacement", "max_mid"))
@@ -322,11 +330,14 @@ def test_evaluate_trigger_variant_axes():
     assert evaluate_trigger(poll(displacement=0.0008), disp08)[0]
     assert not evaluate_trigger(poll(mid=0.85), cap80)[0]
     assert evaluate_trigger(poll(mid=0.85), BASE_VARIANT)[0]
-    # The shared frozen legs bind every variant identically.
+    # The shared frozen legs bind every variant identically; the
+    # remaining-seconds leg is the base 45 s for the whole S1b six
+    # (the window-fitted variants carry their own — tested below).
     for variant in VARIANTS:
-        assert not evaluate_trigger(poll(remaining_s=44), variant)[0]
         assert not evaluate_trigger(poll(book_age_s=10.5), variant)[0]
         assert not evaluate_trigger(poll(ask_depth=99.0), variant)[0]
+    for variant in VARIANTS[:6]:
+        assert not evaluate_trigger(poll(remaining_s=44), variant)[0]
 
 
 def test_disp03_coinflip_interaction_is_preserved():
@@ -342,6 +353,117 @@ def test_disp03_coinflip_interaction_is_preserved():
     out_of_band = poll(displacement=0.0004, mid=0.40)
     assert evaluate_trigger(out_of_band, disp03)[0]
     assert final_skeptic_check(out_of_band, 0.40) is None
+
+
+# ---- Window-fitted variants (owner order 2026-12-03) ----
+
+WINFIT5 = "polymarket-desk-trigger-winfit5-v1"
+WINFIT60 = "polymarket-desk-trigger-winfit60-v1"
+
+
+def test_winfit_variants_carry_the_fitted_constants():
+    """The fitted constants are the measured ones, pinned so a
+    silent retune fails the suite: floors at the base floor's own
+    CDF point (0.3014) of each window's recorded |displacement|
+    distribution; gates at the base gates' window fractions
+    (120/900 and 45/900); the 5m cap from the recorded cap response
+    against the 15m base's median entry mid; the 60m cap unchanged
+    (its measured median is already cheaper than the anchor's)."""
+    winfit5 = VARIANTS_BY_MODEL[WINFIT5]
+    assert (winfit5.min_elapsed_s, winfit5.min_remaining_s,
+            winfit5.min_displacement, winfit5.max_mid,
+            winfit5.windows) == (40, 15, 0.00024, 0.67, (300,))
+    winfit60 = VARIANTS_BY_MODEL[WINFIT60]
+    assert (winfit60.min_elapsed_s, winfit60.min_remaining_s,
+            winfit60.min_displacement, winfit60.max_mid,
+            winfit60.windows) == (480, 180, 0.00106, 0.90, (3600,))
+    assert winfit5.applies_to(300) and not winfit5.applies_to(900)
+    assert not winfit5.applies_to(3600)
+    assert winfit60.applies_to(3600) and not winfit60.applies_to(300)
+    assert not winfit60.applies_to(900)
+    assert BASE_VARIANT.applies_to(300) and BASE_VARIANT.applies_to(900)
+    assert BASE_VARIANT.applies_to(3600)
+
+
+def test_winfit_evaluate_axes():
+    winfit5 = VARIANTS_BY_MODEL[WINFIT5]
+    winfit60 = VARIANTS_BY_MODEL[WINFIT60]
+    # 5m fit: earlier gate, smaller fitted floor, tighter cap and
+    # remaining floor than the base — each leg discriminates.
+    assert evaluate_trigger(poll(
+        elapsed_s=40, remaining_s=100, displacement=0.0003,
+        mid=0.60), winfit5)[0]
+    assert not evaluate_trigger(poll(
+        elapsed_s=40, remaining_s=100, displacement=0.0003,
+        mid=0.60), BASE_VARIANT)[0]  # base is still too early at 40s
+    assert not evaluate_trigger(poll(
+        elapsed_s=39, remaining_s=100, displacement=0.0003,
+        mid=0.60), winfit5)[0]
+    assert not evaluate_trigger(poll(
+        elapsed_s=40, remaining_s=14, displacement=0.0003,
+        mid=0.60), winfit5)[0]
+    assert not evaluate_trigger(poll(
+        elapsed_s=40, remaining_s=100, displacement=0.0002,
+        mid=0.60), winfit5)[0]
+    assert not evaluate_trigger(poll(
+        elapsed_s=40, remaining_s=100, displacement=0.0003,
+        mid=0.68), winfit5)[0]  # over the fitted 0.67 cap
+    # 60m fit: later gate, larger fitted floor, longer remaining
+    # floor; the cap is the base's.
+    assert evaluate_trigger(poll(
+        elapsed_s=480, remaining_s=200, displacement=0.0011,
+        mid=0.85), winfit60)[0]
+    assert not evaluate_trigger(poll(
+        elapsed_s=479, remaining_s=200, displacement=0.0011,
+        mid=0.85), winfit60)[0]
+    assert evaluate_trigger(poll(
+        elapsed_s=479, remaining_s=200, displacement=0.0011,
+        mid=0.85), BASE_VARIANT)[0]  # base fires where winfit60 waits
+    assert not evaluate_trigger(poll(
+        elapsed_s=480, remaining_s=179, displacement=0.0011,
+        mid=0.85), winfit60)[0]
+    assert not evaluate_trigger(poll(
+        elapsed_s=480, remaining_s=200, displacement=0.001,
+        mid=0.85), winfit60)[0]  # 0.10% is under the fitted floor
+
+
+def test_watch_window_five_minute_scope_evaluates_winfit5_only(tmp_path):
+    _, challenger = _challenger(tmp_path)
+    clock = _Clock(WS + 45)
+    result = asyncio.run(_watch(
+        challenger, clock, displacement=0.001, variants=VARIANTS,
+        window_seconds=300, window_start=WS,
+        slug=f"btc-updown-5m-{WS}"))
+    assert result["variants"][WINFIT5]["outcome"] == "fired"
+    assert WINFIT60 not in result["variants"]
+    assert challenger.summary(WINFIT5)["calls"] == 1
+    # winfit60 was never evaluated in this scope: no call, and not
+    # even a no_trigger row under its identity.
+    assert challenger.summary(WINFIT60)["calls"] == 0
+    assert challenger.summary(WINFIT60)["no_trigger_windows"] == 0
+    # The fire's evidence carries the full fitted constant set.
+    with challenger.store.connect() as conn:
+        row = conn.execute(
+            "SELECT evidence_json FROM rival_poly_trigger_calls "
+            "WHERE model=?", (WINFIT5,)).fetchone()
+    evidence = json.loads(row["evidence_json"])
+    assert evidence["variant"] == {
+        "min_elapsed_s": 40, "min_displacement": 0.00024,
+        "max_mid": 0.67, "min_remaining_s": 15, "windows": [300]}
+
+
+def test_watch_window_hour_scope_evaluates_winfit60_only(tmp_path):
+    _, challenger = _challenger(tmp_path)
+    clock = _Clock(WS + 500)
+    result = asyncio.run(_watch(
+        challenger, clock, displacement=0.0011, variants=VARIANTS,
+        window_seconds=3600, window_start=WS,
+        slug=f"btc-updown-1h-{WS}"))
+    assert result["variants"][WINFIT60]["outcome"] == "fired"
+    assert WINFIT5 not in result["variants"]
+    assert challenger.summary(WINFIT60)["calls"] == 1
+    assert challenger.summary(WINFIT5)["calls"] == 0
+    assert challenger.summary(WINFIT5)["no_trigger_windows"] == 0
 
 
 def test_ledger_identities_are_per_variant(tmp_path):
@@ -434,15 +556,20 @@ def test_watch_window_matrix_fires_each_variant_on_shared_polls(tmp_path):
     result = asyncio.run(_watch(
         challenger, clock, displacement=0.001, variants=VARIANTS))
     assert result["outcome"] == "fired"
-    for variant in VARIANTS:
+    # This is a 900s window: the S1b six are evaluated and fire; the
+    # window-fitted variants are not evaluated here at all.
+    for variant in VARIANTS[:6]:
         assert result["variants"][variant.model]["outcome"] == "fired"
         assert challenger.summary(variant.model)["calls"] == 1
+    for variant in VARIANTS[6:]:
+        assert variant.model not in result["variants"]
+        assert challenger.summary(variant.model)["calls"] == 0
     # A second watch of the same window is fully deduped per variant.
     clock2 = _Clock(WS + 200)
     result = asyncio.run(_watch(
         challenger, clock2, displacement=0.001, variants=VARIANTS))
     assert result["outcome"] == "already_fired"
-    for variant in VARIANTS:
+    for variant in VARIANTS[:6]:
         assert challenger.summary(variant.model)["calls"] == 1
 
 

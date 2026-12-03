@@ -12,8 +12,8 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 from parlay_bot.config import Settings
-from parlay_bot.discord_app.home import _performance_cycles
 from parlay_bot.perpetuals.advance_forecasts import read_advance_receipt
+from parlay_bot.perpetuals.cycle_heartbeats import _performance_cycles
 from parlay_bot.perpetuals.dashboard_forward_receipt import read_forward_calls
 from parlay_bot.perpetuals.family_quotes import SUPPORTED_QUOTE_SOURCES
 from parlay_bot.perpetuals.model_competition import RETIRED_SHADOW_FAMILIES

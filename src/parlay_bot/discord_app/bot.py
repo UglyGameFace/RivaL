@@ -3433,24 +3433,38 @@ class RivalDiscordClient(discord.Client):
         the book itself. Gamma can lag a window open, so retry briefly
         (the Desk watcher retries its market lookup the same way); a
         window whose market never appears is skipped, never invented.
+
+        The lookup asks the reader for THIS scope's market only. The
+        earlier shape ran the reader's full 12-market bulk scan
+        (``active()``) under a 16 s aggregate cap, once per scope loop
+        per window — twelve scans of twelve markets at every window
+        boundary. Measured 2026-12-03: from 2026-12-02T18:20Z every
+        scan hit the cap (``TimeoutError`` in the bot log, repeating)
+        and every scope skipped every window, while the same reader
+        answered a single lookup in ~0.1 s. ``market()`` is the very
+        call ``active()`` fans out to — same Gamma event read, same
+        book identity checks, same usability gate, its own 8 s
+        deadline — so the validation is unchanged; only the wasted
+        eleven lookups and the unmeetable aggregate cap are gone.
         """
         deadline = window_start + 120
+        opened = datetime.fromtimestamp(window_start, UTC)
         while int(time.time()) <= deadline:
             try:
-                notices = await asyncio.wait_for(
-                    self.auto_hunt.polymarket.active(), timeout=16,
-                )
+                notice = await self.auto_hunt.polymarket.market(
+                    asset, horizon, opened=opened)
             except Exception as exc:  # noqa: BLE001 - isolate the PM source
                 _LOG.info("Trigger challenger: PM listing unavailable "
                           "error=%s", type(exc).__name__)
-                notices = []
-            for notice in notices:
-                if (notice.asset == asset and notice.horizon == horizon
-                        and int(notice.issued.timestamp()) == window_start
-                        and notice.condition_id and notice.up_token_id
-                        and notice.down_token_id
-                        and notice.up_token_id != notice.down_token_id):
-                    return notice
+                notice = None
+            if (notice is not None
+                    and notice.asset == asset
+                    and notice.horizon == horizon
+                    and int(notice.issued.timestamp()) == window_start
+                    and notice.condition_id and notice.up_token_id
+                    and notice.down_token_id
+                    and notice.up_token_id != notice.down_token_id):
+                return notice
             await asyncio.sleep(10)
         return None
 

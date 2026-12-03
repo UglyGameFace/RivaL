@@ -102,13 +102,25 @@ RECHECK_DRIFT = 0.10
 
 @dataclass(frozen=True)
 class TriggerVariant:
-    """One challenger identity in the S1b matrix: the base rule with
-    exactly one setting changed, carried as data."""
+    """One challenger identity in the matrix, carried as data.
+
+    The S1b variants are the base rule with exactly one setting
+    changed, evaluated in every scope. The window-fitted variants
+    (Dec 3 owner order) change the three rule settings together and
+    are scoped: ``windows`` names the window lengths (seconds) the
+    variant is evaluated in — empty means every window. A variant's
+    ``min_remaining_s`` defaults to the base rule's; only the
+    window-fitted variants carry their own."""
 
     model: str
     min_elapsed_s: int = MIN_ELAPSED_S
     min_displacement: float = TRIGGER_MIN_DISPLACEMENT
     max_mid: float = TRIGGER_MAX_MID
+    min_remaining_s: int = MIN_REMAINING_S
+    windows: tuple = ()
+
+    def applies_to(self, window_seconds: int) -> bool:
+        return not self.windows or window_seconds in self.windows
 
 
 BASE_VARIANT = TriggerVariant(MODEL)
@@ -121,11 +133,54 @@ VARIANTS = (
     TriggerVariant("polymarket-desk-trigger-disp08-v1",
                    min_displacement=0.0008),
     TriggerVariant("polymarket-desk-trigger-cap80-v1", max_mid=0.80),
+    # ---- Window-fitted variants (owner order 2026-12-03): the base
+    # constants are the 15-minute numbers, and the S1b matrix carried
+    # them unchanged onto the 5m and 60m windows. These two variants
+    # fit all three settings per window, from production measurements
+    # (full derivation in the slice report,
+    # rival-engine-rebuild-20261201/WINDOW-FIT-REPORT.md):
+    # * displacement floor — equal poll-moment selectivity: the
+    #   floor sits at the same point of each window's own
+    #   |displacement| distribution (recorded Polymarket
+    #   settlement-index ticks, 401,324 ticks 2026-11-20..12-03).
+    #   The base 0.05% sits at CDF 0.3014 of the 15m distribution;
+    #   that quantile is 0.024% at 5m and 0.106% at 60m (the rule
+    #   returns exactly 0.05% on its 15m anchor).
+    # * earliest fire / latest fire — the base constants are 13.3%
+    #   and 5.0% of the 900s window; the fractions are held constant
+    #   (40s/15s at 5m, 480s/180s at 60m).
+    # * entry cap — fitted so the variant's median entry mid matches
+    #   the 15m base's measured 0.65: the recorded 5m cap response
+    #   (cap 0.80 -> median mid 0.73; cap 0.90 -> 0.79) puts that at
+    #   0.67. At 60m the measured median is 0.58 at both recorded
+    #   caps — already cheaper than the anchor — so the cap stays
+    #   at the base 0.90.
+    # The 15m scopes need no fitted variant: the base rule IS the
+    # 15-minute fit (the floor rule reproduces 0.05% exactly there).
+    TriggerVariant("polymarket-desk-trigger-winfit5-v1",
+                   min_elapsed_s=40, min_displacement=0.00024,
+                   max_mid=0.67, min_remaining_s=15, windows=(300,)),
+    TriggerVariant("polymarket-desk-trigger-winfit60-v1",
+                   min_elapsed_s=480, min_displacement=0.00106,
+                   max_mid=0.90, min_remaining_s=180, windows=(3600,)),
 )
 VARIANTS_BY_MODEL = {variant.model: variant for variant in VARIANTS}
 
-# ---- S1b coverage: scopes are (asset, window); constants never vary
-# per scope. ----
+
+def _variant_evidence(variant):
+    """The variant's full constant set, recorded in call and
+    rejection evidence — the provenance a reader needs to know
+    exactly which rule produced the row."""
+    return {"min_elapsed_s": variant.min_elapsed_s,
+            "min_displacement": variant.min_displacement,
+            "max_mid": variant.max_mid,
+            "min_remaining_s": variant.min_remaining_s,
+            "windows": list(variant.windows)}
+
+# ---- Coverage: scopes are (asset, window). The S1b variants are
+# evaluated in every scope with the same constants; the
+# window-fitted variants are evaluated only in their fitted window.
+# ----
 ASSETS = ("BTC", "ETH", "SOL", "XRP")
 WINDOW_SCOPES = (300, 900, 3600)
 COINBASE_PAIRS = {"BTC": "BTC-USD", "ETH": "ETH-USD",
@@ -139,13 +194,13 @@ def evaluate_trigger(poll, variant=BASE_VARIANT):
     constants. Returns (True, 'TRIGGER') or (False, reason). Poll keys:
     elapsed_s, remaining_s, displacement (signed fraction), mid,
     book_age_s, ask_depth. The base variant reproduces the Desk rule
-    1:1; variants differ only in the three constants they carry."""
+    1:1; variants differ only in the constants they carry."""
     if poll["elapsed_s"] < variant.min_elapsed_s:
         return False, (f"too early: {poll['elapsed_s']}s < "
                        f"{variant.min_elapsed_s}s")
-    if poll["remaining_s"] < MIN_REMAINING_S:
+    if poll["remaining_s"] < variant.min_remaining_s:
         return False, (f"too late: {poll['remaining_s']}s remaining < "
-                       f"{MIN_REMAINING_S}s")
+                       f"{variant.min_remaining_s}s")
     if abs(poll["displacement"]) < variant.min_displacement:
         return False, (f"move too small: |displacement| "
                        f"{abs(poll['displacement']):.4%} < "
@@ -388,9 +443,7 @@ class PolymarketTriggerChallenger:
             "up_ask": up_ask, "down_ask": down_ask,
             "displacement": displacement, "reference_price": reference_price,
             "spot_price": spot_price, "trigger": trigger_meta,
-            "variant": {"min_elapsed_s": variant.min_elapsed_s,
-                        "min_displacement": variant.min_displacement,
-                        "max_mid": variant.max_mid},
+            "variant": _variant_evidence(variant),
             "rule_source": "trading-desk live_trigger.py/lane_engine.py "
                            "as read 2026-12-02",
         })
@@ -507,10 +560,12 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                        mono_fn=time.monotonic,
                        log=lambda message: None):
     """Supervise ONE window for one (asset, window) scope, evaluating
-    every variant on each shared poll — the S1b shared-poll design:
-    one spot/book read per poll serves all variants; each variant
-    fires at most once, under its own identity, and keeps its own
-    rejection record. ``fetch_spot()`` returns Coinbase candle rows;
+    every applicable variant on each shared poll — the S1b
+    shared-poll design: one spot/book read per poll serves all
+    variants; each variant fires at most once, under its own
+    identity, and keeps its own rejection record. Window-fitted
+    variants are applicable only in their fitted window (see
+    ``TriggerVariant.windows``). ``fetch_spot()`` returns Coinbase candle rows;
     ``fetch_book(token_id)`` returns (book dict, midpoint float);
     ``fetch_recheck(token_id)`` returns a fresh midpoint float.
     ``fire_observer`` (slice S2) is an optional async callback invoked
@@ -533,6 +588,13 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
         build_poll_from_feed,
     )
 
+    # Window-fitted variants are evaluated only in their fitted
+    # window; every other variant runs in every scope. The filter
+    # lives here so every writer of this watcher (the in-bot scope
+    # loops and the Virginia watcher package alike) scopes the
+    # matrix identically.
+    variants = tuple(variant for variant in variants
+                     if variant.applies_to(window_seconds))
     window_end = window_start + window_seconds
     states = {variant.model: {"variant": variant, "fired": False,
                               "already": False, "hits": 0}
@@ -600,9 +662,7 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                 "recheck_mid": recheck_mid,
                 "recheck_drift": (abs(recheck_mid - mid)
                                   if recheck_mid is not None else None),
-                "variant": {"min_elapsed_s": variant.min_elapsed_s,
-                            "min_displacement": variant.min_displacement,
-                            "max_mid": variant.max_mid},
+                "variant": _variant_evidence(variant),
                 "feed": label,
             }
             if skeptic_rejection is not None:
@@ -933,11 +993,7 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                               tally["max_abs_disp"] * 100.0,
                           "min_travelled_mid": tally["min_travelled_mid"],
                           "trigger_hits": 0,
-                          "variant": {
-                              "min_elapsed_s": state["variant"].min_elapsed_s,
-                              "min_displacement":
-                                  state["variant"].min_displacement,
-                              "max_mid": state["variant"].max_mid},
+                          "variant": _variant_evidence(state["variant"]),
                           "feed": feed_label,
                           **feed_stats},
             model=model)

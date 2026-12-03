@@ -377,3 +377,148 @@ def test_board_feed_runs_in_worker_environment():
         timeout=300, cwd=str(ROOT))
     assert result.returncode == 0, result.stderr[-3000:]
     assert "WORKER_ENV_SMOKE_OK" in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# Trigger challenger fold: the window-fit variants' per-scope records.
+# ---------------------------------------------------------------------------
+
+_OUTCOMES_DDL = """
+CREATE TABLE rival_polymarket_ai_outcomes (
+    slug TEXT PRIMARY KEY, condition_id TEXT NOT NULL,
+    direction TEXT NOT NULL, resolved_at TEXT NOT NULL,
+    observed_at TEXT NOT NULL, receipt_sha256 TEXT NOT NULL,
+    receipt_json TEXT NOT NULL)
+"""
+
+_TRIGGER_INSERT = (
+    "INSERT INTO rival_poly_trigger_calls (model,slug,condition_id,"
+    "asset,horizon,resolution_source,window_start,opens_at,expires_at,"
+    "issued_at,direction,entry_price,mid_price,up_ask,down_ask,"
+    "market_baseline,displacement,reference_price,spot_price,"
+    "evidence_sha256,evidence_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,"
+    "?,?,?,?,?,?,?,?,?)")
+
+
+def _trigger_row(model, slug, asset, horizon, direction, entry, issued,
+                 ):
+    opened = issued - timedelta(seconds=60)
+    return (model, slug, f"cond-{slug}", asset, horizon, "chainlink",
+            int(opened.timestamp()), opened.isoformat(),
+            (opened + timedelta(seconds=horizon * 60)).isoformat(),
+            issued.isoformat(), direction, entry, entry, entry, 1 - entry,
+            0.5, 0.001, 100.0, 100.1, "sha", "{}")
+
+
+@pytest.fixture
+def trigger_store(tmp_path):
+    from parlay_bot.perpetuals import polymarket_trigger
+
+    store = SQLiteHotStore(tmp_path / "board-feed-trigger.sqlite")
+    base = datetime(2026, 12, 3, 15, 0, tzinfo=UTC)
+    rows = [
+        _trigger_row("polymarket-desk-trigger-winfit5-v1", "w5-btc-win",
+                     "BTC", 5, "UP", 0.60, base),
+        _trigger_row("polymarket-desk-trigger-winfit5-v1", "w5-btc-loss",
+                     "BTC", 5, "DOWN", 0.55,
+                     base + timedelta(minutes=5)),
+        _trigger_row("polymarket-desk-trigger-winfit5-v1", "w5-btc-open",
+                     "BTC", 5, "UP", 0.50,
+                     base + timedelta(minutes=10)),
+        _trigger_row("polymarket-desk-trigger-winfit5-v1", "w5-eth-win",
+                     "ETH", 5, "UP", 0.40,
+                     base + timedelta(minutes=1)),
+        _trigger_row("polymarket-desk-trigger-winfit60-v1", "w60-sol-loss",
+                     "SOL", 60, "UP", 0.70, base),
+        _trigger_row("polymarket-desk-trigger-v1", "base-btc-win",
+                     "BTC", 5, "UP", 0.60, base),
+    ]
+    outcomes = [
+        ("w5-btc-win", "UP"), ("w5-btc-loss", "UP"),
+        ("w5-eth-win", "UP"), ("w60-sol-loss", "DOWN"),
+        ("base-btc-win", "UP"),
+    ]
+    with store.connect() as conn:
+        conn.execute(polymarket_trigger._CALLS_DDL)
+        conn.execute(_OUTCOMES_DDL)
+        for row in rows:
+            conn.execute(_TRIGGER_INSERT, row)
+        for slug, direction in outcomes:
+            conn.execute(
+                "INSERT INTO rival_polymarket_ai_outcomes VALUES"
+                " (?,?,?,?,?,?,?)",
+                (slug, f"cond-{slug}", direction,
+                 base.isoformat(), base.isoformat(), "sha", "{}"))
+    yield store
+    store.close()
+
+
+def _expected_net(asset, horizon, direction, entry, outcome, issued):
+    from parlay_bot.perpetuals.polymarket_learning import (
+        polymarket_fee,
+        polymarket_scheduled_fee_rate,
+    )
+
+    rate = polymarket_scheduled_fee_rate(
+        asset=asset, horizon=horizon, issued_at=issued)
+    won = outcome == direction
+    return (1.0 if won else 0.0) - entry - polymarket_fee(entry, rate)
+
+
+def test_trigger_challenger_block_per_scope(trigger_store):
+    base = datetime(2026, 12, 3, 15, 0, tzinfo=UTC)
+    block = board_feed._trigger_challenger_block(
+        trigger_store, model="polymarket-desk-trigger-winfit5-v1",
+        block_id="trigger_winfit5", title="t", horizon=5)
+    assert block["id"] == "trigger_winfit5"
+    assert block["kind"] == "trigger_challenger"
+    assert block["status"] == "recorded"
+    # The base variant's call never leaks into the winfit record.
+    assert block["observations"] == 4
+    assert block["calls"]["n"] == 3
+    assert block["calls"]["win_rate"] == pytest.approx(2 / 3)
+    btc = block["per_asset"]["BTC"]
+    assert btc["calls"] == 3 and btc["n"] == 2 and btc["wins"] == 1
+    net_btc = (
+        _expected_net("BTC", 5, "UP", 0.60, "UP", base)
+        + _expected_net("BTC", 5, "DOWN", 0.55, "UP",
+                        base + timedelta(minutes=5)))
+    # Published nets are rounded to 6dp (live_grading._round).
+    assert btc["net_sum"] == pytest.approx(net_btc, abs=2e-6)
+    assert btc["mean_net"] == pytest.approx(net_btc / 2, abs=2e-6)
+    eth = block["per_asset"]["ETH"]
+    assert eth["n"] == 1 and eth["wins"] == 1
+    assert eth["net_sum"] == pytest.approx(
+        _expected_net("ETH", 5, "UP", 0.40, "UP",
+                      base + timedelta(minutes=1)), abs=2e-6)
+    # Recent calls: newest first; the unsettled call stays open.
+    recent = block["recent_calls"]
+    assert [r["call_id"] for r in recent] == [
+        "w5-btc-open", "w5-btc-loss", "w5-eth-win", "w5-btc-win"]
+    assert recent[0]["status"] == "open"
+    assert recent[0]["won"] is None and recent[0]["net_per_call"] is None
+    assert recent[1]["status"] == "graded" and recent[1]["won"] is False
+    assert recent[1]["net_per_call"] == pytest.approx(
+        _expected_net("BTC", 5, "DOWN", 0.55, "UP",
+                      base + timedelta(minutes=5)), abs=2e-6)
+
+
+def test_trigger_blocks_cover_both_window_fit_variants(trigger_store):
+    blocks = board_feed._trigger_blocks(trigger_store)
+    assert [b["id"] for b in blocks] == [
+        "trigger_winfit5", "trigger_winfit60"]
+    winfit60 = blocks[1]
+    assert winfit60["observations"] == 1
+    assert winfit60["per_asset"]["SOL"]["n"] == 1
+    assert winfit60["per_asset"]["SOL"]["wins"] == 0
+    assert "BTC" not in winfit60["per_asset"]
+
+
+def test_trigger_blocks_degrade_without_tables(tmp_path):
+    store = SQLiteHotStore(tmp_path / "board-feed-empty.sqlite")
+    try:
+        blocks = board_feed._trigger_blocks(store)
+    finally:
+        store.close()
+    assert [b["status"] for b in blocks] == [
+        "read_unavailable", "read_unavailable"]

@@ -972,6 +972,179 @@ def evaluate_convergence_stream(store, now: datetime) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Trigger challengers: the window-fit variants' own per-scope records.
+#
+# The Desk trigger challengers (S1b + the window-fit variants) record
+# into rival_poly_trigger_calls, a ledger no board surface read: the
+# variants existed only as database rows. This fold publishes the two
+# window-fit variants (owner order 2026-12-03: the fixed 5-minute
+# lanes go to the Desk page; winfit60 rides the same fold) as
+# live-grading blocks, one block per variant, per-scope aggregates
+# computed with the ledger's own grading math (TriggerLedger.summary:
+# outcome joined on (slug, condition_id), after-fee net per call from
+# the published fee schedule) -- grouped per scope here, never pooled
+# across scopes or variants. The base and S1b variants are NOT in
+# this fold: the receipt cleaner's test budget (8 blocks) is already
+# spoken for, and no surface asked for them.
+# ---------------------------------------------------------------------------
+
+_TRIGGER_BOARD_VARIANTS = (
+    ("polymarket-desk-trigger-winfit5-v1", "trigger_winfit5",
+     "Window-fit trigger — 5-minute scopes (inside RivaL)", 5),
+    ("polymarket-desk-trigger-winfit60-v1", "trigger_winfit60",
+     "Window-fit trigger — 60-minute scopes (inside RivaL)", 60),
+)
+_TRIGGER_RECENT_CALLS = 10
+
+
+def _trigger_net(row, outcome, fee_fns) -> float:
+    """One graded trigger call's after-fee net, TriggerLedger.summary's
+    exact per-row math."""
+    polymarket_fee, polymarket_scheduled_fee_rate = fee_fns
+    issued = datetime.fromisoformat(str(row["issued_at"]))
+    rate = polymarket_scheduled_fee_rate(
+        asset=row["asset"], horizon=int(row["horizon"]), issued_at=issued)
+    entry = float(row["entry_price"])
+    won = outcome == row["direction"]
+    return (1.0 if won else 0.0) - entry - polymarket_fee(entry, rate)
+
+
+def _trigger_challenger_block(store, *, model: str, block_id: str,
+                              title: str, horizon: int) -> dict:
+    """One window-fit variant's board block: per-scope graded count,
+    wins and after-fee net, plus its most recent calls.
+
+    Rows stream in (asset, horizon) order and fold into per-scope
+    counters only -- no call rows are retained beyond the bounded
+    recent-calls read.
+    """
+    from parlay_bot.perpetuals.polymarket_learning import (
+        polymarket_fee,
+        polymarket_scheduled_fee_rate,
+    )
+
+    fee_fns = (polymarket_fee, polymarket_scheduled_fee_rate)
+    scopes: dict[str, dict] = {}
+    totals = {"issued": 0, "graded": 0, "wins": 0, "net": 0.0}
+    recent: list[dict] = []
+    with store.connect() as conn:
+        for table in ("rival_poly_trigger_calls",
+                      "rival_polymarket_ai_outcomes"):
+            if not fair_value_evaluation._table_exists(store, conn, table):
+                raise LookupError(f"{table} missing")
+        for row in fair_value_evaluation._stream_rows(
+                conn,
+                "SELECT c.asset, c.horizon, c.direction, c.entry_price,"
+                " c.issued_at, o.direction AS outcome"
+                " FROM rival_poly_trigger_calls c"
+                " LEFT JOIN rival_polymarket_ai_outcomes o"
+                " ON o.slug=c.slug AND o.condition_id=c.condition_id"
+                " WHERE c.model=? ORDER BY c.asset, c.horizon",
+                (model,)):
+            agg = scopes.setdefault(str(row["asset"]), {
+                "issued": 0, "graded": 0, "wins": 0, "net": 0.0})
+            agg["issued"] += 1
+            totals["issued"] += 1
+            outcome = row["outcome"]
+            if outcome not in ("UP", "DOWN"):
+                continue
+            net = _trigger_net(row, outcome, fee_fns)
+            agg["graded"] += 1
+            agg["wins"] += int(outcome == row["direction"])
+            agg["net"] += net
+            totals["graded"] += 1
+            totals["wins"] += int(outcome == row["direction"])
+            totals["net"] += net
+        for row in conn.execute(
+                "SELECT c.slug, c.asset, c.direction, c.entry_price,"
+                " c.reference_price, c.opens_at, c.expires_at,"
+                " c.issued_at, c.horizon, o.direction AS outcome"
+                " FROM rival_poly_trigger_calls c"
+                " LEFT JOIN rival_polymarket_ai_outcomes o"
+                " ON o.slug=c.slug AND o.condition_id=c.condition_id"
+                " WHERE c.model=? ORDER BY c.issued_at DESC LIMIT ?",
+                (model, _TRIGGER_RECENT_CALLS)).fetchall():
+            outcome = row["outcome"]
+            graded = outcome in ("UP", "DOWN")
+            recent.append({
+                "call_id": str(row["slug"]),
+                "asset": str(row["asset"]),
+                "venue": "polymarket",
+                "window_open": row["opens_at"],
+                "window_close": row["expires_at"],
+                "call_at": row["issued_at"],
+                "direction": str(row["direction"]).lower(),
+                "entry_price": float(row["entry_price"]),
+                "target_line": (float(row["reference_price"])
+                                if row["reference_price"] is not None
+                                else None),
+                "status": "graded" if graded else "open",
+                "outcome": outcome.lower() if graded else None,
+                "won": (outcome == row["direction"]) if graded else None,
+                "net_per_call": (
+                    live_grading._round(_trigger_net(row, outcome, fee_fns))
+                    if graded else None),
+            })
+    per_asset = {}
+    for asset in sorted(scopes):
+        agg = scopes[asset]
+        mean = agg["net"] / agg["graded"] if agg["graded"] else None
+        per_asset[asset] = {
+            "n": agg["graded"],
+            "calls": agg["issued"],
+            "wins": agg["wins"],
+            "mean_net": live_grading._round(mean),
+            "call_mean_net": live_grading._round(mean),
+            "net_sum": live_grading._round(agg["net"]),
+        }
+    mean_total = totals["net"] / totals["graded"] if totals["graded"] else None
+    return {
+        "id": block_id,
+        "title": title,
+        "kind": "trigger_challenger",
+        "venue": "polymarket",
+        "status": "recorded" if totals["issued"] else "no_records",
+        "calls": {
+            "n": totals["graded"],
+            "mean_net": live_grading._round(mean_total),
+            "win_rate": (live_grading._round(
+                totals["wins"] / totals["graded"])
+                if totals["graded"] else None),
+        },
+        "observations": totals["issued"],
+        "per_asset": per_asset,
+        "recent_calls": recent,
+        "note": (
+            f"Per-scope record of {model} — the window-fit Desk-trigger "
+            f"variant running inside RivaL on {horizon}-minute scopes "
+            "(shadow challenger; it issues no live calls). Per scope: "
+            "n = graded calls, calls = issued, wins, net_sum and "
+            "mean_net are after-fee per-call nets in dollars per share, "
+            "graded with the trigger ledger's own math. The variant's "
+            "own record only — never pooled across scopes, variants, "
+            "or with the Desk lanes."),
+    }
+
+
+def _trigger_blocks(store) -> list[dict]:
+    """The window-fit variants' blocks; each fails independently to
+    read_unavailable, exactly as the other blocks in this section."""
+    blocks = []
+    for model, block_id, title, horizon in _TRIGGER_BOARD_VARIANTS:
+        try:
+            blocks.append(_trigger_challenger_block(
+                store, model=model, block_id=block_id, title=title,
+                horizon=horizon))
+        except Exception:  # noqa: BLE001
+            _LOG.exception(
+                "board feed: trigger challenger block unavailable: %s",
+                block_id)
+            blocks.append({"id": block_id, "kind": "trigger_challenger",
+                           "status": "read_unavailable"})
+    return blocks
+
+
+# ---------------------------------------------------------------------------
 # Section assembly: read_live_grading's shape over the streamed folds.
 # ---------------------------------------------------------------------------
 
@@ -1093,6 +1266,8 @@ def read_live_grading_lean(store, now: datetime | None = None) -> dict:
                  "fault. Wiring its counters in needs a publisher from "
                  "the N3 host."),
     })
+    out["tests"].extend(_trigger_blocks(store))
+    live_grading._release_memory()
     try:
         out["live_model"] = live_grading._live_model_block(store, clock)
     except Exception:  # noqa: BLE001

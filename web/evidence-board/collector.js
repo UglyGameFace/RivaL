@@ -214,7 +214,8 @@ function cleanLiveGrading(value){
     for(const k of Object.keys(p).slice(0,8)){
       const e=p[k];
       if(!e||typeof e!=='object')continue;
-      out[k]={n:cnt(e.n),calls:cnt(e.calls),delta_log_loss:num(e.delta_log_loss),
+      out[k]={n:cnt(e.n),calls:cnt(e.calls),wins:cnt(e.wins),
+        net_sum:num(e.net_sum),delta_log_loss:num(e.delta_log_loss),
         delta_brier:num(e.delta_brier),mean_net:num(e.mean_net),
         call_mean_net:num(e.call_mean_net)};
     }

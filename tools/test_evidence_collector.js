@@ -134,7 +134,7 @@ async function main(){
     second:0.000321,ci95:{lower:-0.004912,upper:-0.000011,days:6},passing_now:false}},
    calls:{n:100,mean_net:-0.022345,win_rate:0.5432},
    per_asset:{BTC:{delta_brier:-0.00283,delta_log_loss:0.000123,
-    mean_net:-0.022345,call_mean_net:-0.012345}},
+    mean_net:-0.022345,call_mean_net:-0.012345,wins:37,net_sum:-2.234501}},
    day_block_interval:{lower:-0.02,upper:0.01,days:6}}],
   live_model:{baseline_kind:'smoothed_historical_up_rate',
    last_7d:{settled:500,unique_target_windows:59,delta_log_loss:-0.000123,
@@ -154,6 +154,10 @@ async function main(){
  assert.equal(grading.tests[0].calls.mean_net,-0.022345);
  assert.equal(grading.tests[0].per_asset.BTC.delta_log_loss,0.000123);
  assert.equal(grading.tests[0].per_asset.BTC.mean_net,-0.022345);
+ // Per-scope win counts and net sums (the trigger-challenger fold's
+ // fields) survive the same cleaning, additive over the older shape.
+ assert.equal(grading.tests[0].per_asset.BTC.wins,37);
+ assert.equal(grading.tests[0].per_asset.BTC.net_sum,-2.234501);
  assert.equal(grading.tests[0].day_block_interval.lower,-0.02);
  assert.equal(grading.live_model.last_7d.accuracy,0.5034);
  assert.equal(grading.live_model.last_7d.baseline_accuracy,0.5123);

@@ -244,16 +244,38 @@ class PolyBoltTWAP:
 
     def reference(self, notice, *, now: datetime | None = None) -> OracleReference | None:
         """Time-aligned original-price input only when 60s data is substantial."""
+        return self._reference_outcome(notice, now=now)[0]
+
+    def reference_diagnostic(
+        self, notice, *, now: datetime | None = None,
+    ) -> tuple[OracleReference | None, str | None]:
+        """``reference()`` plus the specific bar that rejected the read.
+
+        Returns ``(reference, None)`` on success and ``(None, reason)``
+        on failure, where reason names the exact condition that failed
+        (``stream_not_ready``, ``notice_scope``, ``notice_incomplete``,
+        ``rules_mismatch``, ``too_few_ticks``, ``tick_stale``,
+        ``tick_ahead``, ``quote_misaligned``, ``span_insufficient``,
+        ``window_remaining``, ``volatility_invalid``,
+        ``clock_unaware``). The bars themselves are unchanged — the
+        8-second freshness bar and the 20-second quote-alignment bar
+        included — this only makes a bare ``None`` say which bar it
+        hit, so a failed read is measured instead of guessed at."""
+        return self._reference_outcome(notice, now=now)
+
+    def _reference_outcome(
+        self, notice, *, now: datetime | None = None,
+    ) -> tuple[OracleReference | None, str | None]:
         current = now or datetime.now(UTC)
         if current.utcoffset() is None:
-            return None
+            return None, "clock_unaware"
         current = current.astimezone(UTC)
         if not self._authenticated or not self._subscribed:
-            return None
+            return None, "stream_not_ready"
         if notice.asset not in ASSETS or notice.horizon not in (5, 15, 60):
-            return None
+            return None, "notice_scope"
         if not notice.price_to_beat or not notice.resolution_source:
-            return None
+            return None, "notice_incomplete"
         source = notice.resolution_source.lower()
         rules = (notice.rules or "").lower()
         if (
@@ -261,12 +283,17 @@ class PolyBoltTWAP:
             or "twap" not in rules
             or re.search(r"60[ -]?(?:second|sec|s)", rules) is None
         ):
-            return None
+            return None, "rules_mismatch"
         data = self._ticks[notice.asset]
-        if len(data) < 8 or not 0 <= (current-data[-1].observed_at).total_seconds() <= 8:
-            return None
+        if len(data) < 8:
+            return None, "too_few_ticks"
+        freshest_age = (current-data[-1].observed_at).total_seconds()
+        if freshest_age < 0:
+            return None, "tick_ahead"
+        if freshest_age > MAX_AGE.total_seconds():
+            return None, "tick_stale"
         if abs((notice.quote_at-data[-1].observed_at).total_seconds()) > 20:
-            return None
+            return None, "quote_misaligned"
         # Use non-overlapping 10-second steps in the observed source TWAP,
         # rather than pretending 1-second, overlapping TWAP ticks independent.
         sampled: list[TWAPTick] = []
@@ -276,7 +303,7 @@ class PolyBoltTWAP:
             if not sampled or (tick.observed_at-sampled[-1].observed_at).total_seconds() >= 10:
                 sampled.append(tick)
         if len(sampled) < 7 or sampled[-1].observed_at-sampled[0].observed_at < timedelta(seconds=60):
-            return None
+            return None, "span_insufficient"
         squared = [
             math.log(b.price/a.price)**2
             for a, b in itertools.pairwise(sampled)
@@ -287,12 +314,12 @@ class PolyBoltTWAP:
         )/len(squared)
         remaining_seconds = (notice.expires-current).total_seconds()
         if not 5 < remaining_seconds <= 3600:
-            return None
+            return None, "window_remaining"
         volatility_pct = 100 * math.sqrt(
             sum(squared)/len(squared) * remaining_seconds/mean_step
         )
         if not math.isfinite(volatility_pct) or not 0 < volatility_pct <= 20:
-            return None
+            return None, "volatility_invalid"
         latest = data[-1]
         return OracleReference(
             asset=notice.asset,
@@ -302,7 +329,7 @@ class PolyBoltTWAP:
             horizon_volatility_pct=volatility_pct,
             source_receipt_sha256=latest.receipt_sha256,
             method="chainlink-twap-60s",
-        )
+        ), None
 
     async def run(self) -> None:
         """Single authenticated stream with explicit reauth and bounded backoff."""

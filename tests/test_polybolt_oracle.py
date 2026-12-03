@@ -212,3 +212,89 @@ async def test_worker_marks_itself_terminal_when_login_is_rejected(monkeypatch):
     await feed.run()  # returns: retrying the same credentials cannot help
     assert feed.auth_rejected is True
     assert feed.status()["last_error"] == "PolyBolt authentication rejected"
+
+
+def _live_feed(now, snap=None):
+    feed = stream()
+    feed.accept({"op": "authed"}, received_at=now)
+    feed.accept({"op": "subscribed", "channel": CHANNEL}, received_at=now)
+    feed.accept(snapshot(now) if snap is None else snap, received_at=now)
+    return feed
+
+
+def _custom_snapshot(now, offsets, *, step_price=3):
+    points = [{
+        "timestamp": int((now - timedelta(seconds=off)).timestamp() * 1000),
+        "full_accuracy_value": str(65000 + i * step_price),
+    } for i, off in enumerate(offsets)]
+    return {
+        "v": 1, "channel": CHANNEL, "seq": 1, "snapshot": True,
+        "payload": {"symbol": "btcusd", "source": "chainlink",
+                    "data": points},
+    }
+
+
+def test_reference_diagnostic_names_every_rejection_bar():
+    now = datetime(2026, 10, 30, 12, 2, 30, tzinfo=UTC)
+    market = validated_market(now)
+
+    # Success: the diagnostic agrees with reference() and names no bar.
+    feed = _live_feed(now)
+    reference, reason = feed.reference_diagnostic(market, now=now)
+    assert reason is None and reference is not None
+    assert reference == feed.reference(market, now=now)
+
+    # Stream never authenticated/subscribed.
+    assert stream().reference_diagnostic(market, now=now) == \
+        (None, "stream_not_ready")
+    # Naive diagnostic clock.
+    assert feed.reference_diagnostic(
+        market, now=datetime(2026, 10, 30, 12, 2, 30)) == \
+        (None, "clock_unaware")
+    # Notice outside the supported scopes.
+    assert feed.reference_diagnostic(
+        replace(market, horizon=7), now=now) == (None, "notice_scope")
+    # Notice missing the fields a reference is built from.
+    assert feed.reference_diagnostic(
+        replace(market, price_to_beat=None), now=now) == \
+        (None, "notice_incomplete")
+    # Market not settled by the Chainlink TWAP-60s source.
+    assert feed.reference_diagnostic(
+        replace(market, resolution_source="https://www.binance.com"),
+        now=now) == (None, "rules_mismatch")
+    # Freshest tick older than the 8-second freshness bar.
+    assert feed.reference_diagnostic(
+        market, now=now + timedelta(seconds=9)) == (None, "tick_stale")
+    # Freshest tick stamped ahead of the local clock.
+    assert feed.reference_diagnostic(
+        market, now=now - timedelta(seconds=5)) == (None, "tick_ahead")
+    # Fire quote too far from the freshest tick (20-second bar).
+    assert feed.reference_diagnostic(
+        replace(market, quote_at=now - timedelta(seconds=60)),
+        now=now) == (None, "quote_misaligned")
+    # Window nearly over: the remaining-life bar.
+    assert feed.reference_diagnostic(
+        replace(market, expires=now + timedelta(seconds=3)),
+        now=now) == (None, "window_remaining")
+
+
+def test_reference_diagnostic_tick_count_span_and_volatility_bars():
+    now = datetime(2026, 10, 30, 12, 2, 30, tzinfo=UTC)
+    market = validated_market(now)
+
+    # Only three ticks buffered: the count bar fires before freshness.
+    few = _custom_snapshot(now, [112, 102, 92])
+    assert _live_feed(now, few).reference_diagnostic(market, now=now) == \
+        (None, "too_few_ticks")
+
+    # Twelve ticks one second apart: sampled 10-second steps span
+    # under 60 seconds, so the span bar fires.
+    dense = _custom_snapshot(now, list(range(11, -1, -1)))
+    assert _live_feed(now, dense).reference_diagnostic(market, now=now) == \
+        (None, "span_insufficient")
+
+    # A flat price series yields zero volatility: the validity bar.
+    flat = _custom_snapshot(
+        now, [112 - n * 10 for n in range(12)], step_price=0)
+    assert _live_feed(now, flat).reference_diagnostic(market, now=now) == \
+        (None, "volatility_invalid")

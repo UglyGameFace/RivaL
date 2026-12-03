@@ -131,7 +131,9 @@ def test_decide_semantics():
 def test_compose_writes_exactly_one_row_chained_to_the_read(tmp_path):
     store, challenger, engine = _store(tmp_path)
     slug = _call(challenger)
-    _read(store, slug=slug)
+    # Probability 0.90 against the 0.77 entry clears the zero-edge
+    # skip bar, so this agreement stands as an agree.
+    _read(store, slug=slug, probability=0.90)
     assert engine.compose_for_slug(slug) == "agree"
     rows = _decisions(store)
     assert len(rows) == 1
@@ -140,7 +142,7 @@ def test_compose_writes_exactly_one_row_chained_to_the_read(tmp_path):
     assert row["trigger_model"] == BASE_MODEL
     assert row["decision"] == "agree"
     assert row["entry_price"] == pytest.approx(0.77)
-    assert row["probability_up"] == pytest.approx(0.62)
+    assert row["probability_up"] == pytest.approx(0.90)
     assert row["learner_state"] == "ok"
     # Exactly-once: composing again is a no-op.
     assert engine.compose_for_slug(slug) is None
@@ -186,7 +188,7 @@ def test_cold_opposition_is_cold_not_veto(tmp_path):
 def test_compose_pending_replays_the_backlog_once(tmp_path):
     store, challenger, engine = _store(tmp_path)
     slug_a = _call(challenger, slug=_slug("BTC", 900))
-    _read(store, slug=slug_a)
+    _read(store, slug=slug_a, probability=0.90)
     slug_b = _call(challenger, slug=_slug("ETH", 900), asset="ETH")
     _read(store, slug=slug_b, state="ok", learner_direction="DOWN",
           trigger_direction="UP")
@@ -194,7 +196,7 @@ def test_compose_pending_replays_the_backlog_once(tmp_path):
     _read(store, slug=slug_c, state="missing_features",
           learner_direction=None, probability=None)
     counts = engine.compose_pending()
-    assert counts == {"agree": 1, "veto": 1, "cold": 0,
+    assert counts == {"agree": 1, "veto": 1, "skip": 0, "cold": 0,
                       "unavailable": 1, "composed": 3}
     assert engine.compose_pending()["composed"] == 0
     coverage = engine.coverage()
@@ -206,7 +208,7 @@ def test_compose_pending_replays_the_backlog_once(tmp_path):
 def test_grading_agrees_grade_vetoes_are_evidence_only(tmp_path):
     store, challenger, engine = _store(tmp_path)
     slug_a = _call(challenger, slug=_slug("BTC", 900), entry=0.77)
-    _read(store, slug=slug_a, learner_direction="UP", probability=0.62)
+    _read(store, slug=slug_a, learner_direction="UP", probability=0.90)
     slug_b = _call(challenger, slug=_slug("ETH", 900), asset="ETH",
                    entry=0.60)
     _read(store, slug=slug_b, learner_direction="DOWN",
@@ -238,3 +240,99 @@ def test_flags_default_to_shadow_only():
     fields = Settings.model_fields
     assert fields["rival_composed_engine_enabled"].default is False
     assert fields["rival_composed_engine_callmaker"].default is False
+
+
+def test_decide_skip_semantics():
+    # An agreement priced as a loser by the learner's own probability
+    # is a skip; at the zero-edge boundary it is still a skip.
+    assert decide(learner_state="ok", learner_direction="UP",
+                  trigger_direction="UP", edge=-0.01) == "skip"
+    assert decide(learner_state="ok", learner_direction="UP",
+                  trigger_direction="UP", edge=0.0) == "skip"
+    assert decide(learner_state="ok", learner_direction="UP",
+                  trigger_direction="UP", edge=0.01) == "agree"
+    # An unpriceable agreement is never a fabricated skip.
+    assert decide(learner_state="ok", learner_direction="UP",
+                  trigger_direction="UP", edge=None) == "agree"
+    # The skip judges agreements only: opposition stays a veto at any
+    # edge, and a cold read stays cold.
+    assert decide(learner_state="ok", learner_direction="DOWN",
+                  trigger_direction="UP", edge=-1.0) == "veto"
+    assert decide(learner_state="cold", learner_direction="UP",
+                  trigger_direction="UP", edge=-1.0) == "cold"
+
+
+def test_agreement_edge_uses_the_scheduled_fee():
+    from parlay_bot.perpetuals.polymarket_composed import agreement_edge
+
+    rate = polymarket_scheduled_fee_rate(
+        asset="BTC", horizon=15, issued_at=ISSUED)
+    edge, fee = agreement_edge(
+        probability_up=0.62, direction="UP", entry_price=0.77,
+        asset="BTC", horizon=15, issued_at=ISSUED)
+    assert fee == pytest.approx(polymarket_fee(0.77, rate))
+    assert edge == pytest.approx(0.62 - 0.77 - fee)
+    # The DOWN side prices off 1 - probability_up.
+    edge_down, _ = agreement_edge(
+        probability_up=0.30, direction="DOWN", entry_price=0.60,
+        asset="BTC", horizon=15, issued_at=ISSUED)
+    assert edge_down == pytest.approx(
+        0.70 - 0.60 - polymarket_fee(0.60, rate))
+    # Unpriceable inputs yield no edge, never an invented one.
+    assert agreement_edge(
+        probability_up=None, direction="UP", entry_price=0.77,
+        asset="BTC", horizon=15, issued_at=ISSUED) == (None, None)
+    assert agreement_edge(
+        probability_up=0.62, direction="UP", entry_price=None,
+        asset="BTC", horizon=15, issued_at=ISSUED) == (None, None)
+
+
+def test_skip_is_recorded_and_graded_per_scope(tmp_path):
+    import json as _json
+
+    store, challenger, engine = _store(tmp_path)
+    # BTC 15m: the learner agrees at 0.62 against a 0.77 entry — a
+    # negative-edge agreement, recorded as a skip.
+    slug_a = _call(challenger, slug=_slug("BTC", 900), entry=0.77)
+    _read(store, slug=slug_a, learner_direction="UP", probability=0.62)
+    # ETH 15m: agreement at 0.90 against a 0.60 entry — kept.
+    slug_b = _call(challenger, slug=_slug("ETH", 900), asset="ETH",
+                   entry=0.60)
+    _read(store, slug=slug_b, learner_direction="UP", probability=0.90,
+          asset="ETH")
+    assert engine.compose_for_slug(slug_a) == "skip"
+    assert engine.compose_for_slug(slug_b) == "agree"
+    rows = {row["slug"]: row for row in _decisions(store)}
+    evidence = _json.loads(rows[slug_a]["evidence_json"])
+    rate_a = polymarket_scheduled_fee_rate(
+        asset="BTC", horizon=15, issued_at=ISSUED)
+    expected_edge = 0.62 - 0.77 - polymarket_fee(0.77, rate_a)
+    assert evidence["skip_edge"] == pytest.approx(expected_edge)
+    assert evidence["skip_fee"] == pytest.approx(
+        polymarket_fee(0.77, rate_a))
+    assert evidence["skip_min_edge"] == 0.0
+    # Both windows resolve UP: the skip would have won, the kept
+    # agreement did win — the summary prices both, per scope.
+    _outcome(store, slug=slug_a, direction="UP")
+    _outcome(store, slug=slug_b, direction="UP")
+    summary = engine.summary()
+    assert summary["skips"] == 1 and summary["agrees"] == 1
+    assert summary["by_decision"]["skip"] == 1
+    assert summary["skipped_graded"] == 1
+    expected_skip_net = (1.0 - 0.77 - polymarket_fee(0.77, rate_a)) * 100
+    assert summary["skipped_would_be_after_fee_mean_net_cents"] == \
+        pytest.approx(expected_skip_net)
+    btc = summary["by_scope"]["BTC:15"]
+    eth = summary["by_scope"]["ETH:15"]
+    assert btc["by_decision"]["skip"] == 1
+    assert btc["skipped_graded"] == 1
+    assert btc["skipped_would_be_after_fee_mean_net_cents"] == \
+        pytest.approx(expected_skip_net)
+    assert btc["agreed_graded"] == 0
+    rate_b = polymarket_scheduled_fee_rate(
+        asset="ETH", horizon=15, issued_at=ISSUED)
+    expected_agree_net = (1.0 - 0.60 - polymarket_fee(0.60, rate_b)) * 100
+    assert eth["by_decision"]["agree"] == 1
+    assert eth["agreed_after_fee_mean_net_cents"] == \
+        pytest.approx(expected_agree_net)
+    assert eth["skipped_graded"] == 0

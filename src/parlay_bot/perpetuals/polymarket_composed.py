@@ -24,6 +24,22 @@ Reads in any other non-ok state (no_weights / missing_features /
 error) record ``unavailable`` decisions the same way. Only ``ok``
 reads produce agree/veto decisions.
 
+The skip decision (rectification build 2): an ``ok`` read that agrees
+with the proposal is still not automatically a call. The engine
+prices the agreement with the learner's own probability — edge =
+side probability − entry price − the venue's scheduled fee — and
+when that edge is at or below ``COMPOSED_SKIP_MIN_EDGE`` (the
+zero-edge baseline), the decision is recorded as ``skip`` instead of
+``agree``: a first-class row in this ledger, part of the denominator,
+carrying the probability, entry, fee, and edge in its evidence, and
+paper-graded against settlement exactly like a veto (what the call
+would have netted). A skip is a recorded decision, not a suppressed
+row; while the callmaker flag is False it suppresses nothing live.
+The skip judges only agreements — a disagreement is a veto at any
+edge, and an agreement whose edge cannot be computed (missing
+probability or entry) stays an ``agree`` with the absence visible in
+its evidence, never a fabricated skip.
+
 Shadow only: this module writes its own table, graded on
 ``rival_polymarket_ai_outcomes`` exactly like the trigger challenger
 (market price at issuance is the baseline; RivaL's scheduled fee), and
@@ -51,6 +67,7 @@ says why — never dressed up as a fire-moment judgment.
 from __future__ import annotations
 
 import hashlib
+import math
 import threading
 from datetime import UTC, datetime
 
@@ -66,22 +83,69 @@ from parlay_bot.perpetuals.polymarket_trigger import MODEL as PROPOSER_MODEL
 from parlay_bot.perpetuals.polymarket_trigger import _table_columns
 
 MODEL = "polymarket-composed-engine-v1"
-DECISIONS = ("agree", "veto", "cold", "unavailable")
+DECISIONS = ("agree", "veto", "skip", "cold", "unavailable")
+
+# The skip threshold: an agreement whose after-fee edge (learner side
+# probability − entry − scheduled fee) is at or below this is
+# recorded as a skip, not an agree. Zero is the baseline rule — the
+# engine does not take calls its own model prices as losers. Any
+# value above zero is a selectivity decision for the owner, not for
+# this constant to smuggle in.
+COMPOSED_SKIP_MIN_EDGE = 0.0
 
 
 def decide(*, learner_state: str, learner_direction,
-           trigger_direction: str) -> str:
+           trigger_direction: str, edge: float | None = None) -> str:
     """The composition rule as a pure function of one S2 read.
 
     Only an ``ok`` read decides: same direction as the proposal is an
-    agreement, the opposite direction is a veto (never a flip). A
-    ``cold`` read is recorded as ``cold`` — no agreement, no veto.
-    Every other state is ``unavailable``."""
+    agreement, the opposite direction is a veto (never a flip). An
+    agreement whose after-fee ``edge`` is at or below
+    ``COMPOSED_SKIP_MIN_EDGE`` is a ``skip`` instead — the engine
+    declining a call its own model prices as a loser. ``edge=None``
+    (not computable from the recorded read/call) leaves the agreement
+    standing. A ``cold`` read is recorded as ``cold`` — no agreement,
+    no veto, no skip. Every other state is ``unavailable``."""
     if learner_state == "ok":
-        return "agree" if learner_direction == trigger_direction else "veto"
+        if learner_direction != trigger_direction:
+            return "veto"
+        if edge is not None and edge <= COMPOSED_SKIP_MIN_EDGE:
+            return "skip"
+        return "agree"
     if learner_state == "cold":
         return "cold"
     return "unavailable"
+
+
+def agreement_edge(*, probability_up, direction: str, entry_price,
+                   asset: str, horizon: int, issued_at) -> tuple:
+    """The after-fee edge of one would-be agreement, or (None, None).
+
+    Side probability is the learner's probability for the agreed
+    side; the fee is the venue's real scheduled taker fee for the
+    contract (``polymarket_learning``). Returns ``(edge, fee)``;
+    ``(None, None)`` when the inputs cannot price the agreement
+    (missing probability or entry, an unparseable issuance stamp) —
+    the caller then records the agreement unjudged rather than
+    inventing an edge."""
+    try:
+        if probability_up is None or entry_price is None:
+            return None, None
+        probability = float(probability_up)
+        entry = float(entry_price)
+        side_probability = probability if direction == "UP" \
+            else 1.0 - probability
+        issued = issued_at if isinstance(issued_at, datetime) \
+            else datetime.fromisoformat(str(issued_at))
+        rate = polymarket_scheduled_fee_rate(
+            asset=asset, horizon=int(horizon), issued_at=issued)
+        fee = polymarket_fee(entry, rate)
+        edge = side_probability - entry - fee
+    except (ValueError, TypeError, OverflowError):
+        return None, None
+    if not all(math.isfinite(x) for x in (edge, fee)):
+        return None, None
+    return edge, fee
 
 
 class PolymarketComposedEngine:
@@ -164,10 +228,22 @@ class PolymarketComposedEngine:
         exactly-once dedupe). The proposal of record is the trigger
         call row; the direction judge of record is the S2 read row;
         both evidence hashes are chained into the decision's own."""
+        # The skip rule judges agreements only: price the would-be
+        # agreement with the learner's own probability before the
+        # composition rule runs, and let decide() apply the threshold.
+        edge, fee = (None, None)
+        if (read["learner_state"] == "ok"
+                and read["learner_direction"] == call["direction"]):
+            edge, fee = agreement_edge(
+                probability_up=read["probability_up"],
+                direction=call["direction"],
+                entry_price=call["entry_price"],
+                asset=read["asset"], horizon=int(read["horizon"]),
+                issued_at=call["issued_at"])
         decision = decide(
             learner_state=read["learner_state"],
             learner_direction=read["learner_direction"],
-            trigger_direction=call["direction"])
+            trigger_direction=call["direction"], edge=edge)
         # Reads written before provenance existed are fire-moment
         # reads by construction (the observer was the only writer).
         try:
@@ -193,6 +269,9 @@ class PolymarketComposedEngine:
             "weights_sha256": read["weights_sha256"],
             "weights_updates": read["weights_updates"],
             "decision": decision,
+            "skip_edge": edge,
+            "skip_fee": fee,
+            "skip_min_edge": COMPOSED_SKIP_MIN_EDGE,
         })
         digest = hashlib.sha256(evidence.encode()).hexdigest()
         with self._lock, self.store.connect() as conn:
@@ -348,7 +427,13 @@ class PolymarketComposedEngine:
         payout − entry − RivaL's scheduled fee, baseline = the market
         price at issuance carried on the trigger call row. Vetoed
         candidates grade as evidence only (what the trigger alone
-        would have netted), never as engine calls."""
+        would have netted), never as engine calls. Skipped candidates
+        grade the same way — the would-be net of the agreement the
+        engine declined — so the skip rule accumulates its own proof
+        record next to the kept agreements it is compared against.
+        ``by_scope`` carries the same breakdown per (asset, horizon):
+        skipped count and would-be mean net beside the kept-agree
+        mean net, per scope, never pooled."""
         self.initialize()
         with self.store.connect() as conn:
             rows = conn.execute(
@@ -406,8 +491,47 @@ class PolymarketComposedEngine:
 
         agrees = [row for row in rows if row["decision"] == "agree"]
         vetoes = [row for row in rows if row["decision"] == "veto"]
+        skips = [row for row in rows if row["decision"] == "skip"]
         agreed_grade = grade(agrees)
         vetoed_grade = grade(vetoes)
+        skipped_grade = grade(skips)
+
+        def scope_block(selected):
+            """One scope's own record: its decisions and, side by
+            side, what its kept agreements netted and what its vetoes
+            and skips would have netted — per scope, never pooled
+            into a decision about any other scope."""
+            counts = {decision: 0 for decision in DECISIONS}
+            for row in selected:
+                counts[row["decision"]] = counts.get(row["decision"], 0) + 1
+            s_agreed = grade(
+                [r for r in selected if r["decision"] == "agree"])
+            s_vetoed = grade(
+                [r for r in selected if r["decision"] == "veto"])
+            s_skipped = grade(
+                [r for r in selected if r["decision"] == "skip"])
+            return {
+                "decisions": len(selected),
+                "by_decision": counts,
+                "agreed_graded": s_agreed["graded"],
+                "agreed_after_fee_mean_net_cents":
+                    s_agreed["after_fee_mean_net_cents"],
+                "vetoed_graded": s_vetoed["graded"],
+                "vetoed_would_be_after_fee_mean_net_cents":
+                    s_vetoed["after_fee_mean_net_cents"],
+                "skipped_graded": s_skipped["graded"],
+                "skipped_would_be_after_fee_mean_net_cents":
+                    s_skipped["after_fee_mean_net_cents"],
+            }
+
+        grouped: dict = {}
+        for row in rows:
+            grouped.setdefault(
+                (row["asset"], int(row["horizon"])), []).append(row)
+        by_scope = {
+            f"{asset}:{horizon}": scope_block(selected)
+            for (asset, horizon), selected in sorted(grouped.items())
+        }
         return {
             "model": MODEL,
             "proposer_model": PROPOSER_MODEL,
@@ -428,6 +552,12 @@ class PolymarketComposedEngine:
             "vetoed_graded": vetoed_grade["graded"],
             "vetoed_would_be_after_fee_mean_net_cents":
                 vetoed_grade["after_fee_mean_net_cents"],
+            "skips": len(skips),
+            "skipped_graded": skipped_grade["graded"],
+            "skipped_pending": skipped_grade["pending"],
+            "skipped_would_be_after_fee_mean_net_cents":
+                skipped_grade["after_fee_mean_net_cents"],
+            "by_scope": by_scope,
             "coverage": self.coverage(),
             "promoted": False,
             "callmaker": bool(callmaker),

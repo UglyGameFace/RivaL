@@ -92,6 +92,47 @@ ASOF_STATE_DETAIL = "no_recorded_fire_moment_inputs"
 # late fire-moment read always wins its own row.
 ASOF_GRACE_SECONDS = 180
 
+# Fire-moment capture retry (rectification build 1b). The single-shot
+# capture measured 2026-12-03 failed 66 of 88 reads, every one of
+# them ``notice_incomplete``: Gamma publishes a window's
+# price-to-beat minutes after the window opens (the reader's own
+# ``_event_price_to_beat`` documents the lag), so the notice fetched
+# at the fire instant usually lacks a field the reference requires.
+# The fix is a bounded retry of the whole capture — re-fetch the
+# fire's own market notice, re-run the reference diagnostic — inside
+# the window's remaining life, the same retry shape the learner's
+# study loop gets from its passes. No reference bar moves: every
+# attempt re-validates against the unchanged 8-second freshness and
+# 20-second alignment bars, and a capture that never completes is
+# recorded with its final reason and its attempt count, exactly as
+# the single shot was recorded before.
+TRANSIENT_REFERENCE_REASONS = frozenset({
+    # Gamma has not published the window's price-to-beat yet.
+    "notice_incomplete",
+    # Stream-timing bars a few seconds can cure: the next tick lands,
+    # the buffer refills after a gap clear, the quote re-aligns.
+    "tick_stale", "tick_ahead", "too_few_ticks", "span_insufficient",
+    "quote_misaligned",
+})
+REFERENCE_CAPTURE_INTERVAL_SECONDS = 10
+REFERENCE_CAPTURE_BUDGET_SECONDS = 240
+REFERENCE_CAPTURE_EXPIRY_MARGIN_SECONDS = 20
+
+
+def reference_failure_is_transient(*, notice_found: bool,
+                                   reason: str | None) -> bool:
+    """Whether one failed capture attempt is worth a bounded retry.
+
+    A missing notice (the listing scan did not return the fire's
+    market) and the transient reference bars above can clear within
+    the window's remaining life. Everything else — a down stream, a
+    market that is not a Chainlink-TWAP market, a window with no
+    life left, an invalid computed volatility — is final for this
+    fire and is recorded at once, not retried into a different label."""
+    if not notice_found:
+        return True
+    return reason in TRANSIENT_REFERENCE_REASONS
+
 
 def learner_read(store, *, asset: str, horizon: int,
                  resolution_source: str, features) -> dict:
@@ -248,7 +289,8 @@ class TriggerLearnerMeasurement:
             self._initialized = True
 
     def record_for_fire(self, *, fire: dict, notice=None,
-                        reference=None, reference_reason: str | None = None
+                        reference=None, reference_reason: str | None = None,
+                        reference_attempts: int | None = None
                         ) -> str:
         """Evaluate the learner for one trigger fire and store the read.
 
@@ -262,6 +304,10 @@ class TriggerLearnerMeasurement:
         it refines the recorded ``no_oracle_reference`` detail to
         ``no_oracle_reference:<reason>`` so the failure split is
         measured per condition instead of pooled under one label.
+        ``reference_attempts`` is how many capture attempts the caller
+        made before this record (the bounded-retry count); it is
+        carried in the evidence so a read's capture history is
+        auditable, never silently single-shot again.
         Returns the recorded learner state; never raises — a
         measurement failure is itself recorded (best effort) and
         reported as the state, because issuance must never depend on
@@ -310,6 +356,7 @@ class TriggerLearnerMeasurement:
             "state_detail": detail,
             "reference_reason": reference_reason if reference is None
             else None,
+            "reference_attempts": reference_attempts,
             "probability_up": read["probability_up"],
             "learner_direction": read["direction"],
             "weights_sha256": read["weights_sha256"],

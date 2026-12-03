@@ -3619,26 +3619,82 @@ class RivalDiscordClient(discord.Client):
         is stored even when the learner cannot be evaluated, with the
         state saying why. Issuance is never touched here."""
         try:
-            try:
-                notices = await asyncio.wait_for(
-                    self.auto_hunt.polymarket.active(), timeout=16,
-                )
-            except Exception:  # noqa: BLE001 - recorded as missing inputs
-                notices = []
-            notice = next(
-                (n for n in notices if n.slug == fire["slug"]), None)
+            from parlay_bot.perpetuals.polymarket_trigger_measurement import (
+                REFERENCE_CAPTURE_BUDGET_SECONDS,
+                REFERENCE_CAPTURE_EXPIRY_MARGIN_SECONDS,
+                REFERENCE_CAPTURE_INTERVAL_SECONDS,
+                reference_failure_is_transient,
+            )
+            # Bounded capture retry (rectification build 1b): the
+            # single-shot capture measured 66 of 88 reads failing on
+            # ``notice_incomplete`` — Gamma publishes a window's
+            # price-to-beat minutes after it opens, so the notice
+            # fetched at the fire instant usually lacks a field the
+            # reference requires. Attempt 1 is the historical single
+            # shot (bulk scan + one diagnostic); retries re-fetch the
+            # fire's OWN market with a single-market read and re-run
+            # the diagnostic, inside the window's remaining life.
+            # Every attempt re-validates against the unchanged
+            # reference bars; a capture that never completes records
+            # its final reason and its attempt count.
+            attempts = 0
+            notice = None
             reference = None
             reference_reason = None
-            if notice is not None and self.settings.rival_polybolt_enabled:
-                try:
-                    reference, reference_reason = (
-                        self.polybolt.reference_diagnostic(notice))
-                except Exception:  # noqa: BLE001 - recorded as missing
-                    reference, reference_reason = None, None
+            capture_started = time.monotonic()
+            while True:
+                attempts += 1
+                if attempts == 1:
+                    try:
+                        notices = await asyncio.wait_for(
+                            self.auto_hunt.polymarket.active(), timeout=16,
+                        )
+                    except Exception:  # noqa: BLE001 - missing inputs
+                        notices = []
+                    notice = next(
+                        (n for n in notices if n.slug == fire["slug"]),
+                        None)
+                else:
+                    try:
+                        fresh = await asyncio.wait_for(
+                            self.auto_hunt.polymarket.market(
+                                fire["asset"], int(fire["horizon"]),
+                                opened=fire["issued_at"]),
+                            timeout=16)
+                    except Exception:  # noqa: BLE001 - keep prior notice
+                        fresh = None
+                    if fresh is not None:
+                        if fresh.slug != fire["slug"]:
+                            break  # not this fire's market; stop
+                        notice = fresh
+                reference = None
+                reference_reason = None
+                if (notice is not None
+                        and self.settings.rival_polybolt_enabled):
+                    try:
+                        reference, reference_reason = (
+                            self.polybolt.reference_diagnostic(notice))
+                    except Exception:  # noqa: BLE001 - recorded as missing
+                        reference, reference_reason = None, None
+                if reference is not None:
+                    break
+                if not reference_failure_is_transient(
+                        notice_found=notice is not None,
+                        reason=reference_reason):
+                    break
+                if (time.monotonic() - capture_started
+                        >= REFERENCE_CAPTURE_BUDGET_SECONDS):
+                    break
+                if notice is not None and (
+                    notice.expires - datetime.now(UTC)
+                ).total_seconds() <= REFERENCE_CAPTURE_EXPIRY_MARGIN_SECONDS:
+                    break
+                await asyncio.sleep(REFERENCE_CAPTURE_INTERVAL_SECONDS)
             state = await asyncio.to_thread(
                 measurement.record_for_fire,
                 fire=fire, notice=notice, reference=reference,
-                reference_reason=reference_reason)
+                reference_reason=reference_reason,
+                reference_attempts=attempts)
             _LOG.info(
                 "RivaL trigger S2 measurement slug=%s variant=%s state=%s",
                 fire["slug"], fire["trigger_model"], state)

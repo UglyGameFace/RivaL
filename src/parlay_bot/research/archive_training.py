@@ -1223,6 +1223,7 @@ def _restore_perp_contexts(args) -> tuple[list | None, dict | None]:
         from parlay_bot.research.perp_context_export import (
             merge_context_rows,
             restore_context_backfill,
+            restore_context_backfill_hyperliquid,
             restore_contexts,
         )
         from parlay_bot.research.publish import _drive
@@ -1233,29 +1234,44 @@ def _restore_perp_contexts(args) -> tuple[list | None, dict | None]:
             drive = _drive(Settings())
             try:
                 live = await restore_contexts(drive, cache=cache)
-                try:
-                    backfill = await restore_context_backfill(
-                        drive, cache=cache)
-                except Exception as exc:  # noqa: BLE001 - backfill is additive only
-                    print(f"perp context backfill unavailable: "
-                          f"{type(exc).__name__}: {exc}")
-                    backfill = None
-                return live, backfill
+                segments = []
+                # Each landed backfill segment is additive only: a
+                # segment that fails to restore degrades to absent,
+                # never to a failed run.
+                for name, restore in (
+                        ("binance", restore_context_backfill),
+                        ("hyperliquid",
+                         restore_context_backfill_hyperliquid)):
+                    try:
+                        segment = await restore(drive, cache=cache)
+                    except Exception as exc:  # noqa: BLE001 - additive only
+                        print(f"perp context {name} backfill unavailable: "
+                              f"{type(exc).__name__}: {exc}")
+                        segment = None
+                    if segment is not None:
+                        segments.append((name, segment))
+                return live, segments
             finally:
                 await drive.aclose()
 
-        (rows, coverage), backfill = asyncio.run(_restore())
+        (rows, coverage), segments = asyncio.run(_restore())
         print(f"perp context export restored: {len(rows)} rows, "
               f"{coverage.get('days_restored')} day files "
               f"({coverage.get('first_day')}..{coverage.get('last_day')})")
-        if backfill is not None:
-            backfill_rows, backfill_coverage = backfill
+        if segments:
+            backfill_rows = [row for _, (seg_rows, _) in segments
+                             for row in seg_rows]
             # Live rows win on key conflict; backfilled rows keep their
             # provenance labels and stay out of the census readiness
             # verdict (census_section counts live rows only).
             rows = merge_context_rows(rows, backfill_rows)
             coverage = dict(coverage)
-            coverage["backfill"] = backfill_coverage
+            coverage["backfill"] = {
+                "backfill": True,
+                "rows": len(backfill_rows),
+                "segments": {name: seg_coverage
+                             for name, (_, seg_coverage) in segments},
+            }
             print(f"perp context backfill merged: {len(backfill_rows)} "
                   f"backfilled rows, {len(rows)} rows total")
         return rows, coverage

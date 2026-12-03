@@ -279,3 +279,45 @@ def test_record_for_fire_records_the_reference_failure_reason(tmp_path):
     import json as _json
     evidence = _json.loads(row["evidence_json"])
     assert evidence["reference_reason"] == "tick_stale"
+
+
+def test_reference_failure_transience_matches_the_measured_split():
+    from parlay_bot.perpetuals.polymarket_trigger_measurement import (
+        TRANSIENT_REFERENCE_REASONS,
+        reference_failure_is_transient,
+    )
+    # The bars a bounded in-window retry can cure.
+    for reason in ("notice_incomplete", "tick_stale", "tick_ahead",
+                   "too_few_ticks", "span_insufficient",
+                   "quote_misaligned"):
+        assert reason in TRANSIENT_REFERENCE_REASONS
+        assert reference_failure_is_transient(
+            notice_found=True, reason=reason)
+    # Final bars: recorded at once, never retried into another label.
+    for reason in ("stream_not_ready", "notice_scope", "rules_mismatch",
+                   "window_remaining", "volatility_invalid",
+                   "clock_unaware", None):
+        assert not reference_failure_is_transient(
+            notice_found=True, reason=reason)
+    # A notice the scan never returned can still arrive on a re-fetch.
+    assert reference_failure_is_transient(notice_found=False, reason=None)
+
+
+def test_record_for_fire_carries_reference_attempts_in_evidence(tmp_path):
+    import json as _json
+
+    store, _ = _store(tmp_path)
+    market, _ref = current_inputs(datetime.now(UTC))
+    measurement = TriggerLearnerMeasurement(store)
+    assert measurement.record_for_fire(
+        fire=_fire(market), notice=market,
+        reference_reason="notice_incomplete",
+        reference_attempts=7) == "missing_features"
+    with store.connect() as conn:
+        row = conn.execute(
+            "SELECT state_detail,evidence_json "
+            "FROM rival_poly_trigger_learner_reads").fetchone()
+    assert row["state_detail"] == "no_oracle_reference:notice_incomplete"
+    evidence = _json.loads(row["evidence_json"])
+    assert evidence["reference_attempts"] == 7
+    assert evidence["reference_reason"] == "notice_incomplete"

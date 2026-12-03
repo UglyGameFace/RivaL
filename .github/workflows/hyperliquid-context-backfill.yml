@@ -1,0 +1,77 @@
+name: Hyperliquid perp-context backfill (ironflow dataset + fundingHistory to Drive records family)
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/hyperliquid-context-backfill.yml"
+      - "src/parlay_bot/research/hyperliquid_context_backfill.py"
+      - "tests/test_hyperliquid_context_backfill.py"
+  workflow_dispatch:
+    inputs:
+      months:
+        description: "Comma-separated YYYY-MM list inside 2026-05..2026-07"
+        required: false
+        default: "2026-05,2026-06,2026-07"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rival-hyperliquid-context-backfill
+  cancel-in-progress: false
+
+jobs:
+  validate-contract:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: |
+          python -m pip install -e ".[dev,archive]"
+          ruff check src/parlay_bot/research/hyperliquid_context_backfill.py tests/test_hyperliquid_context_backfill.py
+          pytest -q tests/test_hyperliquid_context_backfill.py
+
+  backfill-to-drive:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      RIVAL_DRIVE_ROOT_FOLDER_ID: ${{ secrets.RIVAL_DRIVE_ROOT_FOLDER_ID }}
+      RIVAL_DRIVE_HISTORY_FOLDER_ID: ${{ secrets.RIVAL_DRIVE_HISTORY_FOLDER_ID }}
+      RIVAL_DRIVE_MANIFESTS_FOLDER_ID: ${{ secrets.RIVAL_DRIVE_MANIFESTS_FOLDER_ID }}
+      RIVAL_DRIVE_STAGING_FOLDER_ID: ${{ secrets.RIVAL_DRIVE_STAGING_FOLDER_ID }}
+      RIVAL_DRIVE_MODELS_FOLDER_ID: ${{ secrets.RIVAL_DRIVE_MODELS_FOLDER_ID }}
+      RIVAL_DRIVE_REPORTS_FOLDER_ID: ${{ secrets.RIVAL_DRIVE_REPORTS_FOLDER_ID }}
+      RIVAL_DRIVE_OAUTH_CLIENT_ID: ${{ secrets.RIVAL_DRIVE_OAUTH_CLIENT_ID }}
+      RIVAL_DRIVE_OAUTH_CLIENT_SECRET: ${{ secrets.RIVAL_DRIVE_OAUTH_CLIENT_SECRET }}
+      RIVAL_DRIVE_OAUTH_REFRESH_TOKEN: ${{ secrets.RIVAL_DRIVE_OAUTH_REFRESH_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -e ".[archive]"
+      - name: Convert dataset + fundingHistory and land per-day records files
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m parlay_bot.research.hyperliquid_context_backfill \
+            --months "${{ inputs.months }}" --time-budget-seconds 18000 \
+            | tee "$RUNNER_TEMP/backfill-summary.json"
+      - name: Read back landed day files through TrainingWarehouse (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m parlay_bot.research.hyperliquid_context_backfill --verify-only \
+            | tee "$RUNNER_TEMP/verify-summary.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hyperliquid-context-backfill-evidence
+          path: data/hyperliquid-context/hyperliquid-context-backfill-manifest.json
+          retention-days: 14
+          if-no-files-found: ignore

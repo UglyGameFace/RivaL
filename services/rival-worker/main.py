@@ -89,6 +89,17 @@ def promotion_shadow_mode() -> bool:
     return _env_flag("RIVAL_WORKER_PROMOTION_SHADOW")
 
 
+def learning_receipt_enabled() -> bool:
+    """The learning-cycle receipt feed is opt-in (default OFF): the
+    thread exists only when RIVAL_LEARNING_RECEIPT_ENABLED is
+    explicitly truthy. It computes the acceptance receipt in this
+    process and stores it for the receipt workflow's console reader,
+    so nothing execs the receipt into the bot container anymore."""
+    return os.environ.get(
+        "RIVAL_LEARNING_RECEIPT_ENABLED", "").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
 def board_feed_enabled() -> bool:
     """The evidence-board feed is opt-in (default OFF): the thread
     exists only when RIVAL_BOARD_FEED_ENABLED is explicitly truthy.
@@ -154,6 +165,16 @@ def main() -> None:
         threads.append(threading.Thread(
             target=_supervise, name="rival-worker-board-feed",
             args=("board-feed", board_feed_run_forever, store),
+            kwargs={"shadow": False}, daemon=True))
+    if learning_receipt_enabled():
+        from parlay_bot.perpetuals.learning_receipt_feed import (
+            run_forever as learning_receipt_run_forever,
+        )
+
+        _LOG.info("learning receipt thread enabled")
+        threads.append(threading.Thread(
+            target=_supervise, name="rival-worker-learning-receipt",
+            args=("learning-receipt", learning_receipt_run_forever, store),
             kwargs={"shadow": False}, daemon=True))
     for thread in threads:
         thread.start()

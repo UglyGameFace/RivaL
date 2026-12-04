@@ -35,6 +35,7 @@ KIND_FORWARD_SUMMARY = "forward_summary"
 KIND_FORWARD_CALIBRATION = "forward_calibration"
 KIND_ACTIVE_LEARNING = "active_learning"
 KIND_POLYMARKET_SUMMARY = "polymarket_summary"
+KIND_LEARNING_CYCLE_RECEIPT = "learning_cycle_receipt"
 
 SHADOW_PREFIX = "shadow:"
 FRESHNESS_SECONDS = 900

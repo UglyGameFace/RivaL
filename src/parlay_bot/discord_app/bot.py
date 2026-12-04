@@ -3578,7 +3578,7 @@ class RivalDiscordClient(discord.Client):
                         "RivaL composed engine sweep composed=%s "
                         "by_decision=%s", counts["composed"],
                         {key: counts[key] for key in
-                         ("agree", "veto", "cold", "unavailable")})
+                         ("agree", "veto", "skip", "cold", "unavailable")})
             except Exception:  # noqa: BLE001 - shadow only, never fatal
                 _LOG.exception("RivaL composed engine sweep failed")
             await asyncio.sleep(120)

@@ -13,7 +13,12 @@ from types import SimpleNamespace
 
 from parlay_bot.config import Settings
 from parlay_bot.perpetuals.advance_forecasts import read_advance_receipt
-from parlay_bot.perpetuals.cycle_heartbeats import _performance_cycles
+from parlay_bot.perpetuals.cycle_heartbeats import (
+    _performance_cycles,
+)
+from parlay_bot.perpetuals.cycle_heartbeats import (
+    cycle_status as _status,
+)
 from parlay_bot.perpetuals.dashboard_forward_receipt import read_forward_calls
 from parlay_bot.perpetuals.family_quotes import SUPPORTED_QUOTE_SOURCES
 from parlay_bot.perpetuals.model_competition import RETIRED_SHADOW_FAMILIES
@@ -42,26 +47,6 @@ def _iso_or_none(value: object) -> str | None:
     except ValueError:
         return None
     return stamp.astimezone(UTC).isoformat() if stamp.utcoffset() is not None else None
-
-
-def _status(value, now: datetime) -> dict:
-    if value is None:
-        return {"status": "not_recorded"}
-    if value.get("status") != "recorded":
-        return {"status": "read_unavailable"}
-    age = int((now - value["checked_at"].astimezone(UTC)).total_seconds())
-    result = {
-        "status": "fresh" if 0 <= age <= 1200 else "stale_or_clock_invalid",
-        "age_seconds": age,
-        "issued": value["issued"],
-    }
-    if "math_ok" in value:
-        result["math_ok"] = value["math_ok"]
-        result["model_review_ok"] = value["model_review_ok"]
-        result["settled"] = value["settled"]
-    else:
-        result["expired"] = value["expired"]
-    return result
 
 
 def _reference_venue_coverage(store, best: dict, now: datetime) -> dict:

@@ -7,27 +7,32 @@ exec'd ``learning_health_receipt.main()`` into the BOT container
 through the Discloud console, so every check injected a cold Python
 process that peaked at several hundred MB next to the bot (the same
 injection mechanism the 2026-12-02 death audit convicted for the
-evidence-board receipt). This feed moves the computation here, into
-the RivaL Worker app, following the evidence-board feed's pattern
-(PR #938): the Worker computes the receipt in its own process on a
-fixed cycle and stores the finished payload in
-``rival_materialized_reads``; the workflow's console child in this app
-then only prints the stored markers (see learning_receipt_read).
+evidence-board receipt). This feed moves the read into the RivaL
+Worker app, following the evidence-board feed's pattern (PR #938):
+the Worker computes the receipt in its own process on a fixed cycle
+and stores the payload in ``rival_materialized_reads``; the workflow's
+console child in this app then only prints the stored markers (see
+learning_receipt_read).
 
-The receipt is assembled by ``learning_health_receipt.read_receipt``
-itself -- the same function the bot-container run used -- with the
-board feed's lean live-grading reader injected through the receipt's
-own seam. The fat materializing live-grading reader is the one
-section that cannot run at this app's memory ceiling (measured
-2026-12-03: every other section together peaked at 57 MB in this
-app's environment; the fat reader killed the container), and the lean
-reader returns the same section schema. Nothing is streamed from
-here: the in-bot board feed owns the live-grading stream blocks.
+The stored receipt is the acceptance *core* -- outcome, forecast,
+learning, and the no-edge flag -- assembled by
+``cycle_heartbeats.read_receipt_core`` from the same two persisted
+heartbeat rows, through the same freshness helper, as the full
+report. That is exactly what the acceptance tool validates. The full
+report's diagnostic sections are deliberately NOT computed here:
+measured in this app's container on 2026-12-03, importing and running
+the full receipt chain does not fit this app's memory ceiling (the
+full computation killed the container outright, three boots in a
+row), while the core's two point reads cost almost nothing beyond
+imports the Worker already carries. The full report keeps being
+produced where it fits -- in the bot, for the evidence board --
+through the same heartbeat readers.
 
 The xmarket shadow probe rides in the same stored payload. It is
 diagnostics only -- the acceptance never reads it -- and degrades to
 its read_unavailable shape exactly as the acceptance tool's own
-fallback does when a probe payload cannot be parsed.
+fallback does when a probe payload cannot be parsed. Nothing is
+streamed from here: the in-bot board feed owns the stream blocks.
 """
 from __future__ import annotations
 
@@ -36,8 +41,7 @@ import logging
 import time
 from datetime import UTC, datetime
 
-from parlay_bot.perpetuals import learning_health_receipt
-from parlay_bot.perpetuals.board_feed import read_live_grading_lean
+from parlay_bot.perpetuals.cycle_heartbeats import read_receipt_core
 from parlay_bot.perpetuals.xmarket_shadow_diagnostic import read_probe
 from parlay_bot.storage.materialized_reads import (
     KIND_LEARNING_CYCLE_RECEIPT,
@@ -55,20 +59,15 @@ _PROBE_UNAVAILABLE = {
 }
 
 
-def _default_receipt() -> dict:
-    return learning_health_receipt.read_receipt(
-        live_grading_fn=read_live_grading_lean)
-
-
 def compute_payload(store, now: datetime, *, receipt_fn=None,
                     probe_fn=None) -> dict:
-    """Assemble the stored payload: the receipt plus the shadow probe.
+    """Assemble the stored payload: the receipt core plus the probe.
 
     ``receipt_fn``/``probe_fn`` are test seams; production uses the
     real readers. A probe failure degrades to the read_unavailable
     shape and never sinks the receipt.
     """
-    receipt = (receipt_fn or _default_receipt)()
+    receipt = (receipt_fn or read_receipt_core)(store, now)
     try:
         probe = (probe_fn or read_probe)(store, now)
     except Exception:  # noqa: BLE001 - the probe never sinks the receipt

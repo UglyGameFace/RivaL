@@ -85,12 +85,50 @@ def test_heartbeat_readers_read_the_persisted_cycles(tmp_path):
     assert cycles["learning"]["settled"] == 5
 
 
-def _receipt() -> dict:
+def test_receipt_core_verifies_fresh_healthy_heartbeats(tmp_path):
+    store = SQLiteHotStore(tmp_path / "core.sqlite")
+    try:
+        _seed_heartbeats(store, now=NOW)
+        core = cycle_heartbeats.read_receipt_core(store, NOW)
+    finally:
+        store.close()
+    assert core["outcome"] == "verified"
+    assert core["forecast"]["status"] == "fresh"
+    assert core["learning"]["status"] == "fresh"
+    assert core["learning"]["math_ok"] is True
+    assert core["learning"]["model_review_ok"] is True
+    assert core["does_not_prove_prediction_edge"] is True
+
+
+def test_receipt_core_rejects_stale_or_failed_heartbeats(tmp_path):
+    store = SQLiteHotStore(tmp_path / "core.sqlite")
+    try:
+        _seed_heartbeats(store, now=NOW)
+        stale = cycle_heartbeats.read_receipt_core(
+            store, NOW + timedelta(minutes=30))
+        assert stale["outcome"] == "unverified"
+        assert stale["learning"]["status"] == "stale_or_clock_invalid"
+        with store.connect() as conn:
+            conn.execute(
+                "UPDATE perp_learning_cycle_health SET math_ok = 0")
+        failed = cycle_heartbeats.read_receipt_core(store, NOW)
+    finally:
+        store.close()
+    assert failed["outcome"] == "unverified"
+    assert failed["learning"]["math_ok"] is False
+
+
+def test_status_helper_is_shared_with_the_full_receipt():
+    assert learning_health_receipt._status is cycle_heartbeats.cycle_status
+
+
+def _receipt(store, now) -> dict:
     return {
         "outcome": "verified",
-        "generated_at": NOW.isoformat(),
-        "forecast": {"status": "fresh", "checked_at": NOW.isoformat()},
-        "learning": {"status": "fresh", "math_ok": True,
+        "forecast": {"status": "fresh", "age_seconds": 60, "issued": 7,
+                     "expired": 1},
+        "learning": {"status": "fresh", "age_seconds": 30, "issued": 7,
+                     "settled": 5, "math_ok": True,
                      "model_review_ok": True},
         "does_not_prove_prediction_edge": True,
     }
@@ -117,7 +155,7 @@ def test_feed_cycle_stores_the_payload(tmp_path):
     assert summary == {
         "cycle": 1, "outcome": "verified", "forecast": "fresh",
         "learning": "fresh", "probe": "recorded"}
-    assert stored["receipt"] == _receipt()
+    assert stored["receipt"] == _receipt(store, NOW)
     assert stored["xmarket_probe"]["status"] == "recorded"
 
 
@@ -216,7 +254,7 @@ with tempfile.TemporaryDirectory() as tmp:
     try:
         feed = learning_receipt_feed.LearningReceiptFeed(
             store,
-            receipt_fn=lambda: {"outcome": "verified"},
+            receipt_fn=lambda store, now: {"outcome": "verified"},
             probe_fn=lambda store, now: {"status": "recorded"})
         feed.run_cycle(NOW)
         stored = MaterializedReads(store).read_fresh(

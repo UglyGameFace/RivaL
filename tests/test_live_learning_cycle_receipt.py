@@ -290,6 +290,7 @@ def test_daily_forward_proof_receipt_runs_without_manual_deployment():
     assert "Deploy tested RivaL app" not in workflow
     assert "if: steps.gate.outputs.check == 'true'" in workflow
     assert "python tools/discloud_learning_cycle_receipt.py" in workflow
+    assert "DISCLOUD_WORKER_APP_ID" in workflow
 
 
 def test_contest_receipt_reads_real_new_policy_rows_without_writing(learning_store):
@@ -400,9 +401,68 @@ def test_read_only_xmarket_diagnostic_marker_is_required_and_sanitized():
     with pytest.raises(ValueError, match="missing XMarket diagnostic"):
         RELAY["parse_xmarket_probe"]("no diagnostic")
 
-    assert "xmarket_shadow_diagnostic import main as shadow_probe" in RELAY["CMD"]
-    assert "main();shadow_probe()" in RELAY["CMD"]
+    assert "learning_receipt_read import main" in RELAY["CMD"]
+    assert "learning_health_receipt" not in RELAY["CMD"]
+    assert "xmarket_shadow_diagnostic" not in RELAY["CMD"]
 
+
+
+def test_stored_at_marker_parsing():
+    stamp = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+    stdout = RELAY["STORED_AT_MARKER"] + stamp.isoformat()
+    assert RELAY["parse_stored_at"](stdout) == stamp
+    with pytest.raises(ValueError, match="no timezone"):
+        RELAY["parse_stored_at"](
+            RELAY["STORED_AT_MARKER"] + "2026-12-03T12:00:00")
+    with pytest.raises(ValueError, match="missing stored receipt stamp"):
+        RELAY["parse_stored_at"]("no stamp")
+
+
+def _fake_console(monkeypatch, stdout, captured):
+    import io
+    import urllib.request
+
+    def fake_urlopen(req, timeout=None):
+        captured["url"] = req.full_url
+        body = json.dumps({"apps": {"shell": {"stdout": stdout}}})
+        return io.BytesIO(body.encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setenv("DISCLOUD_TOKEN", "token")
+    monkeypatch.setenv("DISCLOUD_APP_ID", "bot-app")
+    monkeypatch.setenv("DISCLOUD_WORKER_APP_ID", "worker-app")
+
+
+def _stored_stdout(stored_at: datetime) -> str:
+    report = {
+        "outcome": "verified",
+        "forecast": {"status": "fresh"},
+        "learning": {"status": "fresh", "math_ok": True,
+                     "model_review_ok": True},
+        "does_not_prove_prediction_edge": True,
+    }
+    probe = {"status": "recorded", "read_only": True,
+             "does_not_prove_prospective_predictions": True}
+    return "\n".join([
+        RELAY["STORED_AT_MARKER"] + stored_at.isoformat(),
+        RELAY["MARKER"] + json.dumps(report),
+        RELAY["XMARKET_MARKER"] + json.dumps(probe),
+    ])
+
+
+def test_relay_reads_fresh_stored_receipt_from_the_worker_app(monkeypatch):
+    captured = {}
+    _fake_console(monkeypatch, _stored_stdout(datetime.now(UTC)), captured)
+    assert RELAY["main"]() == 0
+    assert "/app/worker-app/console" in captured["url"]
+
+
+def test_relay_rejects_a_stale_stored_receipt(monkeypatch):
+    captured = {}
+    stale = datetime.now(UTC) - timedelta(
+        seconds=RELAY["MAX_STORED_AGE_SECONDS"] + 1)
+    _fake_console(monkeypatch, _stored_stdout(stale), captured)
+    assert RELAY["main"]() == 1
 
 
 def test_xmarket_proof_handoff_marks_unevaluated_issued_scopes_unknown():

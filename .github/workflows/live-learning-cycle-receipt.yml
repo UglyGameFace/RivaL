@@ -66,4 +66,9 @@ jobs:
         env:
           DISCLOUD_TOKEN: ${{ secrets.DISCLOUD_TOKEN }}
           DISCLOUD_APP_ID: ${{ secrets.DISCLOUD_APP_ID }}
+          # The receipt is read from the RivaL Worker app, whose feed
+          # computes and stores it there; nothing execs the receipt
+          # into the bot container. (App IDs are identifiers, not
+          # credentials; the token above stays the only secret.)
+          DISCLOUD_WORKER_APP_ID: "1795319449049"
         run: python tools/discloud_learning_cycle_receipt.py

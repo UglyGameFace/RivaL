@@ -1,23 +1,33 @@
 """Read-only production heartbeat acceptance via existing Discloud console API.
 
 Runs in GitHub Actions after verified native Discloud source parity.
-Does not spend AI allowance, execute model inference, or mutate PostgreSQL.
+The console command targets the RivaL Worker app (DISCLOUD_WORKER_APP_ID)
+and only prints the receipt payload the Worker's learning receipt feed
+stores there on its own cycle -- no receipt computation runs in the bot
+container anymore. Does not spend AI allowance, execute model inference,
+or mutate PostgreSQL.
 """
 from __future__ import annotations
 
 import json
 import os
 import sys
+from datetime import UTC, datetime
 from urllib import error, parse, request
 
 MARKER = "RIVAL_LEARNING_CYCLE_RECEIPT="
 XMARKET_MARKER = "RIVAL_XMARKET_SHADOW_DIAGNOSTIC="
+STORED_AT_MARKER = "RIVAL_LEARNING_RECEIPT_STORED_AT="
+# The Worker feed stores a fresh payload every 300 s; anything older
+# than this is a dead feed, not a healthy receipt. The old flow
+# computed the receipt at check time, so this gate restores its
+# freshness guarantee for the stored payload.
+MAX_STORED_AGE_SECONDS = 900
 CMD = (
     "python -c 'import sys;"
     'sys.path.insert(0,"src");'
-    "from parlay_bot.perpetuals.learning_health_receipt import main;"
-    "from parlay_bot.perpetuals.xmarket_shadow_diagnostic import main as shadow_probe;"
-    "main();shadow_probe()'"
+    "from parlay_bot.perpetuals.learning_receipt_read import main;"
+    "main()'"
 )
 
 
@@ -61,6 +71,17 @@ def parse_xmarket_probe(stdout: str) -> dict:
     raise ValueError("missing XMarket diagnostic")
 
 
+def parse_stored_at(stdout: str) -> datetime:
+    """When the Worker feed stored the payload being read."""
+    for line in reversed(stdout.splitlines()):
+        if line.startswith(STORED_AT_MARKER):
+            stamp = datetime.fromisoformat(line[len(STORED_AT_MARKER):])
+            if stamp.tzinfo is None:
+                raise ValueError("stored receipt stamp has no timezone")
+            return stamp
+    raise ValueError("missing stored receipt stamp")
+
+
 def accepted(report: dict) -> bool:
     """No success for skipped, absent, stale or failed worker receipts."""
     forecast, learning = report.get("forecast"), report.get("learning")
@@ -77,7 +98,9 @@ def accepted(report: dict) -> bool:
 
 
 def main() -> int:
-    token, app_id = os.environ.get("DISCLOUD_TOKEN"), os.environ.get("DISCLOUD_APP_ID")
+    token = os.environ.get("DISCLOUD_TOKEN")
+    app_id = (os.environ.get("DISCLOUD_WORKER_APP_ID")
+              or os.environ.get("DISCLOUD_APP_ID"))
     if not token or not app_id:
         print("Learning acceptance credentials unavailable")
         return 1
@@ -94,6 +117,7 @@ def main() -> int:
         shell = data.get("apps", {}).get("shell", {})
         stdout = str(shell.get("stdout", ""))
         report = parse_receipt(stdout)
+        stored_at = parse_stored_at(stdout)
         try:
             shadow = parse_xmarket_probe(stdout)
         except (ValueError, KeyError, TypeError):
@@ -103,6 +127,12 @@ def main() -> int:
             OSError, TypeError, AttributeError) as exc:
         # Do not echo shell output, SQL, database URL, app token or API errors.
         print("Learning acceptance unreadable:", type(exc).__name__)
+        return 1
+    age_seconds = (datetime.now(UTC) - stored_at).total_seconds()
+    if not -120 <= age_seconds <= MAX_STORED_AGE_SECONDS:
+        # A stale stored payload proves the Worker feed is down, not
+        # that the learning cycles are healthy. Fail closed.
+        print("Learning acceptance stale: stored receipt age out of bounds")
         return 1
     # The only host data emitted are bounded aggregate worker metrics.
     print("RivaL learning host receipt:", json.dumps(report, sort_keys=True))

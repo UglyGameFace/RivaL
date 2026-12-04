@@ -602,6 +602,15 @@ class _TrackStartSelect(discord.ui.Select["ResearchDashboard"]):
                     value=f"{horizon}:{goal}",
                 )
                 for horizon in (5, 15, 60) for goal in GOALS
+            ] + [
+                # The Desk lane is NOT a RivaL model cohort: a clearly
+                # separate, labeled opt-in in the same menu. Picking it
+                # toggles Desk call DMs for the person who picked it.
+                discord.SelectOption(
+                    label="Trading Desk trigger lane · Bitcoin 15-min calls — DM me each call",
+                    value="desk:btc-15m-live",
+                    description="The Desk's live trigger calls, relayed by RivaL. Not a RivaL model call.",
+                ),
             ],
         )
 
@@ -609,6 +618,36 @@ class _TrackStartSelect(discord.ui.Select["ResearchDashboard"]):
         dashboard = self.view
         assert dashboard is not None
         await interaction.response.defer()
+        if self.values[0] == "desk:btc-15m-live":
+            if dashboard.market is None:
+                dashboard.message = \
+                    "Database unavailable. Desk call DMs unchanged."
+            else:
+                try:
+                    from parlay_bot.perpetuals.desk_feed import (
+                        DeskRelayStore,
+                    )
+                    active = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            DeskRelayStore(
+                                dashboard.market.store).toggle_subscription,
+                            str(interaction.user.id),
+                        ),
+                        timeout=8,
+                    )
+                    dashboard.message = (
+                        "Trading Desk trigger lane call DMs are now ON: "
+                        "you'll get a DM for each Trading Desk Bitcoin "
+                        "15-minute call as it is relayed. Pick the same "
+                        "option again to turn them off."
+                        if active else
+                        "Trading Desk trigger lane call DMs are now OFF.")
+                except Exception:  # noqa: BLE001 - preserve the panel
+                    _LOG.exception("Could not toggle Desk feed subscription")
+                    dashboard.message = \
+                        "Could not change Desk call DMs right now."
+            await dashboard.redraw(interaction, acknowledged=True)
+            return
         polymarket = dashboard.track_platform == "polymarket"
         if dashboard.market is None or (not polymarket and not dashboard.selected_venue):
             dashboard.message = "No saved exchange feed available for tracking."
@@ -1895,6 +1934,24 @@ class ResearchDashboard(discord.ui.View):
                     text = "Could not read tracking records; no results inferred."
             if self.message:
                 text = fit_embed_field_value(f"{self.message}\n\n{text}")
+            if self.market is not None:
+                try:
+                    from parlay_bot.perpetuals.desk_feed import (
+                        DeskRelayStore,
+                    )
+                    desk_on = await asyncio.to_thread(
+                        DeskRelayStore(self.market.store).is_subscribed,
+                        str(self.owner_id),
+                    )
+                    text = fit_embed_field_value(
+                        f"{text}\n\n**Trading Desk trigger lane** "
+                        f"(Bitcoin 15-minute calls, relayed — not a "
+                        f"RivaL model): call DMs are "
+                        f"**{'ON' if desk_on else 'OFF'}**. Pick the "
+                        f"Desk option in the tracking menu above to "
+                        f"change it.")
+                except Exception:  # noqa: BLE001 - state line is additive
+                    _LOG.exception("RivaL Desk feed state read unavailable")
             embed.add_field(name="Prediction tracking", value=text, inline=False)
             embed.set_footer(
                 text=("Next calls only · Polymarket · paper results, no real trades"

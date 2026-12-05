@@ -52,8 +52,12 @@ from parlay_bot.perpetuals.polymarket_trigger_ingest import (
 )
 
 __all__ = [
+    "EARLIEST_FIRE_S",
+    "ENTRY_BAND",
     "LABEL",
     "LANE",
+    "LANES",
+    "PANEL_SOURCE",
     "WINDOW_SECONDS",
     "DeskRelayStore",
     "apply_signed_desk_records",
@@ -68,6 +72,57 @@ LANE = "btc-15m-live"
 LABEL = "Trading Desk trigger lane"
 WINDOW_SECONDS = 900
 _ET = ZoneInfo("America/New_York")
+
+# ---- The relayed lanes (owner correction 2026-12-05: Live 2 is the
+# winner — the panel and its pings carry THESE calls, never RivaL's
+# internal trigger-challenger variants, whose BTC 15m base record is
+# negative). Every lane stays in this labeled store under its own
+# identity; nothing here is pooled with the bot's own calls.
+#
+# * 5m: the v2 entry-band lanes (<asset>-5m-live2) — the [0.70, 0.90]
+#   ask band is the lane's own construction, so the lane identity is
+#   the band proof.
+# * 15m: the live lanes gained the same [0.70, 0.90] ask band on
+#   2026-12-04; only rows stamped "entry_band": [0.7, 0.9] are Live 2
+#   calls (stamp_required). btc-15m-live's older unbanded rows remain
+#   relayed for the record (the original feed) but never headline.
+# * 60m: the live lanes keep only the 0.90 cap, no floor — relayed
+#   and labeled as-is, never dressed as banded.
+ENTRY_BAND = [0.7, 0.9]
+
+
+def _lane_info(asset: str, horizon: int, lane: str, label: str, *,
+               stamp_required: bool = False) -> dict:
+    return {
+        "asset": asset, "horizon": horizon,
+        "window_seconds": horizon * 60, "lane": lane, "label": label,
+        "stamp_required": stamp_required,
+    }
+
+
+LANES: dict[str, dict] = {}
+for _asset in ("BTC", "ETH", "SOL", "XRP"):
+    _a = _asset.lower()
+    LANES[f"{_a}-5m-live2"] = _lane_info(
+        _asset, 5, f"{_a}-5m-live2",
+        "Desk Live 2 · 5-minute banded trigger")
+    LANES[f"{_a}-15m-live"] = _lane_info(
+        _asset, 15, f"{_a}-15m-live",
+        "Desk Live 2 · 15-minute banded trigger", stamp_required=True)
+    LANES[f"{_a}-60m-live"] = _lane_info(
+        _asset, 60, f"{_a}-60m-live",
+        "Desk live trigger · 0.90 cap only")
+del _asset, _a
+
+# (asset, horizon) -> the lane whose calls headline that panel scope.
+PANEL_SOURCE: dict[tuple[str, int], str] = {
+    (info["asset"], info["horizon"]): lane for lane, info in LANES.items()
+}
+
+# Earliest-fire points of the panel lanes, seconds into the window
+# (5m-live2: 40s; 15m-live: 120s; 60m-live: 480s) — the panel's
+# no-call-yet line names when a call can first appear.
+EARLIEST_FIRE_S = {5: 40, 15: 120, 60: 480}
 
 DDL = """
 CREATE TABLE IF NOT EXISTS rival_desk_relay_calls (
@@ -117,10 +172,17 @@ class DeskRelayStore:
 
     def __init__(self, store) -> None:
         self.store = store
+        self._initialized = False
 
     def initialize(self) -> None:
+        if self._initialized:
+            return
         with self.store.connect() as conn:
             conn.executescript(DDL)
+            conn.executescript(
+                "CREATE INDEX IF NOT EXISTS idx_desk_relay_lane_window "
+                "ON rival_desk_relay_calls(lane, window_start);")
+        self._initialized = True
 
     # -- ingest seen-table -------------------------------------------
     def is_seen(self, record_id: str) -> bool:
@@ -164,6 +226,50 @@ class DeskRelayStore:
                 "SELECT * FROM rival_desk_relay_calls WHERE call_id=?",
                 (call_id,)).fetchone()
         return _row_dict(row) if row is not None else None
+
+    def panel_call(self, asset: str, horizon: int,
+                   window_start: int) -> dict | None:
+        """The Live 2 call headlining one panel scope's contract.
+
+        One indexed (lane, window_start) lookup against the scope's
+        own lane — never a scan, never another lane, never the bot's
+        own ledgers. For the 15m lanes only a row stamped with the
+        [0.70, 0.90] entry band is a Live 2 call; an unbanded row
+        (pre-band history) is stored for the record but is not
+        returned here."""
+        self.initialize()
+        lane = PANEL_SOURCE.get((asset, horizon))
+        if lane is None:
+            return None
+        with self.store.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM rival_desk_relay_calls "
+                "WHERE lane=? AND window_start=?",
+                (lane, window_start)).fetchone()
+        if row is None:
+            return None
+        call = _row_dict(row)
+        payload = call.get("payload")
+        payload = json.loads(payload) if isinstance(payload, str) else {}
+        info = LANES[lane]
+        if info["stamp_required"] and payload.get("entry_band") != ENTRY_BAND:
+            return None
+        trigger = payload.get("trigger") or {}
+        return {
+            "call_id": call["call_id"],
+            "lane": lane,
+            "label": info["label"],
+            "asset": call["asset"],
+            "horizon": horizon,
+            "direction": call["direction"],
+            "entry_price": float(call["entry_price"]),
+            "window_start": int(call["window_start"]),
+            "window_end": int(call["window_end"]),
+            "fired_at": call.get("fired_at"),
+            "elapsed_s": trigger.get("elapsed_at_trigger_s"),
+            "replay": bool(call["replay"]),
+            "received_at": call["received_at"],
+        }
 
     def recent_calls(self, limit: int = 10) -> list[dict]:
         with self.store.connect() as conn:
@@ -242,12 +348,16 @@ def _row_dict(row) -> dict:
 
 def validate_desk_payload(payload: dict) -> dict:
     """Validate one Desk call payload and return it normalized. Raises
-    ValueError on anything that is not exactly a btc-15m-live fired
-    call — the relay never repairs, re-times, or re-prices a call."""
+    ValueError on anything that is not exactly a fired call from one
+    of the relayed lanes (LANES) — the relay never repairs, re-times,
+    or re-prices a call. The lane fixes the asset and the window
+    length; a payload that disagrees with its lane is rejected."""
     if payload.get("kind") != "desk_call":
         raise ValueError("kind is not desk_call")
-    if payload.get("lane") != LANE:
-        raise ValueError("lane is not btc-15m-live")
+    lane = payload.get("lane")
+    info = LANES.get(lane) if isinstance(lane, str) else None
+    if info is None:
+        raise ValueError("lane is not a relayed lane")
     call_id = payload.get("call_id")
     if not isinstance(call_id, str) or not call_id:
         raise ValueError("call_id missing")
@@ -255,8 +365,10 @@ def validate_desk_payload(payload: dict) -> dict:
     window_end = payload.get("window_end")
     if not isinstance(window_start, int) \
             or not isinstance(window_end, int) \
-            or window_end != window_start + WINDOW_SECONDS:
-        raise ValueError("window is not a 900s window")
+            or window_end != window_start + info["window_seconds"]:
+        raise ValueError("window does not match the lane's window")
+    if payload.get("asset") not in (None, info["asset"]):
+        raise ValueError("asset does not match the lane")
     direction = payload.get("direction")
     if direction not in ("Up", "Down"):
         raise ValueError("direction is not Up/Down")
@@ -267,10 +379,15 @@ def validate_desk_payload(payload: dict) -> dict:
     trigger = payload.get("trigger") or {}
     if not isinstance(trigger, dict):
         raise TypeError("trigger is not an object")
+    band = payload.get("entry_band")
+    entry_band = (
+        [float(band[0]), float(band[1])]
+        if isinstance(band, (list, tuple)) and len(band) == 2
+        and all(isinstance(x, (int, float)) for x in band) else None)
     return {
         "call_id": call_id,
-        "lane": LANE,
-        "asset": str(payload.get("asset") or "BTC"),
+        "lane": lane,
+        "asset": info["asset"],
         "window_start": window_start,
         "window_end": window_end,
         "direction": direction,
@@ -279,6 +396,7 @@ def validate_desk_payload(payload: dict) -> dict:
                       if isinstance(payload.get("mid_price"),
                                     (int, float)) else None),
         "fired_at": payload.get("fired_at"),
+        "entry_band": entry_band,
         "trigger": {
             "elapsed_at_trigger_s": trigger.get("elapsed_at_trigger_s"),
             "displacement_pct": trigger.get("displacement_pct"),

@@ -511,9 +511,10 @@ def _open_board(now, *, quote=True):
 
 
 @pytest.mark.asyncio
-async def test_card_keeps_frozen_call_when_quote_drops_out(tmp_path):
-    """Production 2026-11-06: an empty ask side (no_liquidity) near the close
-    removed the quote and the card fell back to WAIT despite a stored call."""
+async def test_card_never_headlines_the_research_forecast(tmp_path):
+    """Owner correction 2026-12-05: the panel's call is the Desk's
+    Live 2 call. A stored research forecast — even with the quote
+    dropped out (the 2026-11-06 shape) — never headlines the card."""
     hot, _store, service, *_ = _setup(tmp_path)
     try:
         current, board = _open_board(datetime.now(UTC), quote=False)
@@ -524,8 +525,11 @@ async def test_card_keeps_frozen_call_when_quote_drops_out(tmp_path):
             refresh_note=Mock(return_value=None), status=Mock(return_value=""),
         )
         embed, _ = await service._observation("BTC", 5)
-        assert "Test call DOWN" in embed.title and "not proven" in embed.title
-        assert any("DOWN" in f.value for f in embed.fields if "not proven" in f.name)
+        assert "No call yet" in embed.title
+        call_field = next(f for f in embed.fields if "RivaL's call" in f.name)
+        assert "Test call" not in call_field.value
+        assert "Frozen research forecast" not in call_field.value
+        assert "can fire from 40s in" in call_field.value
         # Product pass PR-3: the call field sits above the "Is any model
         # proven here?" league explainer — answer first.
         names = [f.name for f in embed.fields]
@@ -540,58 +544,74 @@ async def test_card_keeps_frozen_call_when_quote_drops_out(tmp_path):
         hot.close()
 
 
+def _desk_call(current, *, direction="Down", entry=0.76, elapsed=58,
+               received=None, replay=False, call_id=None):
+    from parlay_bot.discord_app.polymarket_live_board import DeskCall
+    return DeskCall(
+        call_id=call_id or f"btc-5m-live2-{int(current.opens.timestamp())}-down",
+        lane="btc-5m-live2", label="Desk Live 2 · 5-minute banded trigger",
+        asset=current.asset, horizon=current.horizon, direction=direction,
+        entry_price=entry,
+        window_start=int(current.opens.timestamp()),
+        window_end=int(current.closes.timestamp()),
+        elapsed_s=elapsed,
+        received_at=received if received is not None else datetime.now(UTC),
+        replay=replay,
+    )
+
+
+def test_ping_text_is_one_short_line():
+    from zoneinfo import ZoneInfo
+
+    from parlay_bot.discord_app.polymarket_live_board import DeskCall, desk_ping_text
+    close_et = datetime(2026, 12, 5, 12, 55, tzinfo=ZoneInfo("America/New_York"))
+    call = DeskCall(
+        call_id="xrp-5m-live2-1-down", lane="xrp-5m-live2",
+        label="Desk Live 2 · 5-minute banded trigger", asset="XRP",
+        horizon=5, direction="Down", entry_price=0.76,
+        window_start=int(close_et.timestamp()) - 300,
+        window_end=int(close_et.timestamp()), elapsed_s=57,
+    )
+    text = desk_ping_text(call)
+    assert text == "XRP 5m — DOWN @ $0.76 · closes 12:55 PM"
+    assert "\n" not in text
+
+
 @pytest.mark.asyncio
-async def test_one_ping_per_contract_only_for_fresh_up_down_calls(tmp_path, monkeypatch):
+async def test_one_ping_per_contract_only_for_fresh_desk_calls(tmp_path, monkeypatch):
     hot, store, service, channel, user, _edited = _setup(tmp_path)
     try:
         store.save(LivePolymarketTracker(str(user.id), "BTC", 5, "555", "901", "old"))
         now = datetime.now(UTC)
         current, board = _open_board(now)
-        from dataclasses import replace
-
-        from parlay_bot.perpetuals.model_league import settlement_schema
-        quote = replace(board.current_quote, down_cost=.5275, up_cost=.6275,
-                        resolution_source='https://data.chain.link/streams/btc-usd-twap-60s-streams',
-                        rules='Chainlink 60-second TWAP', condition_id='0x'+'a'*64)
-        board = replace(board, current_quote=quote)
-        call = replace(_frozen_call(current, issued=now - timedelta(seconds=3)),
-                       settlement_schema=settlement_schema(quote), condition_id=quote.condition_id)
-        service.research = SimpleNamespace(learner=SimpleNamespace(summary=lambda **_: {
-            "settled_forward_contracts": 2284, "forward_brier": 0.2134,
-            "market_baseline_brier": 0.2117}))
+        call = _desk_call(current)
 
         async def observe(asset, horizon):
-            service._live_cache[(asset, horizon)] = (datetime.now(UTC), board, current_call)
+            service._live_cache[(asset, horizon)] = (datetime.now(UTC), board, None)
+            service._desk_cache[(asset, horizon)] = current_call
             return discord.Embed(title="card"), "fp"
 
         monkeypatch.setattr(service, "_observation", observe)
         current_call = call
-        # No proven champion for this market: the main model never pings.
-        service._league = (datetime.now(UTC), {"markets": {("BTC", 5): {
-            "models": [], "champion": None}}})
-        await service.cycle()
-        assert not [c for c in channel.send.await_args_list if "content" in c.kwargs]
-        # Once the main model is the market's proven best, it pings.
-        service._league = (datetime.now(UTC), {"markets": {("BTC", 5): {
-            "scopes": {settlement_schema(quote): {
-                "models": [], "champion": call.model}}}}})
         await service.cycle()
         await service.cycle()
         pings = [c for c in channel.send.await_args_list if "content" in c.kwargs]
         assert len(pings) == 1  # a second cycle never re-pings the same contract
-        text = pings[0].kwargs["content"]
-        assert "call issued: DOWN" in text and "41.7% UP" in text
-        assert "beat Polymarket's own price" in text and "Practice results" in text
-        assert "will not flip" in text
-        assert "Price check: DOWN costs" in text  # 58% DOWN vs 55¢ + fee
+        from parlay_bot.discord_app.polymarket_live_board import desk_ping_text
+        assert pings[0].kwargs["content"] == desk_ping_text(call)
 
-        # WAIT, an old call (e.g. after a restart) and the final minute never ping.
+        # A stale relay landing (e.g. after a restart) and a replay
+        # never ping.
+        from dataclasses import replace
         for current_call in (
-            _frozen_call(current, direction="WAIT", issued=now, p=0.48),
-            _frozen_call(current, issued=now - timedelta(seconds=90)),
+            replace(call, call_id="stale", received_at=now - timedelta(seconds=90)),
+            replace(call, call_id="replay", replay=True),
         ):
             service._pinged.clear()
             await service.cycle()
+        assert len([c for c in channel.send.await_args_list if "content" in c.kwargs]) == 1
+
+        # The final minute never pings.
         late = PolymarketListedWindow(
             asset="BTC", horizon=5, slug="btc-updown-5m-78",
             opens=now - timedelta(seconds=250), closes=now + timedelta(seconds=50),
@@ -599,7 +619,8 @@ async def test_one_ping_per_contract_only_for_fresh_up_down_calls(tmp_path, monk
         )
         board = PolymarketWindowBoard(checked_at=now, current=late, next_window=None,
                                       current_quote=None)
-        current_call = _frozen_call(late, issued=now - timedelta(seconds=2))
+        current_call = _desk_call(late)
+        service._pinged.clear()
         await service.cycle()
         assert len([c for c in channel.send.await_args_list if "content" in c.kwargs]) == 1
     finally:
@@ -699,11 +720,11 @@ def test_price_check_never_invents_missing_costs():
 
 
 @pytest.mark.asyncio
-async def test_qualified_formula_can_serve_and_ping_from_its_exact_frozen_round(tmp_path):
+async def test_qualified_formula_can_serve_from_its_exact_frozen_round(tmp_path):
     from parlay_bot.perpetuals.model_league import FORMULA, Contest, settlement_schema
     from tests.test_model_league import SHA, notice
 
-    hot, store, service, channel, user, _ = _setup(tmp_path)
+    hot, _store, service, _channel, _user, _ = _setup(tmp_path)
     try:
         now = datetime.now(UTC)
         quote = notice(start=now-timedelta(minutes=1), horizon=5)
@@ -718,23 +739,23 @@ async def test_qualified_formula_can_serve_and_ping_from_its_exact_frozen_round(
         call = await service._qualified_call(board, None, 'BTC', 5)
         assert call.model == FORMULA and call.direction == 'UP'
         assert call.probability_up == .9 and call.condition_id == quote.condition_id
-        service._live_cache['BTC',5] = now,board,call
-        tracker = LivePolymarketTracker(str(user.id),'BTC',5,'555','901','old')
-        store.save(tracker)
-        await service._ping(tracker,board,call)
-        await service._ping(tracker,board,call)
-        pings = [x for x in channel.send.await_args_list if 'content' in x.kwargs]
-        assert len(pings) == 1 and 'call issued: UP' in pings[0].kwargs['content']
+        # The contest snapshot is a cache/research surface only: the
+        # panel's headline call and its pings come from the Desk
+        # relay store, never from this call.
+        card = live_polymarket_embed(board, call, asset='BTC', horizon=5)
+        assert 'No call yet' in card.title
+        call_field = next(f for f in card.fields if "RivaL's call" in f.name)
+        assert 'Test call' not in call_field.value
     finally:
         hot.close()
 
 
 @pytest.mark.asyncio
-async def test_unqualified_checkpoint_forecast_is_visible_and_never_pings(tmp_path):
+async def test_unqualified_checkpoint_forecast_never_reaches_the_panel(tmp_path):
     from parlay_bot.perpetuals.model_league import BOOK, FORMULA, Contest, settlement_schema
     from tests.test_model_league import SHA, notice
 
-    hot, store, service, channel, user, _ = _setup(tmp_path)
+    hot, _store, service, channel, _user, _ = _setup(tmp_path)
     try:
         now = datetime.now(UTC)
         quote = notice(start=now-timedelta(minutes=1), horizon=5)
@@ -748,14 +769,17 @@ async def test_unqualified_checkpoint_forecast_is_visible_and_never_pings(tmp_pa
         call = await service._qualified_call(board, None, 'BTC', 5)
         assert call.model == FORMULA and call.direction == 'UP'  # forecast, despite no priced edge
         assert call.qualified_at_issue is False
+        # The forecast still exists for the research/cache surfaces,
+        # but the live panel never shows it as the call (owner
+        # correction 2026-12-05: only the Desk's Live 2 call does).
         card = live_polymarket_embed(board,call,asset='BTC',horizon=5)
-        assert 'Test call UP' in card.title and 'not proven' in card.title
-        assert '52.0% UP' in str(card.to_dict())
-        tracker = LivePolymarketTracker(str(user.id),'BTC',5,'555','901','old')
-        store.save(tracker)
-        await service._ping(tracker,board,call)
-        assert not channel.send.await_args_list
-        # A different model qualifying cannot flip this contract's UP display.
+        assert 'No call yet' in card.title
+        full = str(card.to_dict())
+        assert '52.0% UP' not in full
+        call_field = next(f for f in card.fields if "RivaL's call" in f.name)
+        assert 'Test call' not in call_field.value
+        assert 'Frozen research forecast' not in call_field.value
+        # A different model qualifying cannot flip this contract's forecast.
         service._league[1]['markets']['BTC',5]['scopes'][settlement_schema(quote)]['champion'] = BOOK
         again = await service._qualified_call(board,call,'BTC',5)
         assert again.direction == 'UP' and again.model == FORMULA
@@ -764,9 +788,99 @@ async def test_unqualified_checkpoint_forecast_is_visible_and_never_pings(tmp_pa
         assert promoted.direction == 'UP' and promoted.qualified_at_issue is False
         card = live_polymarket_embed(board,promoted,asset='BTC',horizon=5,
                                      league={'champion':FORMULA,'models':[]})
-        assert 'Test call UP' in card.title and 'not proven' in card.title
-        await service._ping(tracker,board,again)
+        assert 'No call yet' in card.title
+        call_field = next(f for f in card.fields if "RivaL's call" in f.name)
+        assert 'Test call' not in call_field.value
         assert not channel.send.await_args_list
+    finally:
+        hot.close()
+
+
+def test_panel_headlines_the_desk_live2_call():
+    now = datetime.now(UTC)
+    current, board = _open_board(now)
+    desk = _desk_call(current)
+    research = _frozen_call(current)  # the old headline: must not appear
+    embed = live_polymarket_embed(board, research, asset="BTC", horizon=5,
+                                  desk_call=desk)
+    assert embed.title.endswith("Call DOWN @ $0.76")
+    field = next(f for f in embed.fields if "RivaL's call" in f.name)
+    assert "Desk Live 2 · 5-minute banded trigger" in field.name
+    assert "**DOWN @ $0.76**" in field.value
+    assert "fired 58s in" in field.value
+    full = str(embed.to_dict())
+    assert "Frozen research forecast" not in full
+    assert "test model, not proven" not in full
+
+
+def test_panel_no_fire_lines_name_the_earliest_fire_point():
+    now = datetime.now(UTC)
+    _current, board = _open_board(now)
+    embed = live_polymarket_embed(board, None, asset="BTC", horizon=5)
+    field = next(f for f in embed.fields if "RivaL's call" in f.name)
+    assert "No call yet" in embed.title
+    assert "can fire from 40s in" in field.value
+    # A closed window with no fire says so plainly.
+    past = PolymarketListedWindow(
+        asset="BTC", horizon=5, slug="btc-updown-5m-1",
+        opens=now - timedelta(minutes=10), closes=now - timedelta(minutes=5),
+        accepting_orders=False, price_to_beat=None,
+    )
+    closed = PolymarketWindowBoard(
+        checked_at=now, current=past, next_window=None, current_quote=None)
+    embed = live_polymarket_embed(closed, None, asset="BTC", horizon=5)
+    field = next(f for f in embed.fields if "RivaL's call" in f.name)
+    assert field.value == "No call this contract — no qualifying move."
+
+
+@pytest.mark.asyncio
+async def test_observation_renders_the_relayed_live2_call(tmp_path):
+    """End to end inside the service: a signed Desk call lands in the
+    relay store and the very next observation headlines it."""
+    from parlay_bot.perpetuals.desk_feed import apply_signed_desk_records
+    from parlay_bot.perpetuals.polymarket_trigger_ingest import signed_line
+
+    hot, _store, service, *_ = _setup(tmp_path)
+    try:
+        now = datetime.now(UTC)
+        start = datetime.fromtimestamp(int(now.timestamp()) // 300 * 300, UTC)
+        current = PolymarketListedWindow(
+            asset="BTC", horizon=5,
+            slug=f"btc-updown-5m-{int(start.timestamp())}",
+            opens=start, closes=start + timedelta(minutes=5),
+            accepting_orders=True, price_to_beat=None,
+        )
+        board = PolymarketWindowBoard(
+            checked_at=now, current=current, next_window=None,
+            current_quote=PolymarketNotice(
+                asset="BTC", horizon=5, issued=start, expires=current.closes,
+                slug=current.slug, up_ask=0.25, down_ask=0.76, quote_at=now,
+            ),
+        )
+        service.reader = SimpleNamespace(window_board=AsyncMock(return_value=board))
+        service.research = None
+        ws = int(start.timestamp())
+        payload = {
+            "kind": "desk_call",
+            "call_id": f"btc-5m-live2-{ws}-down",
+            "lane": "btc-5m-live2", "asset": "BTC",
+            "window_start": ws, "window_end": ws + 300,
+            "direction": "Down", "entry_price": 0.76, "mid_price": 0.755,
+            "fired_at": "2026-12-05T00:55:57-05:00",
+            "trigger": {"elapsed_at_trigger_s": 58,
+                        "displacement_pct": 0.1366, "feed": "ws"},
+            "replay": False,
+        }
+        key = "panel-test-" + "key"
+        result = apply_signed_desk_records(
+            [signed_line(key, payload)], service.desk_relay, secret=key)
+        assert [r["status"] for r in result] == ["inserted"]
+        embed, _ = await service._observation("BTC", 5)
+        assert "Call DOWN @ $0.76" in embed.title
+        field = next(f for f in embed.fields if "RivaL's call" in f.name)
+        assert "fired 58s in" in field.value
+        assert service._desk_cache[("BTC", 5)] is not None
+        assert service._desk_cache[("BTC", 5)].entry_price == 0.76
     finally:
         hot.close()
 

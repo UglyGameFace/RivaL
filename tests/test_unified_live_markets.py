@@ -71,9 +71,19 @@ async def test_live_desk_shows_actual_verified_market_and_switches_provider_in_p
         expires=current.closes, model="free-test", thesis="Verified contract research",
         risk="Unvalidated", evidence_sha256="a" * 64,
     )
+    from parlay_bot.discord_app.polymarket_live_board import DeskCall
+    desk = DeskCall(
+        call_id="btc-5m-live2-x-up", lane="btc-5m-live2",
+        label="Desk Live 2 · 5-minute banded trigger", asset="BTC",
+        horizon=5, direction="Up", entry_price=0.72,
+        window_start=int(start.timestamp()),
+        window_end=int(current.closes.timestamp()), elapsed_s=58,
+        received_at=now,
+    )
     service = SimpleNamespace(
         store=SimpleNamespace(get=lambda *_: None),
         preview=AsyncMock(return_value=(board, research)),
+        _desk_cache={("BTC", 5): desk},
     )
     home.auto_hunt = SimpleNamespace(
         bot=SimpleNamespace(polymarket_board=service),
@@ -83,16 +93,23 @@ async def test_live_desk_shows_actual_verified_market_and_switches_provider_in_p
         home.navigate("live")
         home._buttons()
         poly = await home.render()
-        assert "Test call UP" in poly.title and "not proven" in poly.title and "BTC" in poly.title
+        # The headline call is the Desk's Live 2 call from the board
+        # service's cache — never the research snapshot (owner
+        # correction 2026-12-05).
+        assert "Call UP @ $0.72" in poly.title and "BTC" in poly.title
         summary = "\n".join(f.value for f in poly.fields)
         assert "76000" in summary or "76,000" in summary
         assert "UP $0.61" in summary
         assert "DOWN $0.41" in summary
         assert "This contract" in "\n".join(f.name for f in poly.fields)
-        assert any("UP" in f.value for f in poly.fields if "not proven" in f.name)
+        call_fields = [f for f in poly.fields if "RivaL's call" in f.name]
+        assert len(call_fields) == 1
+        assert "Desk Live 2 · 5-minute banded trigger" in call_fields[0].name
+        assert "**UP @ $0.72**" in call_fields[0].value
+        assert "fired 58s in" in call_fields[0].value
         assert "exchange-candle lean" not in summary
-        assert "Verified contract research" in summary
-        assert "not proven to make money" in poly.description.lower()
+        assert "Verified contract research" not in summary
+        assert "Desk's trigger lane" in poly.description
         assert "Browse Kalshi" not in [
             x.label for x in home.children if hasattr(x, "label")
         ]

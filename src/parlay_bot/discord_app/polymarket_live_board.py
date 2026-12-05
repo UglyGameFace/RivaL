@@ -13,6 +13,7 @@ import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
 
 import discord
 
@@ -25,6 +26,7 @@ from parlay_bot.discord_app.polymarket_watch import (
     PolymarketWindowBoard,
     unavailable_text,
 )
+from parlay_bot.perpetuals.desk_feed import EARLIEST_FIRE_S, DeskRelayStore
 from parlay_bot.perpetuals.model_league import Contest, league, league_text, settlement_schema
 from parlay_bot.perpetuals.polymarket_research import ContractCall, PolymarketResearch
 from parlay_bot.storage.hot import RelationalHotStore
@@ -206,6 +208,63 @@ def value_line(call: ContractCall, quote) -> str:
             f"{call.direction} {chance:.0%} → {verdict} (model estimate, unproven).\n")
 
 
+@dataclass(frozen=True)
+class DeskCall:
+    """One Trading Desk Live 2 call from the relay store, as the
+    panel shows it. The Desk fired it; the bot only relays it."""
+
+    call_id: str
+    lane: str
+    label: str
+    asset: str
+    horizon: int
+    direction: str
+    entry_price: float
+    window_start: int
+    window_end: int
+    elapsed_s: float | None = None
+    received_at: datetime | None = None
+    replay: bool = False
+
+    @classmethod
+    def from_panel_row(cls, row: dict) -> DeskCall:
+        received = row.get("received_at")
+        return cls(
+            call_id=str(row["call_id"]), lane=str(row["lane"]),
+            label=str(row["label"]), asset=str(row["asset"]),
+            horizon=int(row["horizon"]), direction=str(row["direction"]),
+            entry_price=float(row["entry_price"]),
+            window_start=int(row["window_start"]),
+            window_end=int(row["window_end"]),
+            elapsed_s=(float(row["elapsed_s"])
+                       if isinstance(row.get("elapsed_s"), (int, float))
+                       else None),
+            received_at=(datetime.fromisoformat(received)
+                         if isinstance(received, str) else None),
+            replay=bool(row.get("replay")),
+        )
+
+
+def _elapsed_text(elapsed_s: float | None) -> str:
+    if elapsed_s is None:
+        return ""
+    seconds = int(elapsed_s)
+    if seconds < 60:
+        return f"fired {seconds}s in"
+    return f"fired {seconds // 60}m {seconds % 60:02d}s in"
+
+
+def desk_ping_text(call: DeskCall) -> str:
+    """The call ping: one short line, nothing else — coin and
+    timeframe, direction, entry price, close time (ET)."""
+    close = datetime.fromtimestamp(call.window_end, UTC).astimezone(
+        ZoneInfo("America/New_York"))
+    clock = (f"{close.strftime('%I').lstrip('0') or '12'}"
+             f":{close.strftime('%M %p')}")
+    return (f"{call.asset} {call.horizon}m — {call.direction.upper()} "
+            f"@ ${call.entry_price:.2f} · closes {clock}")
+
+
 def matching_call(board, call, *, asset: str, horizon: int) -> bool:
     return (
         isinstance(call, ContractCall) and board is not None and board.current is not None
@@ -219,31 +278,38 @@ def live_polymarket_embed(
     board: PolymarketWindowBoard | None, snapshot: ContractCall | None, *,
     asset: str, horizon: int, ai_status: str | None = None,
     formula: dict | None = None, league: dict | None = None,
+    desk_call: DeskCall | None = None,
 ) -> discord.Embed:
     """The live Polymarket panel, in plain words (Nov 11 rewrite).
 
-    Same facts as before: RivaL's first call for this contract is frozen
-    when made, live prices update on their own, a call is "proven" only for
-    the model that passed the contest, and nothing is ever guessed or
-    traded. The old wording ("contract-specific research", "frozen
-    checkpoint", "EWMA volatility") said it in technical terms.
+    The headline call is the Trading Desk's Live 2 call for this
+    contract, relayed from the desk-feed store (owner correction
+    2026-12-05: Live 2 is the winner). The bot's own research /
+    contest forecast never headlines this card — it is not the call
+    anyone acts on. Live prices update on their own, and nothing is
+    ever guessed or traded.
     """
     current = board.current if board is not None else None
-    valid = matching_call(board, snapshot, asset=asset, horizon=horizon)
-    direction = snapshot.direction if valid else "WAIT"
-    champion = league.get("champion") if league else None
-    outranked = not valid or champion != snapshot.model or snapshot.qualified_at_issue is False
-    status = ((f"Test call {direction} (not proven)" if outranked else f"Proven call {direction}")
-              if valid else "No call yet")
+    now = datetime.now(UTC)
+    desk_valid = (
+        desk_call is not None and current is not None
+        and desk_call.asset == asset and desk_call.horizon == horizon
+        and desk_call.window_start == int(current.opens.timestamp())
+        and desk_call.window_end == int(current.closes.timestamp())
+        and desk_call.direction in ("Up", "Down")
+        and now < current.closes
+    )
+    status = (f"Call {desk_call.direction.upper()} @ ${desk_call.entry_price:.2f}"
+              if desk_valid else "No call yet")
     embed = discord.Embed(
         title=f"📡 Polymarket • {asset} • {horizon} min | {status}",
         description=(
-            "RivaL's first call for this contract is locked in when it's made; the "
-            "share prices below keep updating on their own. **Not proven to make money.**"
-            if valid else "**No call for this contract yet.** "
-            + (ai_status or "RivaL makes one early in the contract, once live prices "
-                            "are verified.")
-        ), color=discord.Color.blurple() if valid else discord.Color.orange(),
+            "The Trading Desk's call for this contract fired early and is "
+            "locked in; the share prices below keep updating on their own."
+            if desk_valid else "**No call for this contract yet.** "
+            + (ai_status or "The Desk's Live 2 trigger makes one early in "
+                            "the contract, if the move qualifies.")
+        ), color=discord.Color.blurple() if desk_valid else discord.Color.orange(),
     )
     quote = board.current_quote if board is not None else None
     embed.add_field(
@@ -277,30 +343,26 @@ def live_polymarket_embed(
         embed.add_field(name="🎯 This contract",
                         value="Contract not loaded yet — press Refresh.",
                         inline=False)
-    if valid:
-        label = ("🧠 RivaL's call (test model, not proven)" if outranked
-                 else "🧠 RivaL's call" if snapshot.kind == "model"
-                 else f"🧠 RivaL's {snapshot.kind} call")
-        embed.add_field(name=label, value=(
-            f"**{direction}** • {snapshot.thesis}\n"
-            f"Made <t:{int(snapshot.issued_at.timestamp())}:R>; it never changes as prices "
-            "move, and it's scored on that first call. WAIT means not confident enough "
-            "to call."
+    if desk_valid:
+        elapsed = _elapsed_text(desk_call.elapsed_s)
+        embed.add_field(name=f"🧠 RivaL's call — {desk_call.label}", value=(
+            f"**{desk_call.direction.upper()} @ ${desk_call.entry_price:.2f}**"
+            + (f" · {elapsed}" if elapsed else "")
+            + f" · closes <t:{desk_call.window_end}:R>"
         ), inline=False)
-        embed.add_field(name="⚠️ Limits", value=snapshot.risk, inline=False)
-        if ai_status:
-            embed.add_field(name="AI update", value=ai_status, inline=False)
+        embed.add_field(name="⚠️ Limits", value=(
+            "Paper call only — RivaL never trades. This is the Desk's "
+            "call, relayed exactly as it fired; it is scored on this "
+            "call when the contract closes."), inline=False)
     else:
-        if current is not None:
-            target = current.opens + timedelta(minutes=horizon * .2)
+        if current is not None and now >= current.closes:
+            call_value = "No call this contract — no qualifying move."
+        elif current is not None:
+            earliest = EARLIEST_FIRE_S.get(horizon, 120)
+            opens = int(current.opens.timestamp())
             call_value = (
-                f"No call yet — it comes <t:{int(target.timestamp())}:R>, if live "
-                "prices are fresh then. A missed moment shows as no call, "
-                "never a guess."
-                if datetime.now(UTC) <= target + timedelta(seconds=20) else
-                "This contract got no call (live prices weren't verified in "
-                "time). The next contract gets its own try."
-            )
+                f"No call yet — the Desk call can fire from {earliest}s "
+                f"in (<t:{opens + earliest}:R>) if the move qualifies.")
         else:
             call_value = "No call yet — the contract hasn't loaded."
         embed.add_field(name="🧠 RivaL's call", value=call_value, inline=False)
@@ -340,7 +402,7 @@ def live_polymarket_embed(
     else:
         embed.add_field(name="⏭️ Next contract",
                         value="Next contract not loaded yet.", inline=False)
-    embed.set_footer(text="Research only. No real trades. · Live prices · RivaL's first call is locked")
+    embed.set_footer(text="Research only. No real trades. · Live prices · The Desk's first call is locked")
     return embed
 
 
@@ -423,12 +485,19 @@ class LivePolymarketBoardService:
         self, *, bot: discord.Client, store: LivePolymarketBoardStore,
         reader: PolymarketReader, market: PerpetualMarketStore | None,
         research: PolymarketResearch | None = None,
+        desk_relay: DeskRelayStore | None = None,
     ) -> None:
         self.bot = bot
         self.store = store
         self.reader = reader
         self.market = market
         self.research = research
+        # The headline call source: the Desk relay store on the same
+        # hot store (its own labeled tables, never the bot's ledgers).
+        self.desk_relay = desk_relay or DeskRelayStore(store.store)
+        # (asset, horizon) -> the DeskCall behind the latest render,
+        # kept for the cycle's ping step.
+        self._desk_cache: dict[tuple[str, int], DeskCall | None] = {}
         self._closed = False
         self.dm_view = LivePolymarketDMView(self)
         self._lock = asyncio.Lock()
@@ -520,6 +589,22 @@ class LivePolymarketBoardService:
         await asyncio.gather(*pending, return_exceptions=True)
         self._prime_pending.clear()
 
+    async def _desk_call(
+        self, current, asset: str, horizon: int,
+    ) -> DeskCall | None:
+        """The Desk Live 2 call for this exact contract, if the relay
+        has landed it. One indexed store lookup off the loop; any
+        failure reads as no call, never as a guessed one."""
+        try:
+            row = await asyncio.wait_for(
+                asyncio.to_thread(
+                    self.desk_relay.panel_call, asset, horizon,
+                    int(current.opens.timestamp())),
+                timeout=3)
+        except Exception:  # noqa: BLE001 - unavailable relay is no call
+            return None
+        return DeskCall.from_panel_row(row) if row is not None else None
+
     async def _observation(
         self, asset: str, horizon: int,
     ) -> tuple[discord.Embed, str]:
@@ -544,6 +629,7 @@ class LivePolymarketBoardService:
 
         board = await load_board()
         snapshot = None
+        desk_call = None
         if board is not None:
             if self.research is not None and board.current_quote is not None:
                 snapshot = self.research.observe(board.current_quote)
@@ -555,6 +641,9 @@ class LivePolymarketBoardService:
                 snapshot = self.research.peek(board.current.slug)
             snapshot = await self._qualified_call(board, snapshot, asset, horizon)
             self._live_cache[(asset, horizon)] = (datetime.now(UTC), board, snapshot)
+            if board.current is not None:
+                desk_call = await self._desk_call(board.current, asset, horizon)
+            self._desk_cache[(asset, horizon)] = desk_call
         reading = None
         if self.formula is not None and board is not None and board.current is not None:
             latest = self.formula.latest.get(board.current.slug)
@@ -562,6 +651,7 @@ class LivePolymarketBoardService:
                 reading = latest
         embed = live_polymarket_embed(
             board, snapshot, asset=asset, horizon=horizon, formula=reading,
+            desk_call=desk_call,
             league=self._league_entry(asset, horizon, board.current_quote if board else None),
             ai_status=(self.research.refresh_note(board.current.slug) if snapshot is not None
                        else self.research.status(board.current.slug)
@@ -612,8 +702,8 @@ class LivePolymarketBoardService:
                     notice = "This is an older or inactive panel. Use /rival → Live Panel."
                 elif action == "pings":
                     on = await asyncio.to_thread(self.store.toggle_pings, user_id)
-                    notice = ("🔔 Pings ON: one message for a qualified model's frozen "
-                              "call with a current after-fee edge." if on else
+                    notice = ("🔔 Pings ON: one short message when the Desk's "
+                              "call fires for this contract." if on else
                               "🔕 Pings OFF: the card still updates, but no new messages.")
                 elif action == "record":
                     notice = (f"**{tracker.asset} {tracker.horizon}m on Polymarket**\n"
@@ -741,8 +831,8 @@ class LivePolymarketBoardService:
             )
             return True, (
                 f"Auto-tracking {asset} {horizon}m: live panel moved to the bottom of your DMs. "
-                "The same panel keeps updating live market prices and the first "
-                "frozen model call. You get one ping when each contract's UP/DOWN call is issued."
+                "The same panel keeps updating live market prices and the Desk's "
+                "call for each contract. You get one short ping when it fires."
             )
 
     async def stop(
@@ -930,9 +1020,11 @@ class LivePolymarketBoardService:
                         update(tracker, embed, fingerprint) for tracker in members
                     )))
                     saved = self._live_cache.get(key)
-                    if saved is not None and saved[2] is not None:
+                    desk_call = self._desk_cache.get(key)
+                    if saved is not None and desk_call is not None:
                         await asyncio.gather(*(
-                            self._ping(tracker, saved[1], saved[2]) for tracker in members
+                            self._ping(tracker, saved[1], desk_call)
+                            for tracker in members
                         ))
                     return changed
                 except Exception:  # noqa: BLE001 - independent markets stay live
@@ -943,63 +1035,43 @@ class LivePolymarketBoardService:
                 observe(key, members) for key, members in by_key.items()
             )))
 
-    async def _ping(self, tracker: LivePolymarketTracker, board, call: ContractCall) -> None:
-        """One new DM (which notifies) when a contract's frozen UP/DOWN call is issued.
+    async def _ping(self, tracker: LivePolymarketTracker, board,
+                    call: DeskCall) -> None:
+        """One new DM (which notifies) when the Desk's Live 2 call for
+        the tracked contract lands in the relay store.
 
-        Only fresh calls: issued within the last minute and with more than a
-        minute left, so a restart never pings an old call and nothing pings
-        in a contract's final minute. WAIT never pings. Edits to the live card
-        do not notify on Discord, so this is a separate short message.
+        Freshness is measured on when the relay received the call
+        (within the last minute) with more than a minute of the
+        window left, so a restart never pings an old call and nothing
+        pings in a contract's final minute. Replay rows never ping.
+        Once per contract per user. Edits to the live card do not
+        notify on Discord, so this is a separate one-line message.
         """
         now = datetime.now(UTC)
-        # Every model and every alert path obey the same qualified contest.
-        entry = self._league_entry(tracker.asset, tracker.horizon)
-        if (entry is None or entry.get("champion") != call.model
-                or call.qualified_at_issue is False
-                or call.direction not in ("UP", "DOWN")
-                or not matching_call(board, call, asset=tracker.asset, horizon=tracker.horizon)
-                or not timedelta(0) <= now - call.issued_at <= timedelta(seconds=60)
-                or call.expires - now <= timedelta(seconds=60)
-                or self._pinged.get(tracker.user_id) == call.slug):
+        if (call.direction not in ("Up", "Down")
+                or call.replay
+                or board is None or board.current is None
+                or call.asset != tracker.asset
+                or call.horizon != tracker.horizon
+                or call.window_start != int(board.current.opens.timestamp())
+                or call.window_end != int(board.current.closes.timestamp())
+                or call.received_at is None
+                or not timedelta(0) <= now - call.received_at <= timedelta(seconds=60)
+                or call.window_end - now.timestamp() <= 60
+                or self._pinged.get(tracker.user_id) == call.call_id):
             return
-        quote = board.current_quote
-        if (quote is None or not quote.condition_id or call.condition_id != quote.condition_id
-                or call.settlement_schema != settlement_schema(quote)
-                or not timedelta(0) <= now-quote.quote_at <= timedelta(seconds=25)):
-            return
-        from parlay_bot.perpetuals.model_league import EDGE, STRESS
-        p = call.probability_up
-        cost = quote.up_cost if call.direction == "UP" else quote.down_cost
-        chance_now = p if call.direction == "UP" else 1-p if p is not None else None
-        if (cost is None or chance_now is None or chance_now-cost-STRESS < EDGE):
-            return
-        self._pinged[tracker.user_id] = call.slug
+        self._pinged[tracker.user_id] = call.call_id
         if len(self._pinged) > 2 * MAX_TRACKERS:
-            self._pinged = {tracker.user_id: call.slug}
+            self._pinged = {tracker.user_id: call.call_id}
         current = await asyncio.to_thread(self.store.get, tracker.user_id)
         if current is None or (current.asset, current.horizon) != (tracker.asset, tracker.horizon):
             return
         if not await asyncio.to_thread(self.store.pings_on, tracker.user_id):
             return
-        chance = (f" (model: {call.probability_up * 100:.1f}% UP)"
-                  if call.probability_up is not None else "")
-        quote = board.current_quote
-        price = (f"Polymarket price now: UP ${quote.up_ask:.2f} • DOWN ${quote.down_ask:.2f}\n"
-                 if quote is not None else "")
-        text = (
-            f"🔔 **{tracker.asset} {tracker.horizon}m on Polymarket — call issued: "
-            f"{call.direction}**{chance}\n"
-            f"{price}"
-            f"{value_line(call, quote)}"
-            f"Closes <t:{int(call.expires.timestamp())}:R>. This call is frozen for the "
-            f"whole contract and will not flip.\n"
-            f"{league_text(entry, asset=tracker.asset, horizon=tracker.horizon)}\n"
-            f"[Open live card](https://discord.com/channels/@me/{tracker.channel_id}/"
-            f"{tracker.message_id})"
-        )
         try:
             channel = self.bot.get_partial_messageable(int(tracker.channel_id))
-            await asyncio.wait_for(channel.send(content=text), timeout=5)
+            await asyncio.wait_for(
+                channel.send(content=desk_ping_text(call)), timeout=5)
         except (discord.HTTPException, TimeoutError) as exc:
             _LOG.warning("Live Polymarket call ping failed user=%s reason=%s",
                          tracker.user_id, type(exc).__name__)

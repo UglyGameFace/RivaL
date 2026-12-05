@@ -3626,6 +3626,14 @@ class RivalDiscordClient(discord.Client):
             return
         subscribers = await asyncio.to_thread(relay.subscribed_user_ids)
         for call in pending:
+            if call["lane"] != _desk_feed.LANE:
+                # The other relayed lanes are panel-store only: the
+                # live panel's own pings notify their trackers. This
+                # subscription DM is the btc-15m-live feed only, and
+                # its formatter speaks for that one lane.
+                await asyncio.to_thread(
+                    relay.set_notify_state, call["call_id"], "skipped")
+                continue
             if call["replay"] or int(call["window_end"]) <= now:
                 # Stored for the record, never DM'd: a backfill or a
                 # late arrival must not spam subscribers with a call

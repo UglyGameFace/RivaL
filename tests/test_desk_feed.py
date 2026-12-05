@@ -153,6 +153,79 @@ def test_message_is_plain_words_with_label(tmp_path):
     assert "btc-15m-live" not in text  # never only a lane code
 
 
+def _lane_payload(lane, asset, ws, seconds, **over):
+    payload = {
+        "kind": "desk_call",
+        "call_id": f"{lane}-{ws}-down",
+        "lane": lane,
+        "asset": asset,
+        "window_start": ws,
+        "window_end": ws + seconds,
+        "direction": "Down",
+        "entry_price": 0.76,
+        "mid_price": 0.755,
+        "fired_at": "2026-12-05T00:55:57-05:00",
+        "trigger": {"elapsed_at_trigger_s": 58,
+                    "displacement_pct": 0.1366, "feed": "ws"},
+        "replay": False,
+    }
+    payload.update(over)
+    return payload
+
+
+def test_panel_call_reads_only_the_scopes_own_lane(tmp_path):
+    _, relay = _relay(tmp_path)
+    apply_signed_desk_records(
+        [signed_line(KEY, _lane_payload("xrp-5m-live2", "XRP", WS, 300)),
+         signed_line(KEY, _payload())], relay, **KW)
+    call = relay.panel_call("XRP", 5, WS)
+    assert call is not None
+    assert call["lane"] == "xrp-5m-live2"
+    assert call["label"] == "Desk Live 2 · 5-minute banded trigger"
+    assert call["direction"] == "Down" and call["entry_price"] == 0.76
+    assert call["elapsed_s"] == 58
+    # Another scope's lane is never substituted, and a window with
+    # no relayed call reads as no call.
+    assert relay.panel_call("ETH", 5, WS) is None
+    assert relay.panel_call("XRP", 5, WS + 300) is None
+
+
+def test_panel_call_15m_requires_the_entry_band_stamp(tmp_path):
+    _, relay = _relay(tmp_path)
+    # The original btc-15m-live payload carries no band stamp: it is
+    # stored for the record but is NOT a Live 2 panel call.
+    apply_signed_desk_records([signed_line(KEY, _payload())], relay, **KW)
+    assert relay.get_call("btc-15m-live-1796364900-down") is not None
+    assert relay.panel_call("BTC", 15, WS) is None
+    banded = _lane_payload(
+        "eth-15m-live", "ETH", WS, 900, entry_band=[0.7, 0.9],
+        trigger={"elapsed_at_trigger_s": 121,
+                 "displacement_pct": 0.2057, "feed": "ws"})
+    apply_signed_desk_records([signed_line(KEY, banded)], relay, **KW)
+    call = relay.panel_call("ETH", 15, WS)
+    assert call is not None and call["elapsed_s"] == 121
+    assert "banded trigger" in call["label"]
+
+
+def test_panel_call_60m_is_the_cap_only_lane(tmp_path):
+    _, relay = _relay(tmp_path)
+    apply_signed_desk_records(
+        [signed_line(KEY, _lane_payload("btc-60m-live", "BTC", WS, 3600))],
+        relay, **KW)
+    call = relay.panel_call("BTC", 60, WS)
+    assert call is not None
+    assert call["label"] == "Desk live trigger · 0.90 cap only"
+
+
+def test_validation_rejects_lane_mismatches():
+    with pytest.raises(ValueError):
+        validate_desk_payload(_lane_payload("btc-5m-live2", "ETH", WS, 300))
+    with pytest.raises(ValueError):
+        validate_desk_payload(_lane_payload("btc-5m-live2", "BTC", WS, 900))
+    with pytest.raises(ValueError):
+        validate_desk_payload(_lane_payload("btc-15m-frozen", "BTC", WS, 900))
+
+
 def test_message_marks_replays(tmp_path):
     _, relay = _relay(tmp_path)
     apply_signed_desk_records(

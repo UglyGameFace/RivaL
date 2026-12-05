@@ -138,7 +138,10 @@ async def test_quote_refreshes_edit_only_one_dm_and_send_no_flip_alerts(tmp_path
         hot.close()
 
 
-def test_live_panel_labels_frozen_call_and_keeps_quotes_separate():
+def test_live_panel_ignores_research_call_and_keeps_quotes_separate():
+    """Owner correction 2026-12-05: only the Desk's Live 2 call
+    headlines the panel. A frozen research call passed as the old
+    snapshot renders as no call; the live quotes still show."""
     now = datetime.now(UTC)
     window = PolymarketListedWindow(
         asset="BTC", horizon=5, slug="btc-updown-5m-panel",
@@ -161,7 +164,8 @@ def test_live_panel_labels_frozen_call_and_keeps_quotes_separate():
     frozen = [value for name, value in fields.items()
               if name.startswith("🧠 RivaL's call")]
     assert len(frozen) == 1
-    assert "DOWN" in frozen[0]
+    assert "No call yet" in embed.title
+    assert "DOWN" not in frozen[0] and "Frozen first estimate" not in frozen[0]
     assert "UP $0.07" in fields["💰 Share prices now"]
     assert "DOWN $0.94" in fields["💰 Share prices now"]
     assert all("Call changed" not in name for name in fields)

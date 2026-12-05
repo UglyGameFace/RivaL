@@ -2362,9 +2362,12 @@ class GuidedHome(discord.ui.View):
                 reading = (formula.latest.get(board.current.slug)
                            if formula is not None and board is not None and board.current is not None
                            else None)
+                desk_cache = getattr(service, "_desk_cache", None)
+                desk_call = (desk_cache.get((self.coin, self.horizon))
+                             if isinstance(desk_cache, dict) else None)
                 embed = live_polymarket_embed(
                     board, call, asset=self.coin, horizon=self.horizon,
-                    league=entry, formula=reading,
+                    league=entry, formula=reading, desk_call=desk_call,
                 )
                 embed.add_field(name="🔔 Your tracking", value=tracking, inline=False)
             elif source == "kalshi":

@@ -53,6 +53,11 @@ def hot(request, tmp_path):
 
 @pytest.mark.asyncio
 def test_issued_call_only_matches_its_exact_source_window():
+    """The panel's headline is the Desk's Live 2 call, and only when
+    it belongs to this exact contract window. The research call
+    never headlines, exact window or not (owner correction
+    2026-12-05)."""
+    from parlay_bot.discord_app.polymarket_live_board import DeskCall
     current = notice()
     listing = poly.PolymarketListedWindow(
         current.asset, current.horizon, current.slug, current.issued,
@@ -62,16 +67,30 @@ def test_issued_call_only_matches_its_exact_source_window():
     call = ContractCall(current.slug, current.asset, current.horizon,
                         datetime.now(UTC), current.expires, "DOWN", "test:free",
                         "Exact-contract assessment", "Unvalidated", "a" * 64)
-    correct = live_polymarket_embed(board, call, asset="BTC", horizon=5)
-    assert "Test call DOWN" in correct.title and "not proven" in correct.title
-    assert any("DOWN" in f.value for f in correct.fields if "not proven" in f.name)
-    assert "Not proven to make money" in correct.description
+    desk = DeskCall(
+        call_id="btc-5m-live2-x-down", lane="btc-5m-live2",
+        label="Desk Live 2 · 5-minute banded trigger", asset="BTC",
+        horizon=5, direction="Down", entry_price=0.76,
+        window_start=int(current.issued.timestamp()),
+        window_end=int(current.expires.timestamp()), elapsed_s=58,
+    )
+    correct = live_polymarket_embed(board, call, asset="BTC", horizon=5,
+                                    desk_call=desk)
+    assert "Call DOWN @ $0.76" in correct.title
+    assert any("DOWN @ $0.76" in f.value for f in correct.fields
+               if "RivaL's call" in f.name)
+    assert "Exact-contract assessment" not in str(correct.to_dict())
     assert "calibrated" not in correct.description
-    for foreign in (replace(call, slug="other-market"),
-                    replace(call, horizon=15), replace(call, expires=datetime.now(UTC)-timedelta(seconds=1))):
-        rejected = live_polymarket_embed(board, foreign, asset="BTC", horizon=5)
+    # The research call alone never headlines.
+    research_only = live_polymarket_embed(board, call, asset="BTC", horizon=5)
+    assert "No call yet" in research_only.title
+    for foreign in (replace(desk, window_start=desk.window_start + 300,
+                            window_end=desk.window_end + 300),
+                    replace(desk, horizon=15), replace(desk, asset="ETH")):
+        rejected = live_polymarket_embed(board, call, asset="BTC", horizon=5,
+                                         desk_call=foreign)
         assert "No call yet" in rejected.title
-        assert not any("model call" in f.name for f in rejected.fields)
+        assert not any("DOWN @ $0.76" in f.value for f in rejected.fields)
 
 
 @pytest.mark.asyncio

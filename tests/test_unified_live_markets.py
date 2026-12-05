@@ -109,7 +109,7 @@ async def test_live_desk_shows_actual_verified_market_and_switches_provider_in_p
         assert "fired 58s in" in call_fields[0].value
         assert "exchange-candle lean" not in summary
         assert "Verified contract research" not in summary
-        assert "Desk's trigger lane" in poly.description
+        assert "Trading Desk's call" in poly.description
         assert "Browse Kalshi" not in [
             x.label for x in home.children if hasattr(x, "label")
         ]

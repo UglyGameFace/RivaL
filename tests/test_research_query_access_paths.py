@@ -29,8 +29,6 @@ def test_hot_query_indexes_are_exact_and_reentrant(tmp_path):
     store, monitor = _prepare(tmp_path)
     try:
         with store.connect() as conn:
-            assert _columns(conn, "idx_rival_model_shadow_recent_hit") == [
-                "asset", "horizon_minutes", "issued_at", "family"]
             assert _columns(conn, "idx_rival_model_shadow_recent_hit_cover") == [
                 "asset", "horizon_minutes", "issued_at", "family",
                 "venue", "probability_up", "outcome_up"]
@@ -39,18 +37,20 @@ def test_hot_query_indexes_are_exact_and_reentrant(tmp_path):
             assert _columns(conn, "idx_perp_forward_intel_target") == [
                 "asset", "horizon_minutes", "target_opened_at", "model_version",
                 "issued_at"]
-            sql = conn.execute(
-                "SELECT sql FROM sqlite_master WHERE name=?",
-                ("idx_rival_model_shadow_recent_hit",),
-            ).fetchone()["sql"]
-            assert "WHERE settled_at IS NOT NULL" in sql
-            assert "outcome_up IN (0,1)" in sql
             cover_sql = conn.execute(
                 "SELECT sql FROM sqlite_master WHERE name=?",
                 ("idx_rival_model_shadow_recent_hit_cover",),
             ).fetchone()["sql"]
             assert "WHERE settled_at IS NOT NULL" in cover_sql
             assert "outcome_up IN (0,1)" in cover_sql
+            # The non-cover originals were dropped on the production
+            # database (2026-12-05) as exact-prefix duplicates of their
+            # _cover twins; startup DDL must not recreate them.
+            for dropped in ("idx_rival_model_shadow_recent_hit",
+                            "idx_rival_model_shadow_lab_scored"):
+                assert conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name=?",
+                    (dropped,)).fetchone() is None
         monitor._initialize_schema()  # startup DDL is idempotent
         with store.connect() as conn:
             assert _columns(conn, "idx_perp_forward_intel_target")[2] == (
@@ -90,7 +90,7 @@ def test_hot_queries_use_time_bound_and_target_indexes(tmp_path):
                      AND model_version=? AND issued_at<=?""",
                 ("BTC", 5, now.isoformat(), MODEL, now.isoformat()),
             ).fetchall()
-        assert "idx_rival_model_shadow_recent_hit" in " ".join(
+        assert "idx_rival_model_shadow_recent_hit_cover" in " ".join(
             str(row["detail"]) for row in hit_plan)
         assert "idx_perp_forward_score_recent" in " ".join(
             str(row["detail"]) for row in summary_plan)
@@ -129,16 +129,6 @@ def test_model_lab_scored_review_uses_targeted_partial_index(tmp_path, monkeypat
         assert scores is not None and set(scores) == set(families)
         assert len(captured) == 1
         with store.connect() as conn:
-            assert _columns(conn, "idx_rival_model_shadow_lab_scored") == [
-                "horizon_minutes", "family", "asset", "issued_at"
-            ]
-            definition = conn.execute(
-                "SELECT sql FROM sqlite_master WHERE name=?",
-                ("idx_rival_model_shadow_lab_scored",),
-            ).fetchone()["sql"]
-            assert "settled_at IS NOT NULL" in definition
-            assert "model_brier BETWEEN 0 AND 1" in definition
-            assert "incumbent_brier BETWEEN 0 AND 1" in definition
             # The cover twin carries every column the score read evaluates,
             # so PostgreSQL can answer it index-only instead of fetching
             # each of the ~260k window rows from the heap (7-11 s per
@@ -159,13 +149,13 @@ def test_model_lab_scored_review_uses_targeted_partial_index(tmp_path, monkeypat
                 plan = conn.execute(
                     "EXPLAIN QUERY PLAN " + sql, params,
                 ).fetchall()
-                assert "idx_rival_model_shadow_lab_scored" in " ".join(
+                assert "idx_rival_model_shadow_lab_scored_cover" in " ".join(
                     str(row["detail"]) for row in plan
                 ), (sql, [str(row["detail"]) for row in plan])
         # Existing startup DDL must not duplicate or invalidate the index.
         monitor._initialize_schema()
         with store.connect() as conn:
-            assert _columns(conn, "idx_rival_model_shadow_lab_scored")[0] == (
+            assert _columns(conn, "idx_rival_model_shadow_lab_scored_cover")[0] == (
                 "horizon_minutes"
             )
     finally:

@@ -11,7 +11,9 @@ import pytest
 
 from parlay_bot.perpetuals.polymarket_trigger import (
     BASE_VARIANT,
+    REST_SHADOW_ENV,
     PolymarketTriggerChallenger,
+    rest_shadow_enabled,
     watch_window,
 )
 from parlay_bot.perpetuals.polymarket_trigger_ws import (
@@ -239,7 +241,36 @@ def test_watch_window_ws_fires_and_stamps_ws(tmp_path):
     assert feed.stopped is True
 
 
-def test_watch_window_ws_parity_agrees_when_shadow_also_fires(tmp_path):
+def test_rest_shadow_flag_defaults_off(monkeypatch):
+    monkeypatch.delenv(REST_SHADOW_ENV, raising=False)
+    assert rest_shadow_enabled() is False
+    monkeypatch.setenv(REST_SHADOW_ENV, "0")
+    assert rest_shadow_enabled() is False
+    monkeypatch.setenv(REST_SHADOW_ENV, "1")
+    assert rest_shadow_enabled() is True
+    monkeypatch.setenv(REST_SHADOW_ENV, "true")
+    assert rest_shadow_enabled() is True
+
+
+def test_watch_window_ws_no_parity_rows_by_default(tmp_path, monkeypatch):
+    # The REST parity shadow is gated OFF by default: a WS window with
+    # a parity recorder still fires and stamps ws, but no shadow runs,
+    # so no parity row is written.
+    monkeypatch.delenv(REST_SHADOW_ENV, raising=False)
+    store, challenger = _challenger(tmp_path, "ws-noshadow.sqlite")
+    parity = TriggerParityRecorder(store)
+    clock = _Clock(WS + 130)
+    feed = _live_feed(clock)
+    result = asyncio.run(_run_ws_watch(
+        challenger, clock, feed, parity=parity))
+    assert result["outcome"] == "fired" and result["feed"] == "ws"
+    assert challenger.summary()["calls"] == 1
+    assert parity.summary()["windows_compared"] == 0
+
+
+def test_watch_window_ws_parity_agrees_when_shadow_also_fires(
+        tmp_path, monkeypatch):
+    monkeypatch.setenv(REST_SHADOW_ENV, "1")
     store, challenger = _challenger(tmp_path)
     parity = TriggerParityRecorder(store)
     clock = _Clock(WS + 130)
@@ -253,7 +284,9 @@ def test_watch_window_ws_parity_agrees_when_shadow_also_fires(tmp_path):
     assert summary["feeds"] == ["ws"]
 
 
-def test_watch_window_ws_parity_records_disagreement(tmp_path):
+def test_watch_window_ws_parity_records_disagreement(
+        tmp_path, monkeypatch):
+    monkeypatch.setenv(REST_SHADOW_ENV, "1")
     store, challenger = _challenger(tmp_path)
     parity = TriggerParityRecorder(store)
     clock = _Clock(WS + 130)

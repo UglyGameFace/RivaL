@@ -61,6 +61,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -93,6 +94,20 @@ TRIGGER_MAX_MID = 0.90
 TRIGGER_MAX_BOOK_AGE_S = 10.0
 TRIGGER_MIN_ASK_DEPTH = 100.0
 MAX_CONSECUTIVE_POLL_FAILURES = 3
+
+REST_SHADOW_ENV = "RIVAL_POLY_TRIGGER_REST_SHADOW"
+
+
+def rest_shadow_enabled() -> bool:
+    """Opt-in env flag for the REST parity shadow: only an explicit
+    truthy value enables it. The shadow records nothing of its own —
+    it exists only to fill one parity row per window — and it polls
+    REST on the shared reader client for every scope, so it is OFF
+    by default (owner order 2026-12-04, after the live reader
+    timeouts). Set ``RIVAL_POLY_TRIGGER_REST_SHADOW=1`` to re-enable
+    parity collection."""
+    return os.environ.get(REST_SHADOW_ENV, "").strip().lower() in (
+        "1", "true", "yes", "on")
 
 # ---- Frozen Skeptic constants (Desk lane_engine) ----
 COINFLIP_BAND = (0.47, 0.53)
@@ -579,8 +594,10 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
     rows stamped ``ws``; a stream down > 15s (or no spot ticker 15s
     into the window) falls back to REST polls FOR THE REST OF THE
     WINDOW, stamped ``rest-fallback``. While the WS path runs, a REST
-    shadow evaluation (same rule, records nothing) feeds one parity
-    row per variant at window end when ``parity_recorder`` is given.
+    shadow evaluation (same rule, records nothing) can feed one parity
+    row per variant at window end when ``parity_recorder`` is given —
+    but only when the opt-in ``RIVAL_POLY_TRIGGER_REST_SHADOW`` flag
+    is on; it is gated OFF by default (see ``rest_shadow_enabled``).
     Returns a summary dict with a per-variant outcome map."""
     from parlay_bot.perpetuals.polymarket_trigger_ws import (
         DOWN_THRESHOLD_S,
@@ -843,7 +860,7 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
             feed_stats = {"fallback_reason": f"feed_start_failed:{exc}"}
     if feed is not None:
         feed_label = "ws"
-        if parity_recorder is not None:
+        if parity_recorder is not None and rest_shadow_enabled():
             shadow_task = asyncio.create_task(run_rest_shadow())
         watch_start_mono = mono_fn()
         reference = None

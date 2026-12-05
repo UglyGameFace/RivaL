@@ -220,10 +220,6 @@ class ShadowModelCompetition:
             -- (1.0 s on production). This range reads only the 2-hour window.
             CREATE INDEX IF NOT EXISTS idx_rival_model_shadow_venue_issued
                 ON rival_model_shadow_forecasts (venue,issued_at);
-            CREATE INDEX IF NOT EXISTS idx_rival_model_shadow_recent_hit
-                ON rival_model_shadow_forecasts (asset,horizon_minutes,issued_at,family)
-                WHERE settled_at IS NOT NULL AND outcome_up IN (0,1)
-                  AND probability_up BETWEEN 0 AND 1 AND probability_up<>0.5;
             -- The board's hit-rate aggregate also filters on venue and
             -- evaluates probability_up/outcome_up per row, none of which
             -- the index above carries: every candidate row cost a heap
@@ -242,12 +238,6 @@ class ShadowModelCompetition:
             -- choose four families across assets for one horizon. Restrict
             -- index entries to those scored rows and make the equality
             -- dimensions precede the issued-at range.
-            CREATE INDEX IF NOT EXISTS idx_rival_model_shadow_lab_scored
-                ON rival_model_shadow_forecasts
-                (horizon_minutes,family,asset,issued_at)
-                WHERE settled_at IS NOT NULL AND outcome_up IN (0,1)
-                  AND model_brier BETWEEN 0 AND 1
-                  AND incumbent_brier BETWEEN 0 AND 1;
             -- The lab review's score read also evaluates target_opened_at,
             -- venue, contract, settled_at and both Brier columns per row,
             -- none of which the index above carries: with ~260k scored

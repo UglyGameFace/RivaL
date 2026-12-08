@@ -200,11 +200,18 @@ class Settings(BaseSettings):
     # Model Lab refill: review() opens a replacement design when one
     # closes. Stopped 2026-11-19 by the price-first pivot; resumed
     # 2026-11-25 on the owner's direct order (trials resume).
-    rival_lab_refill_enabled: bool = Field(default=True)
+    # Stopped again 2026-12-08 on the owner's direct order (variation
+    # freeze): the pooled short-horizon direction model measured below
+    # its own historical UP-rate baseline over the latest 7-day
+    # exchange sample, so no new variations open while the registered
+    # late-window test finishes under its frozen rules. Experiments
+    # and families already open still advance, score and close.
+    rival_lab_refill_enabled: bool = Field(default=False)
     # Scheduled variants: the research-loop driver opens new scheduled
     # variants as well as advancing and closing experiments already
     # open. Stopped 2026-11-19; resumed 2026-11-25 with the trials.
-    rival_scheduled_variants_enabled: bool = Field(default=True)
+    # Stopped again 2026-12-08 under the same variation freeze above.
+    rival_scheduled_variants_enabled: bool = Field(default=False)
     rival_shadow_eval_seconds: int = Field(default=3600, ge=900, le=21600)
 
     # Private bot: only these Discord user IDs (comma-separated) may use it.

@@ -19,6 +19,16 @@ Pins the resumed state at the shipped defaults:
 
 Promotion gates are untouched by the resume: issuance only lets
 evidence accrue again.
+
+Update 2026-12-08 (variation freeze, the owner's direct order): the
+pooled short-horizon direction model measured below its own
+historical UP-rate baseline over the latest 7-day exchange sample,
+so the two new-variation intakes (Model Lab refill, scheduled
+variants) are frozen at the shipped defaults again while the
+registered late-window test finishes under its frozen rules. The
+tests below pin the frozen defaults; experiments and families
+already open still advance, score and close, and settlement and
+grading of already-issued forecasts are untouched.
 """
 from __future__ import annotations
 
@@ -46,13 +56,14 @@ _FLAG_ENV = (
 )
 
 
-def test_config_defaults_reopen_the_intakes(monkeypatch):
+def test_config_defaults_freeze_the_variation_intakes(monkeypatch):
     for name in _FLAG_ENV:
         monkeypatch.delenv(name, raising=False)
     settings = Settings(_env_file=None)
-    # The two intakes the stop closed are open again.
-    assert settings.rival_lab_refill_enabled is True
-    assert settings.rival_scheduled_variants_enabled is True
+    # The 2026-12-08 variation freeze closes the two new-variation
+    # intakes at the shipped defaults.
+    assert settings.rival_lab_refill_enabled is False
+    assert settings.rival_scheduled_variants_enabled is False
     # Track 1 convergence collection stays on, untouched.
     assert settings.rival_convergence_quotes_enabled is True
     # The research loop still advances and closes open experiments.
@@ -209,8 +220,9 @@ async def test_tick_opens_at_default_and_nothing_when_disabled(tmp_path, monkeyp
     finally:
         store.close()
     # Default leg (fresh store): production wires the driver's flag
-    # from Settings (bot.py), and at the resumed default that is on,
-    # so the same tick opens.
+    # from Settings (bot.py); under the 2026-12-08 variation freeze
+    # the shipped default is off, so the same tick opens nothing.
+    # Explicitly enabled, the tick still opens as before.
     (tmp_path / "default").mkdir()
     store = _store(tmp_path / "default")
     try:
@@ -218,6 +230,10 @@ async def test_tick_opens_at_default_and_nothing_when_disabled(tmp_path, monkeyp
             store, drive=_FakeDrive(), now=NOW,
             scheduled_variants_enabled=(
                 Settings(_env_file=None).rival_scheduled_variants_enabled))
+        assert out["status"] == "nothing_to_advance", out
+        out = await drive_research_loop_tick(
+            store, drive=_FakeDrive(), now=NOW,
+            scheduled_variants_enabled=True)
         assert out["status"] == "opened", out
     finally:
         store.close()

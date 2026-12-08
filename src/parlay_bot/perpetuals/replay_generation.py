@@ -1545,8 +1545,14 @@ def read_results_for_board(store) -> dict:
         f" verdict, graded_rows, calls, days, evaluated_at, detail_json"
         f" FROM {RESULTS_TABLE} ORDER BY evaluated_at DESC", ()))
     latest: dict[str, dict] = {}
+    decided_at: dict[str, object] = {}
     for raw in rows:
         item = dict(raw)
+        # Rows arrive newest first, so the first verdict-bearing row
+        # per candidate is when its current verdict was decided; a
+        # later verdict-less re-grade must not erase that time.
+        if item.get("verdict") and item["candidate_id"] not in decided_at:
+            decided_at[item["candidate_id"]] = item["evaluated_at"]
         if item["candidate_id"] not in latest:
             try:
                 detail = json.loads(item.get("detail_json") or "{}")
@@ -1573,6 +1579,12 @@ def read_results_for_board(store) -> dict:
                 "graded_rows": int(item["graded_rows"]),
                 "calls": int(item["calls"]), "days": int(item["days"]),
                 "evaluated_at": item["evaluated_at"],
+                "decided_at": None,  # patched after the scan below
+                "net_cents_per_call": (
+                    round(100 * detail["calls_mean_net"], 1)
+                    if isinstance(detail.get("calls_mean_net"),
+                                  (int, float))
+                    else None),
                 "blocker": _candidate_blocker(
                     item["candidate_id"], item["status"], detail),
                 "blocker_short": _candidate_blocker_short(
@@ -1589,6 +1601,8 @@ def read_results_for_board(store) -> dict:
                 "floors": floors,
                 "progress": progress,
             }
+    for cid, entry in latest.items():
+        entry["decided_at"] = decided_at.get(cid)
     return {"candidates": list(latest.values())}
 
 
@@ -1616,6 +1630,10 @@ def import_phase1_reports(reports: list[dict]) -> list[dict]:
                     "days": score.get("days") or 0,
                     "evaluated_at": evaluated_at,
                     "detail": {"legs": cand.get("legs"),
+                               "calls_mean_net": (
+                                   (score.get("calls") or {}).get("mean_net")
+                                   if isinstance(score.get("calls"), dict)
+                                   else None),
                                "imported_from": "phase1-report"},
                 })
         elif screen == "X1-X5":
@@ -1635,6 +1653,10 @@ def import_phase1_reports(reports: list[dict]) -> list[dict]:
                     "days": score.get("days") or 0,
                     "evaluated_at": evaluated_at,
                     "detail": {"artifact_sha256": scope.get("artifact_sha256"),
+                               "calls_mean_net": (
+                                   (score.get("calls") or {}).get("mean_net")
+                                   if isinstance(score.get("calls"), dict)
+                                   else None),
                                "imported_from": "phase1-report"},
                 })
         elif screen == "R3":

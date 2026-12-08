@@ -65,7 +65,9 @@ from parlay_bot.parlays.builder import ParlayBuilder
 from parlay_bot.perpetuals import host_memory
 from parlay_bot.perpetuals.archive_model import (
     ArchiveModelSet,
+    FactoryModelSet,
     is_archive_document,
+    is_factory_document,
 )
 from parlay_bot.perpetuals.autonomous import AutonomousResearch
 from parlay_bot.perpetuals.binance_history_recovery import BinanceHistoryRecovery
@@ -4280,6 +4282,15 @@ class RivalDiscordClient(discord.Client):
             market.regime2_models = Regime2ModelSet(self.store)
         return market.regime2_models
 
+    def _factory_model_set(self):
+        """The same factory model set the forecast cycle serves from."""
+        if self.perp_collector is None:
+            return None
+        market = self.perp_collector.market
+        if getattr(market, "factory_models", None) is None:
+            market.factory_models = FactoryModelSet(self.store)
+        return market.factory_models
+
     async def _benefit_loop(self) -> None:
         """Keep Bot Performance's slow scorecards ready.
 
@@ -4776,6 +4787,9 @@ class RivalDiscordClient(discord.Client):
                 xmarket_set = self._xmarket_model_set()
                 if xmarket_set is not None:
                     known |= await asyncio.to_thread(xmarket_set.imported_file_ids)
+                factory_set = self._factory_model_set()
+                if factory_set is not None:
+                    known |= await asyncio.to_thread(factory_set.imported_file_ids)
                 for _ in range(12):
                     items, next_cursor = await asyncio.wait_for(
                         self.research_drive.read_verified_research_candidates(
@@ -4796,6 +4810,31 @@ class RivalDiscordClient(discord.Client):
                                         _LOG.info("RivaL imported pooled model %s", file_id)
                             except (ValueError, UnicodeError):
                                 _LOG.warning("RivaL pooled model failed verification")
+                            continue
+                        if is_factory_document(payload):
+                            # Factory artifacts are verified by
+                            # validate_factory_document(): known feature
+                            # contract and digest, calibration evaluated,
+                            # offline gates passed, family registered and
+                            # active, training window clear of the locked
+                            # holdout. This branch runs BEFORE the archive
+                            # branch on purpose: factory documents carry
+                            # the archive schema string, so the archive
+                            # probe would claim them first and they would
+                            # land in the archive set, whose pin never
+                            # serves a factory family. The Drive-manifest
+                            # byte cross-check does not apply here (same
+                            # known Phase 2 limitation as archive_v1).
+                            try:
+                                factory = self._factory_model_set()
+                                if factory is not None:
+                                    added = await asyncio.to_thread(
+                                        factory.import_document, file_id, payload,
+                                    )
+                                    if added:
+                                        _LOG.info("RivaL imported factory model %s", file_id)
+                            except (ValueError, UnicodeError):
+                                _LOG.warning("RivaL factory model failed verification")
                             continue
                         if is_archive_document(payload):
                             # Archive artifacts are verified by

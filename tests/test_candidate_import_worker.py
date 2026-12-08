@@ -67,6 +67,9 @@ async def test_optional_model_import_recovers_startup_pool_failure(monkeypatch):
         def _xmarket_model_set(self):
             return None
 
+        def _factory_model_set(self):
+            return None
+
         def is_closed(self):
             return self.closed
 
@@ -165,6 +168,9 @@ async def test_xmarket_published_fit_is_imported_and_issued_by_actual_worker(
 
         def _xmarket_model_set(self):
             return models
+
+        def _factory_model_set(self):
+            return None
 
     client = Client()
     waits = []

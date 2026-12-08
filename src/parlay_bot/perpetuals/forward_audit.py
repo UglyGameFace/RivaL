@@ -20,6 +20,13 @@ from parlay_bot.perpetuals.archive_model import (
     archive_calls,
     build_contract_vectors,
     factory_calls_all,
+    factory_timing_calls_all,
+)
+from parlay_bot.perpetuals.factory_timing import (
+    TIMING_ASSETS,
+    TIMING_HORIZON_MINUTES,
+    FactoryTimingLedger,
+    leg_state_at,
 )
 from parlay_bot.perpetuals.calibrated_challenger import CalibratedIncumbent
 from parlay_bot.perpetuals.cross_model import CrossModel
@@ -183,6 +190,15 @@ ISSUE_VOLCAL_V1_CHALLENGERS = True
 # the fits, code and stored forecasts stay. Flip back only with a
 # retrained fit and a fresh owner decision.
 ISSUE_XMARKET_V1_CHALLENGERS = False
+# factory leg-timing shadow issuance (owner-approved 2026-12-07): the
+# registry's leg_end_timing families (M9) issue prospective timing
+# forecasts into their own timing ledger (factory_timing), never into
+# the directional shadow ledger -- their probability is P(the live DC
+# leg ends within the horizon), not a direction. First lane: BTC/ETH
+# at 15 minutes, one forecast per stream per 15-minute window. Shadow
+# only; no promotion wiring for the timing family in this build.
+# Kill switch for issuance; existing rows keep settling either way.
+ISSUE_FACTORY_TIMING_CHALLENGERS = True
 # regime live-learning shadow issuance (spec
 # rival-regime-live-learning-spec-20261108, D8): each live family issues
 # its own learner's call as a shadow forecast only on trending cycles
@@ -506,6 +522,19 @@ class ForwardAccuracyMonitor:
                 self.market.factory_models = current
             except Exception:  # noqa: BLE001 - optional challenger only
                 _LOG.exception("RivaL factory model registry unavailable")
+                return None
+        return current
+
+    def _factory_timing_ledger(self):
+        """The factory timing ledger (None if its table is unavailable)."""
+        current = self.__dict__.get("_factory_timing")
+        if current is None:
+            try:
+                current = FactoryTimingLedger(self.store)
+                current.initialize()
+                self._factory_timing = current
+            except Exception:  # noqa: BLE001 - optional challenger only
+                _LOG.exception("RivaL factory timing ledger unavailable")
                 return None
         return current
 
@@ -1297,6 +1326,23 @@ class ForwardAccuracyMonitor:
         pooled_set = self._pooled_models()
         archive_set = self._archive_models()
         factory_set = self._factory_models()
+        # Factory timing settlement runs once per cycle, before any new
+        # issuance: replay the DC leg series over each due stream's
+        # persisted candles and grade the forecast exactly once. Cheap
+        # and bounded (at most 500 due rows, one 1000-bar replay per
+        # due stream); a failure here never blocks the cycle.
+        if ISSUE_FACTORY_TIMING_CHALLENGERS:
+            try:
+                timing_ledger = self._factory_timing_ledger()
+                if timing_ledger is not None:
+                    timing_ledger.settle_due(
+                        lambda v, c, q, as_of: persisted_candles(
+                            self.market.recent_candles(
+                                venue=v, contract=c, quote=q,
+                                interval_minutes=5, count=1000, as_of=as_of)),
+                        now=stamp)
+            except Exception:  # noqa: BLE001 - optional challenger only
+                _LOG.exception("RivaL factory timing settlement unavailable")
         gbm_set = self._gbm_models()
         regime2_set = self._regime2_models()
         volcal_set = self._volcal_models()
@@ -1654,6 +1700,46 @@ class ForwardAccuracyMonitor:
                                     else archive_vector),
                             now=stamp,
                         )
+                    # Factory leg-timing families (M9): prospective
+                    # timing forecasts go to their own ledger, never
+                    # into the challenger tuple above (that ledger
+                    # grades direction). One forecast per stream per
+                    # 15-minute window: issue only when the anchor bar
+                    # -- the last closed 5-minute bar -- closes on a
+                    # 15-minute boundary; the ledger's primary key is
+                    # the backstop against duplicate windows.
+                    if (ISSUE_FACTORY_TIMING_CHALLENGERS
+                            and archive_vector is not None
+                            and horizon == TIMING_HORIZON_MINUTES
+                            and asset in TIMING_ASSETS):
+                        try:
+                            anchor = utc(last.opened_at) + timedelta(
+                                minutes=5)
+                            if (anchor.minute % 15 == 0 and anchor.second == 0
+                                    and anchor.microsecond == 0):
+                                timing_items = factory_timing_calls_all(
+                                    factory_set, asset=asset, horizon=horizon,
+                                    vector=(factory_vectors
+                                            if factory_vectors is not None
+                                            else archive_vector),
+                                    now=stamp,
+                                )
+                                if timing_items:
+                                    timing_ledger = (
+                                        self._factory_timing_ledger())
+                                    if timing_ledger is not None:
+                                        timing_ledger.record_calls(
+                                            timing_items, venue=venue,
+                                            contract=contract, quote=quote,
+                                            asset=asset, horizon=horizon,
+                                            anchor_at=anchor,
+                                            issued_at=issued_at,
+                                            leg_state=leg_state_at(
+                                                [c.close_price
+                                                 for c in candles]))
+                        except Exception:  # noqa: BLE001 - optional challenger only
+                            _LOG.exception(
+                                "RivaL factory timing issuance unavailable")
                     gbm_items = ()
                     if archive_vector is not None and ISSUE_GBM_V1_CHALLENGERS:
                         gbm_items = gbm_calls(

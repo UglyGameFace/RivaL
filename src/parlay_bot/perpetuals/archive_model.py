@@ -410,6 +410,32 @@ def build_contract_vectors(candles, *, asset: str, btc_candles=None,
     return vectors
 
 
+def is_factory_document(payload: bytes) -> bool:
+    """Cheap routing probe for factory artifacts in the import loop.
+
+    Factory documents carry the archive schema string, so the archive
+    probe would claim them first if the factory branch did not run
+    before it; they would then land in the archive set, whose pin never
+    serves a factory family. A payload is a factory document only when
+    its top-level ``factory`` block names a method and family -- the
+    full validation stays in ``validate_factory_document``.
+    """
+    if b'"factory"' not in payload[:8192]:
+        return False
+    try:
+        doc = json.loads(payload)
+    except (ValueError, UnicodeError):
+        return False
+    if not isinstance(doc, dict):
+        return False
+    block = doc.get("factory")
+    return (
+        isinstance(block, dict)
+        and isinstance(block.get("family"), str)
+        and isinstance(block.get("method_id"), str)
+    )
+
+
 def issuance_enabled(family: str) -> bool:
     """Per-family kill switch: ISSUE_<FAMILY>_CHALLENGERS, default ON."""
     raw = os.getenv(f"ISSUE_{family.upper()}_CHALLENGERS")
@@ -478,6 +504,14 @@ class FactoryModelSet:
                 )"""
             )
         self._ready = True
+
+    def imported_file_ids(self) -> frozenset[str]:
+        self.initialize()
+        with self.store.connect() as conn:
+            rows = conn.execute(
+                "SELECT drive_file_id FROM rival_factory_models"
+            ).fetchall()
+        return frozenset(str(r["drive_file_id"]) for r in rows)
 
     def import_document(self, file_id: str, payload: bytes) -> int:
         doc = validate_factory_document(json.loads(payload))
@@ -628,6 +662,37 @@ def factory_calls_all(model_set, *, asset: str, horizon: int, vector,
     items: list[dict] = []
     for entry in load_registry().active_entries():
         if entry.label != "directional":
+            continue
+        if asset not in entry.assets or horizon not in entry.horizons:
+            continue
+        items.extend(factory_calls(
+            model_set, family=entry.family, asset=asset, horizon=horizon,
+            vector=vector, now=now))
+    return items
+
+
+def factory_timing_calls_all(model_set, *, asset: str, horizon: int, vector,
+                             now: datetime | None = None) -> list[dict]:
+    """Shadow calls for every active leg_end_timing registry family.
+
+    The mirror of ``factory_calls_all`` for the non-directional label
+    kinds: entries whose label is ``leg_end_timing`` (M9) are served
+    here, and only here. Their probability is P(the live DC leg ends
+    within the horizon) -- a timing forecast, never a direction -- so
+    the caller writes these items to the timing ledger
+    (``factory_timing.FactoryTimingLedger``), never to the directional
+    shadow ledger that ``factory_calls_all`` feeds. Directional
+    entries are never served here, exactly as timing entries are never
+    served there; the split is by registry label, pinned by tests on
+    both sides.
+    """
+    if model_set is None or vector is None:
+        return []
+    from parlay_bot.research.factory import load_registry
+
+    items: list[dict] = []
+    for entry in load_registry().active_entries():
+        if entry.label != "leg_end_timing":
             continue
         if asset not in entry.assets or horizon not in entry.horizons:
             continue

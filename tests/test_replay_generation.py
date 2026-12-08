@@ -477,7 +477,10 @@ def test_workbench_text_states():
     assert "Book model · all book signals" not in text
     assert "1 killed candidate(s) hidden from this active table" in text
     full = workbench_text(record, full=True)
-    assert "Killed: Book model · all book signals." in full
+    # The stopped record now carries the candidate's recorded standing
+    # (days, decision and grade times) after its name (2026-12-08).
+    assert "Killed: Book model · all book signals (" in full
+    assert "14 days · graded 2026-11-20" in full
     assert len(full) <= 1024
 
 

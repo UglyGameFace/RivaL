@@ -918,6 +918,30 @@ def _closest_candidate(candidates: list[dict]) -> tuple[dict, str] | None:
     return best[2], best[3]
 
 
+def _candidate_stats(cand: dict, *, compact: bool = False) -> str:
+    """Recorded standing for one candidate: distinct days, net
+    cents per call, the recorded grade time and, when a verdict was
+    recorded earlier, the decision time. Every value comes from the
+    record; a field the record does not carry is omitted, never
+    invented. Compact form (per-candidate limbo lines, where the
+    field cap is tight) carries only the two times."""
+    bits = []
+    if not compact:
+        days = cand.get("days")
+        if isinstance(days, int) and days:
+            bits.append(f"{days} days")
+        net = cand.get("net_cents_per_call")
+        if isinstance(net, (int, float)):
+            bits.append(f"{net:+.1f}¢/call")
+    stamp = cand.get("decided_at")
+    if stamp:
+        bits.append(f"decided {str(stamp)[:10]}")
+    graded = cand.get("evaluated_at")
+    if graded:
+        bits.append(f"graded {str(graded)[:10]}")
+    return " · ".join(bits)
+
+
 def workbench_takeaway(record: object) -> str:
     """Plain-words takeaway for the top of the Models board.
 
@@ -945,8 +969,10 @@ def workbench_takeaway(record: object) -> str:
         cand, needs = closest
         name = cand.get("display") or cand.get("candidate_id")
         progress = cand.get("progress")
+        stats = _candidate_stats(cand)
         lines.append(f"Closest: {name}"
                      + (f" ({progress})" if progress else "")
+                     + (f" · {stats}" if stats else "")
                      + f" — still needs {needs}.")
     else:
         lines.append("Nothing is close to qualifying yet.")
@@ -1025,12 +1051,18 @@ def workbench_text(record: object, *, full: bool = False) -> str:
     if full:
         def _names(verdict: str | None = None,
                    status: str | None = None) -> list[str]:
-            return [
-                str(c.get("display") or c.get("candidate_id"))
-                for c in candidates
-                if (c.get("verdict") == verdict if verdict
-                    else c.get("status") == status)
-            ]
+            out = []
+            for c in candidates:
+                if not (c.get("verdict") == verdict if verdict
+                        else c.get("status") == status):
+                    continue
+                name = str(c.get("display") or c.get("candidate_id"))
+                if verdict:
+                    stats = _candidate_stats(c)
+                    if stats:
+                        name += f" ({stats})"
+                out.append(name)
+            return out
 
         # Menu untangle Phase 1: the takeaway has ONE home — the top
         # of the Models board (workbench_takeaway, rendered by the
@@ -1054,6 +1086,9 @@ def workbench_text(record: object, *, full: bool = False) -> str:
                 line += f": {cand['blocker']}"
             if cand.get("progress"):
                 line += f" Progress: {cand['progress']}."
+            stats = _candidate_stats(cand, compact=True)
+            if stats:
+                line += f" ({stats})"
             if len("\n".join(parts + [line])) > 1000 and shown:
                 break
             parts.append(line)

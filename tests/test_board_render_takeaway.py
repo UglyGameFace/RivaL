@@ -294,3 +294,43 @@ def test_workbench_takeaway_closest_never_names_a_decided_candidate(tmp_path):
                graded_rows=26198, calls=26198, days=19)])
     text2 = workbench_takeaway(gen.read_results_for_board(store2))
     assert "Nothing is close to qualifying yet." in text2
+
+
+def test_board_carries_grade_stats_and_decision_time(tmp_path):
+    """2026-12-08 display fix: the board shows, per candidate, its
+    last graded time, its decision time, its distinct days and its
+    net cents per call -- all from the record, nothing invented."""
+    store = SQLiteHotStore(tmp_path / "stats.sqlite")
+    gen.record_results(store, [
+        _entry("near", "G-C", "NOT_MEASURABLE",
+               {"floors": {"calls": {"have": 751, "need": 100},
+                           "clusters": {"have": 11, "need": 40}},
+                "calls_mean_net": -0.0119},
+               display="Options-implied · BTC weekly",
+               graded_rows=785, calls=751, days=5),
+        _entry("dead", "G-A", "EVALUATED",
+               {"calls_mean_net": -0.0617},
+               verdict="KILL", display="Dead model",
+               graded_rows=1000, calls=900, days=12,
+               evaluated_at="2026-11-20T17:00:00+00:00"),
+        # A later verdict-less re-grade must not erase the decision.
+        _entry("dead", "G-A", "NOT_MEASURABLE",
+               {"calls_mean_net": -0.05},
+               display="Dead model",
+               graded_rows=1100, calls=950, days=13),
+    ])
+    board = gen.read_results_for_board(store)
+    by_id = {c["candidate_id"]: c for c in board["candidates"]}
+    near = by_id["near"]
+    assert near["net_cents_per_call"] == -1.2
+    assert near["decided_at"] is None
+    dead = by_id["dead"]
+    assert dead["decided_at"] == "2026-11-20T17:00:00+00:00"
+    assert dead["net_cents_per_call"] == -5.0
+    takeaway = workbench_takeaway(board)
+    assert "Closest: Options-implied · BTC weekly" in takeaway
+    assert "5 days" in takeaway
+    assert "-1.2¢/call" in takeaway
+    assert "graded 2026-11-25" in takeaway
+    full = workbench_text(board, full=True)
+    assert "decided 2026-11-20" in full

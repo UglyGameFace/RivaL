@@ -113,11 +113,13 @@ def _generation_entries(masks: dict, conds: dict, *,
                 rows = score.get("rows") or 0
                 calls = (score.get("calls") or {}).get("n") or 0
                 days = score.get("days") or 0
+                mean_net = (score.get("calls") or {}).get("mean_net")
             else:
                 subset = cand.get("subset") or {}
                 rows = (cand.get("coverage") or {}).get("subset_rows") or 0
                 calls = subset.get("calls") or 0
                 days = subset.get("call_days") or 0
+                mean_net = subset.get("mean_net")
             entries.append({
                 "candidate_id": cid, "screen": m["screen"],
                 "factory": m["factory"], "display": m["display"],
@@ -125,7 +127,8 @@ def _generation_entries(masks: dict, conds: dict, *,
                 "graded_rows": rows, "calls": calls, "days": days,
                 "evaluated_at": evaluated_at,
                 "detail": {"legs": cand.get("legs"),
-                           "floors": cand.get("floors")},
+                           "floors": cand.get("floors"),
+                           "calls_mean_net": mean_net},
             })
     return entries
 
@@ -294,6 +297,8 @@ def main(argv: list[str] | None = None) -> int:
             score = graded.get("score") or {}
             detail = {"legs": graded.get("legs"),
                       "floors": graded.get("floors"),
+                      "calls_mean_net": (score.get("calls") or {}).get(
+                          "mean_net"),
                       "grading_version": graded["grading_version"],
                       "coverage": graded.get("coverage"),
                       "estate_coverage": result["coverage"]}
@@ -329,6 +334,8 @@ def main(argv: list[str] | None = None) -> int:
             score = cand.get("score") or {}
             detail = {"legs": cand.get("legs"),
                       "floors": cand.get("floors"),
+                      "calls_mean_net": (score.get("calls") or {}).get(
+                          "mean_net"),
                       "grading_version": cand["grading_version"],
                       "asset": reg["asset"], "mask": reg["mask"],
                       "proposed_at": reg["proposed_at"],

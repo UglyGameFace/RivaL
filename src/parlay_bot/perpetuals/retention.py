@@ -81,6 +81,28 @@ connection, so no long lock and no long-held pooled connection):
    deletes 0 rows; equilibrium is ~340 MB flat instead of ~8 MB/day
    unbounded.
 
+9. **Collection cuts (owner-ordered 2026-12-08).** Tables the
+   2026-12-08 collection audit found with NO rule at all are
+   registered in ``AGED_TABLES``, each window sized to its deepest
+   measured reader: the issuance-context stock at 35 days by
+   ``reference_opened_at`` (its writes stopped the same day — the
+   table was write-only, no reader exists — so the stock simply ages
+   out); the XMarket observations at 35 days by ``observed_at``
+   (recording continues, keeping the owner's re-flip option, but the
+   stock no longer grows unbounded); the convergence book snapshots
+   at 35 days by ``received_at`` (the evaluator reads only its
+   registered epoch, 2026-11-19 to 2026-12-10, so nothing the
+   verdict needs can age out before it lands); and the
+   multi-exchange forward rows at 35 days by ``issued_at``
+   (promotion reads 30 days back). The trigger learner's read log
+   keeps 45 days by ``recorded_at`` instead of the 35-day standard:
+   its S2 summary and join proof read the lane's whole history, so
+   the window is sized to clear the composed test's gate read
+   (2026-12-22) and the decision window behind it. The
+   multi-exchange quote shadow joins the state rules of part 6 at
+   the same 35 days, anchored on ``entry_at``: EXIT_QUOTED and
+   MISSED_EXIT rows age out; OPEN rows are never deleted by age.
+
 The recorder tables (``rival_kalshi_threshold_snapshots``,
 ``rival_options_surface_snapshots``, ``rival_threshold_market_snapshots``,
 ``rival_settlement_index_ticks``) are deliberately NOT touched here:
@@ -186,6 +208,16 @@ AGED_TABLES = (
     # catalog markets dimension (with venue outcomes) is permanent
     # and deliberately absent here.
     ("rival_pmus_catalog_snapshots", "snapshot_at", 35),
+    # Collection cuts (owner-ordered 2026-12-08; rule 9 in the module
+    # docstring): tables the collection audit found with no rule at
+    # all, registered at windows sized to their deepest readers.
+    ("rival_shadow_issuance_context", "reference_opened_at", 35),
+    ("rival_xmarket_observations", "observed_at", 35),
+    ("rival_convergence_book_snapshots", "received_at", 35),
+    ("perp_multi_forward", "issued_at", 35),
+    # 45 days, not the 35-day standard: the learner's S2 summary and
+    # join proof read the lane's whole history (rule 9).
+    ("rival_poly_trigger_learner_reads", "recorded_at", 45),
 )
 
 # A shadow row is folded when a score-hours bucket exists on exactly the
@@ -331,6 +363,21 @@ def run(store, now: datetime | None = None) -> dict[str, int]:
                   store, table,
                   "state='MISSED_EXIT' AND issued_at<?",
                   (quote_cutoff,))
+    # The multi-exchange quote shadow carries the same three states
+    # and the same terminal-state reasoning, anchored on entry_at (it
+    # has no issued_at): collection cuts, rule 9. OPEN rows are never
+    # deleted by age here either.
+    if _exists(store, "perp_multi_quote_shadow"):
+        _part(done, failures,
+              f"exited_older_than_{QUOTE_EVIDENCE_DAYS}d:perp_multi_quote_shadow",
+              store, "perp_multi_quote_shadow",
+              "state='EXIT_QUOTED' AND exit_at IS NOT NULL AND entry_at<?",
+              (quote_cutoff,))
+        _part(done, failures,
+              f"missed_older_than_{QUOTE_EVIDENCE_DAYS}d:perp_multi_quote_shadow",
+              store, "perp_multi_quote_shadow",
+              "state='MISSED_EXIT' AND entry_at<?",
+              (quote_cutoff,))
     if _exists(store, "rival_polymarket_observations"):
         _part(done, failures,
               f"learned_older_than_{POST_SETTLEMENT_DAYS}d:"

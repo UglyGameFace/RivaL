@@ -403,3 +403,97 @@ def test_first_part_failure_does_not_starve_the_folded_part(tmp_path, monkeypatc
         assert _families(store) == [("gaussian_nb_v1", 1)]
     finally:
         store.close()
+
+
+def test_collection_cuts_tables_age_out_at_their_registered_windows(tmp_path):
+    """Rule 9 (2026-12-08): the previously unruled tables delete only
+    rows past their own windows; the learner log keeps 45 days (a
+    40-day row survives), and an OPEN multi quote row is never aged
+    out."""
+    store = SQLiteHotStore(tmp_path / "cuts.sqlite")
+    try:
+        old35 = (NOW - timedelta(days=40)).isoformat()
+        old45 = (NOW - timedelta(days=50)).isoformat()
+        mid = (NOW - timedelta(days=40)).isoformat()
+        new = (NOW - timedelta(days=3)).isoformat()
+        with store.connect() as conn:
+            conn.execute(
+                "CREATE TABLE rival_shadow_issuance_context ("
+                "venue TEXT, contract TEXT, quote TEXT,"
+                " horizon_minutes INTEGER, reference_opened_at TEXT,"
+                " context_json TEXT)")
+            conn.execute(
+                "CREATE TABLE rival_xmarket_observations ("
+                "asset TEXT, source TEXT, contract_id TEXT, at TEXT,"
+                " observed_at TEXT, sample_json TEXT)")
+            conn.execute(
+                "CREATE TABLE rival_convergence_book_snapshots ("
+                "venue TEXT, asset TEXT, contract_id TEXT,"
+                " window_open TEXT, window_close TEXT, source_at TEXT,"
+                " received_at TEXT)")
+            conn.execute(
+                "CREATE TABLE perp_multi_forward ("
+                "asset TEXT, horizon_minutes INTEGER,"
+                " target_opened_at TEXT, issued_at TEXT)")
+            conn.execute(
+                "CREATE TABLE rival_poly_trigger_learner_reads ("
+                "trigger_model TEXT, slug TEXT, recorded_at TEXT)")
+            conn.execute(
+                "CREATE TABLE perp_multi_quote_shadow ("
+                "asset TEXT, horizon_minutes INTEGER,"
+                " target_opened_at TEXT, venue TEXT, entry_at TEXT,"
+                " state TEXT, exit_at TEXT)")
+            for table, column in (
+                    ("rival_shadow_issuance_context", "reference_opened_at"),
+                    ("rival_xmarket_observations", "observed_at"),
+                    ("rival_convergence_book_snapshots", "received_at"),
+                    ("perp_multi_forward", "issued_at")):
+                conn.execute(
+                    f"INSERT INTO {table} ({column}) VALUES (?)", (old35,))
+                conn.execute(
+                    f"INSERT INTO {table} ({column}) VALUES (?)", (new,))
+            conn.execute(
+                "INSERT INTO rival_poly_trigger_learner_reads"
+                " (recorded_at) VALUES (?)", (old45,))
+            conn.execute(
+                "INSERT INTO rival_poly_trigger_learner_reads"
+                " (recorded_at) VALUES (?)", (mid,))   # 40d: inside 45
+            conn.execute(
+                "INSERT INTO rival_poly_trigger_learner_reads"
+                " (recorded_at) VALUES (?)", (new,))
+            conn.execute(
+                "INSERT INTO perp_multi_quote_shadow"
+                " (entry_at, state, exit_at) VALUES (?, 'EXIT_QUOTED', ?)",
+                (old35, old35))
+            conn.execute(
+                "INSERT INTO perp_multi_quote_shadow"
+                " (entry_at, state, exit_at) VALUES (?, 'MISSED_EXIT', NULL)",
+                (old35,))
+            conn.execute(
+                "INSERT INTO perp_multi_quote_shadow"
+                " (entry_at, state, exit_at) VALUES (?, 'OPEN', NULL)",
+                (old35,))                              # OPEN: never aged
+            conn.execute(
+                "INSERT INTO perp_multi_quote_shadow"
+                " (entry_at, state, exit_at) VALUES (?, 'EXIT_QUOTED', ?)",
+                (new, new))
+        done = retention.run(store, now=NOW)
+        assert done["older_than_35d:rival_shadow_issuance_context"] == 1
+        assert done["older_than_35d:rival_xmarket_observations"] == 1
+        assert done["older_than_35d:rival_convergence_book_snapshots"] == 1
+        assert done["older_than_35d:perp_multi_forward"] == 1
+        assert done["older_than_45d:rival_poly_trigger_learner_reads"] == 1
+        assert done["exited_older_than_35d:perp_multi_quote_shadow"] == 1
+        assert done["missed_older_than_35d:perp_multi_quote_shadow"] == 1
+        with store.connect() as conn:
+            def n(table):
+                return conn.execute(
+                    f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"]
+            assert n("rival_shadow_issuance_context") == 1
+            assert n("rival_xmarket_observations") == 1
+            assert n("rival_convergence_book_snapshots") == 1
+            assert n("perp_multi_forward") == 1
+            assert n("rival_poly_trigger_learner_reads") == 2
+            assert n("perp_multi_quote_shadow") == 2  # OPEN old + new exit
+    finally:
+        store.close()

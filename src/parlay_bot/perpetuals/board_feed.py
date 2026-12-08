@@ -642,6 +642,30 @@ def _late_window_block_stream(fold: _LateWindowFold,
     return block
 
 
+def evaluate_late_window_stream(store, now: datetime) -> dict:
+    """The frozen late-window report over the streamed window supply.
+
+    Returns exactly the report dict
+    ``late_window_evaluation.evaluate_late_window(load_windows(store))``
+    produces -- the verdict state machine is the frozen
+    ``grade_late_window`` itself, fed by the streamed fold's
+    observations -- computed with bounded memory (one asset series'
+    windows in flight at a time), so the daily evaluator can run
+    inside the memory-capped Worker container. Only Polymarket series
+    stream: the frozen collector skips every other venue uncounted.
+    """
+    fold = _LateWindowFold(now)
+    aux = _fv_aux_maps(store)
+    recording_info = _recording_info(store)
+    for asset in fair_value_evaluation.ASSETS:
+        for window in _stream_series_windows(
+                store, venue="polymarket", asset=asset, aux=aux,
+                recording_info=recording_info):
+            fold.add(window)
+    return late_window_evaluation.grade_late_window(
+        fold.observations, now=now, exclusions=fold.exclusions)
+
+
 # ---------------------------------------------------------------------------
 # Convergence streaming load + fold.
 # ---------------------------------------------------------------------------
@@ -694,8 +718,17 @@ def _convergence_aux_maps(store) -> tuple[dict, dict]:
     return kalshi_refs, pm_refs
 
 
-def _stream_convergence_windows(store):
+def _stream_convergence_windows(store, asset: str | None = None):
     """Yield load_windows' window dicts one (asset, window) at a time.
+
+    With ``asset`` set, only that asset's windows stream. Without it,
+    the stream chains one shard per asset: the asset list is read in
+    the database's own ordering, so the chained shards reproduce
+    load_windows' (asset, window_open) window order exactly, while
+    each shard's snapshot query is a fraction of the full read --
+    which bounds the result the database driver holds at any moment
+    and lets the fold run inside the memory-capped Worker container
+    as well as in the bot.
 
     Rows stream in the loader's own order (asset, window_open, venue,
     source_at); each group is folded with the loader's per-row rules
@@ -703,22 +736,35 @@ def _stream_convergence_windows(store):
     outranks the joins) and released before the next group starts.
     """
     conv = convergence_evaluation
-    kalshi_refs, pm_refs = _convergence_aux_maps(store)
     epoch = (conv.EPOCH_WINDOW_START.isoformat(),
              conv.ACCRUAL_DEADLINE.isoformat())
+    if asset is None:
+        with store.connect() as conn:
+            assets = [str(row["asset"]) for row in conn.execute(
+                "SELECT DISTINCT asset"
+                " FROM rival_convergence_book_snapshots"
+                " WHERE window_open>=? AND window_open<?"
+                " ORDER BY asset", epoch).fetchall()]
+        for shard_asset in assets:
+            yield from _stream_convergence_windows(
+                store, asset=shard_asset)
+        return
+    kalshi_refs, pm_refs = _convergence_aux_maps(store)
     with store.connect() as conn:
         ref_expr = (
             "reference_level"
             if "reference_level" in store.database.column_names(
                 conn, "rival_convergence_book_snapshots")
             else "NULL AS reference_level")
+        asset_clause = " AND asset=?" if asset is not None else ""
         cursor = conn.execute(
             "SELECT venue, asset, contract_id, window_open, source_at,"
             " received_at, best_bid, best_ask, avg_bid, avg_ask, fee_rate,"
             f" {ref_expr}, book_sha256"
             " FROM rival_convergence_book_snapshots"
-            " WHERE window_open>=? AND window_open<?"
-            " ORDER BY asset, window_open, venue, source_at", epoch)
+            " WHERE window_open>=? AND window_open<?" + asset_clause +
+            " ORDER BY asset, window_open, venue, source_at",
+            epoch + ((asset,) if asset is not None else ()))
         group_key: tuple | None = None
         window: dict | None = None
         carried: dict[str, float] = {}

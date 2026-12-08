@@ -3,7 +3,12 @@
 Runs the single pre-registered Track 1 measurement against the bot's hot
 store: pairs Polymarket/Kalshi book snapshots per 15-minute window and
 applies the frozen criteria in
-``parlay_bot.perpetuals.convergence_evaluation``. The evaluation is
+``parlay_bot.perpetuals.convergence_evaluation``. The report is computed
+by the streamed fold in ``parlay_bot.perpetuals.board_feed``
+(``evaluate_convergence_stream``) -- the same per-window rules and the
+same report dict as the materializing ``load_windows`` +
+``evaluate_windows`` path, without holding the whole epoch in memory.
+The evaluation is
 SELECT-only -- it never writes to the research tables, never issues a
 forecast, and is not wired into any bot loop or schedule. The one
 write the CLI makes is appending this run's exclusion counters to
@@ -28,10 +33,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from parlay_bot.config import Settings
-from parlay_bot.perpetuals.convergence_evaluation import (
-    evaluate_windows,
-    load_windows,
-)
+from parlay_bot.perpetuals.board_feed import evaluate_convergence_stream
 from parlay_bot.perpetuals.frozen_test_exclusions import (
     record_convergence_exclusions,
 )
@@ -73,8 +75,7 @@ def main(argv: list[str] | None = None) -> int:
         store = PostgresHotStore(settings.rival_database_url.get_secret_value())
     else:
         store = SQLiteHotStore(settings.rival_db_path)
-    windows = load_windows(store)
-    report = evaluate_windows(windows, now=datetime.now(UTC))
+    report = evaluate_convergence_stream(store, now=datetime.now(UTC))
     _record_exclusions(store, report)
     if args.output is not None:
         args.output.write_text(json.dumps(report, indent=2, sort_keys=True))

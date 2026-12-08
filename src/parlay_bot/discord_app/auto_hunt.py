@@ -1473,6 +1473,12 @@ class AutoHuntService:
         self.stream_shadow = stream_shadow
         self.polymarket = PolymarketReader()
         self.contract_research = None
+        # S6 cutover (set by the bot from
+        # rival_composed_engine_callmaker): while True, the v3-era
+        # contract forecast is still recorded by observe() but is no
+        # longer presented as a contract's call — the composed
+        # engine makes the presented Polymarket calls.
+        self.composed_callmaker = False
         self._contract_update_tasks: set[asyncio.Task] = set()
         self._user_locks: dict[str, asyncio.Lock] = {}
         self._cycle_lock = asyncio.Lock()
@@ -1494,10 +1500,26 @@ class AutoHuntService:
         if self.contract_research is None:
             return notice
         call = self.contract_research.observe(notice)
+        if self.composed_callmaker:
+            # S6 cutover: observe() above still records the v3-era
+            # forecast (the frozen comparator), but it is not
+            # attached to the notice, so no surface presents it as
+            # the contract's call.
+            return replace(
+                notice, research=None,
+                research_note=(
+                    "The composed engine makes RivaL's Polymarket "
+                    "calls now (see the live panel); this model's "
+                    "forecast is recorded as a frozen comparator only."))
         return replace(notice, research=call,
                        research_note=self.contract_research.status(notice.slug))
 
     async def _complete_contract_dm(self, user_id, message, notice) -> None:
+        if self.composed_callmaker:
+            # S6 cutover: this edit exists only to present the
+            # v3-era call on the DM; under the cutover that call is
+            # recorded, never presented.
+            return
         try:
             call = await self.contract_research.wait(notice.slug)
             if call is None:

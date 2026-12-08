@@ -221,10 +221,14 @@ class Settings(BaseSettings):
     # Never use a private wallet key or create/place any trading orders.
     rival_polybolt_enabled: bool = Field(default=True)
 
-    # Engine rebuild S5: the composed engine (Desk trigger proposes,
+    # Engine rebuild S5/S6: the composed engine (Desk trigger proposes,
     # full-context learner decides, disagreements recorded as vetoes)
-    # composes its shadow ledger only while ENABLED. CALLMAKER stays
-    # False through S5 — flipping it is the S6 cutover, not a deploy.
+    # composes its shadow ledger only while ENABLED. CALLMAKER is the
+    # S6 cutover: while True, the engine makes the presented
+    # Polymarket calls — PROVING-labeled with its standing record
+    # until the unchanged promotion gate passes — and the v3-era PM
+    # issuance drops to a frozen comparator (still recorded, no
+    # longer presented as the call).
     rival_composed_engine_enabled: bool = Field(default=False)
     rival_composed_engine_callmaker: bool = Field(default=False)
     polymarket_clob_api_key: SecretStr | None = Field(default=None)

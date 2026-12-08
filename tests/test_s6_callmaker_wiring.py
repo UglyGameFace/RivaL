@@ -387,7 +387,15 @@ async def test_ping_freshness_runs_from_the_decision(tmp_path):
             "123456789", "BTC", 5, "555", "901", "old"))
         tracker = store.get("123456789")
         now = datetime.now(UTC)
-        current = _window(now)
+        # An explicit window with four minutes left: the ping's
+        # final-minute rule must not depend on where the wall clock
+        # happens to sit inside a real 5-minute window.
+        opens = now - timedelta(seconds=60)
+        closes = now + timedelta(seconds=240)
+        current = PolymarketListedWindow(
+            asset="BTC", horizon=5, slug="btc-updown-5m-ping-test",
+            opens=opens, closes=closes, accepting_orders=True,
+            price_to_beat=None)
         board = PolymarketWindowBoard(
             checked_at=now, current=current, next_window=None,
             current_quote=None)

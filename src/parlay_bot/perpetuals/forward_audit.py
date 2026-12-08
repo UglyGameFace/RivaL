@@ -22,14 +22,14 @@ from parlay_bot.perpetuals.archive_model import (
     factory_calls_all,
     factory_timing_calls_all,
 )
+from parlay_bot.perpetuals.calibrated_challenger import CalibratedIncumbent
+from parlay_bot.perpetuals.cross_model import CrossModel
 from parlay_bot.perpetuals.factory_timing import (
     TIMING_ASSETS,
     TIMING_HORIZON_MINUTES,
     FactoryTimingLedger,
     leg_state_at,
 )
-from parlay_bot.perpetuals.calibrated_challenger import CalibratedIncumbent
-from parlay_bot.perpetuals.cross_model import CrossModel
 from parlay_bot.perpetuals.family_governance import FamilyPromotion
 from parlay_bot.perpetuals.features import (
     WindowFeatureMemo,

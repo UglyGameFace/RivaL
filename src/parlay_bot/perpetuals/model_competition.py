@@ -15,7 +15,7 @@ import logging
 import math
 from datetime import UTC, datetime, timedelta
 
-from parlay_bot.perpetuals import early_stop, shadow_score_hours
+from parlay_bot.perpetuals import early_stop, family_exclusion, shadow_score_hours
 from parlay_bot.perpetuals.fusion import utc
 from parlay_bot.perpetuals.governance import score_paired_forward
 from parlay_bot.research.boosted_portable import predict_portable
@@ -71,6 +71,15 @@ RETIRED_SHADOW_FAMILIES = frozenset((
 def shadow_family_retired(family) -> bool:
     """True when this challenger family is retired and issues no rows."""
     return str(family) in RETIRED_SHADOW_FAMILIES
+
+
+# Issuance-context capture (rival_shadow_issuance_context) is OFF since
+# the owner-ordered collection cuts of 2026-12-08: the collection audit
+# measured the table write-only -- no reader exists anywhere in the
+# repo -- at ~22 MB/day and ~29k rows/day. The table and its stock
+# stay (retention ages the stock out at 35 days); only the writes stop.
+# Turn this back on only with a named reader for the rows.
+ISSUANCE_CONTEXT_ENABLED = False
 SETTLE_BATCH = 240
 # Rows per set-based UPDATE: 6 key columns each, 600 + 8 parameters (SQLite allows 999).
 SETTLE_UPDATE_CHUNK = 100
@@ -492,6 +501,27 @@ class ShadowModelCompetition:
                            if family not in stopped}
             if not predictions:
                 return 0
+        # Standing family exclusions (family_exclusion): families the
+        # owner-ordered census stopped outright, on every stream -- a
+        # deliberate list, not a self-acting rule. Same fail-open
+        # savepoint discipline as the early-stop lookup above: a missing
+        # table can never cost the other families their rows.
+        if family_exclusion.ENABLED:
+            conn.execute("SAVEPOINT rival_family_exclusion_lookup")
+            try:
+                excluded = family_exclusion.excluded_families(conn)
+            except Exception:  # noqa: BLE001 - optional governance read
+                conn.execute("ROLLBACK TO SAVEPOINT rival_family_exclusion_lookup")
+                _LOG.warning("RivaL family-exclusion lookup unavailable; issuing all families",
+                             exc_info=True)
+                excluded = frozenset()
+            finally:
+                conn.execute("RELEASE SAVEPOINT rival_family_exclusion_lookup")
+            if excluded:
+                predictions = {family: value for family, value in predictions.items()
+                               if family not in excluded}
+                if not predictions:
+                    return 0
         # Training provenance is persisted at issuance, never reconstructed
         # from current weights after the future price is known.
         fingerprint = prepared["fingerprint"]
@@ -539,7 +569,7 @@ class ShadowModelCompetition:
                 tuple(value for row in batch for value in row),
             )
             saved += result.rowcount
-        if context is not None and saved:
+        if context is not None and saved and ISSUANCE_CONTEXT_ENABLED:
             # Fail-open, mirroring the early-stop lookup's savepoint
             # discipline: the snapshot is descriptive state, so any
             # failure here (bad payload, missing table on an old store)

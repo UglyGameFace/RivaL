@@ -13,6 +13,7 @@ import math
 import random
 from datetime import UTC, datetime, timedelta
 
+from parlay_bot.perpetuals import model_competition
 from parlay_bot.perpetuals.forward_audit import MODEL, ForwardAccuracyMonitor
 from parlay_bot.perpetuals.issuance_context import dc_leg_state, issuance_context
 from parlay_bot.perpetuals.market_store import PerpetualMarketStore
@@ -125,7 +126,10 @@ def _context_rows(hot):
             "FROM rival_shadow_issuance_context").fetchall()
 
 
-def test_context_stored_once_per_issuance(learning_store):
+def test_context_stored_once_per_issuance(learning_store, monkeypatch):
+    # Capture is off by default since the 2026-12-08 collection cuts;
+    # the storage path itself is proven with the flag on.
+    monkeypatch.setattr(model_competition, "ISSUANCE_CONTEXT_ENABLED", True)
     comp = ShadowModelCompetition(learning_store)
     now = datetime(2026, 10, 31, 12, tzinfo=UTC)
     ctx = issuance_context(_candles(_walk()), horizon_minutes=5)
@@ -147,7 +151,21 @@ def test_issue_without_context_stores_no_row(learning_store):
     assert _context_rows(learning_store) == []
 
 
-def test_malformed_context_never_costs_forecast_rows(learning_store):
+def test_context_not_stored_while_capture_disabled(learning_store):
+    # Default state since 2026-12-08: a caller may still pass a
+    # snapshot, but no context row is written; forecasts are unaffected.
+    assert model_competition.ISSUANCE_CONTEXT_ENABLED is False
+    comp = ShadowModelCompetition(learning_store)
+    now = datetime(2026, 10, 31, 12, tzinfo=UTC)
+    ctx = issuance_context(_candles(_walk()), horizon_minutes=5)
+    saved = _issue(learning_store, comp, now=now,
+                   reference=now - timedelta(minutes=5), context=ctx)
+    assert saved == 2
+    assert _context_rows(learning_store) == []
+
+
+def test_malformed_context_never_costs_forecast_rows(learning_store, monkeypatch):
+    monkeypatch.setattr(model_competition, "ISSUANCE_CONTEXT_ENABLED", True)
     comp = ShadowModelCompetition(learning_store)
     now = datetime(2026, 10, 31, 12, tzinfo=UTC)
     bad = {"v": 1, "vol": {"sigma_288": float("nan")}}

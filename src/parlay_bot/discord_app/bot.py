@@ -714,6 +714,8 @@ class RivalDiscordClient(discord.Client):
         )
         self.polymarket_research = PolymarketResearch(self.store)
         self.auto_hunt.contract_research = self.polymarket_research
+        self.auto_hunt.composed_callmaker = bool(
+            self.settings.rival_composed_engine_callmaker)
         if self.perp_collector is not None:
             from parlay_bot.perpetuals.polymarket_pooled import PolymarketPooledForecaster
             self.polymarket_research.learner.pooled_forecaster = PolymarketPooledForecaster(
@@ -839,6 +841,7 @@ class RivalDiscordClient(discord.Client):
             reader=self.auto_hunt.polymarket,
             market=self.perp_collector.market if self.perp_collector else None,
             research=self.polymarket_research,
+            callmaker=bool(self.settings.rival_composed_engine_callmaker),
         )
         self._poly_board_task: asyncio.Task[None] | None = None
         # Live model watch posts (Detailed Research -> Watch live).
@@ -3509,6 +3512,10 @@ class RivalDiscordClient(discord.Client):
             _LOG.exception("RivaL trigger challenger initialization failed")
             return
         self._composed_engine = composed
+        # S6: the live panel gates its headline call on this engine
+        # while the callmaker flag is on (the service reads the flag
+        # itself; with it off the engine reference is never used).
+        self.polymarket_board.composed_engine = composed
         self._composed_enabled = bool(
             self.settings.rival_composed_engine_enabled)
         _LOG.info(
@@ -3643,11 +3650,34 @@ class RivalDiscordClient(discord.Client):
                 await asyncio.to_thread(
                     relay.set_notify_state, call["call_id"], "skipped")
                 continue
+            proving = None
+            if self.settings.rival_composed_engine_callmaker:
+                # S6 cutover: the composed engine makes the calls
+                # now. An agreed call is DM'd with the engine's
+                # PROVING standing line; a decided non-agree is
+                # closed as skipped and never DM'd; no decision yet
+                # leaves the call pending for the next cycle (the
+                # window-end rule above closes it if the decision
+                # never lands in time). The relay record is untouched.
+                engine = getattr(self, "_composed_engine", None)
+                if engine is None:
+                    continue
+                action, proving = await asyncio.to_thread(
+                    _desk_feed.callmaker_gate, engine, call)
+                if action == "skip":
+                    await asyncio.to_thread(
+                        relay.set_notify_state, call["call_id"], "skipped")
+                    _LOG.info(
+                        "RivaL Desk feed callmaker gate skipped call=%s",
+                        call["call_id"])
+                    continue
+                if action == "wait":
+                    continue
             if not subscribers:
                 continue
             already = await asyncio.to_thread(
                 relay.notified_user_ids, call["call_id"])
-            text = _desk_feed.format_desk_call_message(call)
+            text = _desk_feed.format_desk_call_message(call, proving=proving)
             for user_id in subscribers:
                 if user_id in already:
                     continue

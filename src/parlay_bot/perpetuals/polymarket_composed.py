@@ -40,16 +40,22 @@ edge, and an agreement whose edge cannot be computed (missing
 probability or entry) stays an ``agree`` with the absence visible in
 its evidence, never a fabricated skip.
 
-Shadow only: this module writes its own table, graded on
+This module writes its own table, graded on
 ``rival_polymarket_ai_outcomes`` exactly like the trigger challenger
-(market price at issuance is the baseline; RivaL's scheduled fee), and
-is never wired into ``selected()`` or any presented call. ``promoted``
-is always False. Two flags govern it (Settings):
+(market price at issuance is the baseline; RivaL's scheduled fee).
+``promoted`` is always False. Two flags govern it (Settings):
 
 - ``RIVAL_COMPOSED_ENGINE_ENABLED`` — the kill switch for shadow
   composition itself (the bot records nothing while it is off).
-- ``RIVAL_COMPOSED_ENGINE_CALLMAKER`` — stays False through S5; the
-  S6 cutover flips it. Flipping it is the cutover, not a deploy.
+- ``RIVAL_COMPOSED_ENGINE_CALLMAKER`` — the S6 cutover. While False
+  (all of S5) the engine is shadow only: it is never wired into
+  ``selected()`` or any presented call and its decisions suppress
+  nothing live. While True, the presentation surfaces consult this
+  ledger through ``decision_for_window``: only an ``agree`` decision
+  is presented as a call, labeled PROVING with the engine's standing
+  record (``proving_note``) until the unchanged promotion gate
+  passes. Recording is identical either way — the flag changes who
+  makes the presented calls, never what is recorded, never the gate.
 
 Exactly-once: one decision per (proposer, slug), enforced by the
 table's UNIQUE key and insert-on-conflict-do-nothing, keyed to the
@@ -69,6 +75,7 @@ from __future__ import annotations
 import hashlib
 import math
 import threading
+import time
 from datetime import UTC, datetime
 
 from parlay_bot.perpetuals.model_checkpoints import canonical
@@ -84,6 +91,25 @@ from parlay_bot.perpetuals.polymarket_trigger import _table_columns
 
 MODEL = "polymarket-composed-engine-v1"
 DECISIONS = ("agree", "veto", "skip", "cold", "unavailable")
+
+# The label a presented call carries while the engine is the
+# call-maker but has not passed the promotion gate (plan S6: before
+# the gate passes, its calls are the presented calls labeled PROVING
+# with their standing record).
+PRESENTED_LABEL = "Composed engine · PROVING"
+
+# Presentation surfaces render far more often than the standing
+# record changes; the summary behind proving_note() is cached on the
+# engine instance for this long.
+_STANDING_TTL_SECONDS = 120.0
+
+
+def presents(decision: str | None) -> bool:
+    """The S6 presentation gate as a pure function of one decision:
+    only an ``agree`` is ever presented as a call. A veto, a skip, a
+    cold or unavailable decision — and no decision at all — present
+    nothing."""
+    return decision == "agree"
 
 # The skip threshold: an agreement whose after-fee edge (learner side
 # probability − entry − scheduled fee) is at or below this is
@@ -156,6 +182,7 @@ class PolymarketComposedEngine:
         self.store = store
         self._lock = threading.RLock()
         self._initialized = False
+        self._standing_cache: tuple[float, dict] | None = None
 
     def initialize(self):
         if self._initialized:
@@ -352,6 +379,71 @@ class PolymarketComposedEngine:
                 counts[result] += 1
                 counts["composed"] += 1
         return counts
+
+    # ---- presentation reads (S6 callmaker) ---------------------------
+
+    def decision_for_window(self, *, asset: str, horizon: int,
+                            window_start: int) -> dict | None:
+        """The composed decision behind one window's base-variant
+        fire, or None when that window has no composed decision (no
+        fire, no read behind it, or not composed yet).
+
+        Presentation surfaces join the call they would present to the
+        engine's decision through the proposer's own call row:
+        (asset, horizon, window_start) fixes the fire, and the
+        decision table is keyed by that fire's slug. Read-only — the
+        ledger is written only by composition."""
+        self.initialize()
+        with self.store.connect() as conn:
+            row = conn.execute(
+                """SELECT d.decision AS decision, d.slug AS slug,
+                          d.trigger_direction AS direction,
+                          d.entry_price AS entry_price,
+                          d.decided_at AS decided_at
+                   FROM rival_poly_trigger_calls c
+                   JOIN rival_poly_composed_decisions d
+                     ON d.trigger_model=c.model AND d.slug=c.slug
+                   WHERE c.model=? AND c.asset=? AND c.horizon=?
+                     AND c.window_start=?""",
+                (PROPOSER_MODEL, asset, int(horizon),
+                 int(window_start)),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def standing(self) -> dict:
+        """The engine's standing record, for presentation labels:
+        settled (graded) agreements and their after-fee mean net,
+        from ``summary()``. Cached briefly on the instance —
+        surfaces render far more often than the record changes."""
+        now = time.monotonic()
+        cached = self._standing_cache
+        if cached is not None and now - cached[0] < _STANDING_TTL_SECONDS:
+            return cached[1]
+        record = self.summary()
+        standing = {
+            "settled_agrees": int(record["agreed_graded"]),
+            "agrees": int(record["agrees"]),
+            "agreed_mean_net_cents":
+                record["agreed_after_fee_mean_net_cents"],
+        }
+        self._standing_cache = (now, standing)
+        return standing
+
+    def proving_note(self) -> str:
+        """The PROVING standing line presented beside a callmaker
+        call: the promotion gate is unpassed, and the engine's record
+        so far rides with every call it makes."""
+        standing = self.standing()
+        settled = standing["settled_agrees"]
+        if not settled:
+            return ("PROVING — the composed engine is the call-maker "
+                    "and has no settled calls yet; the promotion gate "
+                    "is unpassed.")
+        mean = standing["agreed_mean_net_cents"]
+        mean_text = f"{mean:+.2f}¢" if mean is not None else "n/a"
+        return (f"PROVING — composed engine record: {settled} settled "
+                f"calls, {mean_text} mean net after fees; the "
+                f"promotion gate is unpassed.")
 
     # ---- proof + record ----------------------------------------------
 

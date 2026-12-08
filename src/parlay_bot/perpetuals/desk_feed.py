@@ -452,6 +452,34 @@ def apply_signed_desk_records(lines, relay: DeskRelayStore, *,
     return results
 
 
+def callmaker_gate(engine, call: dict) -> tuple[str, str | None]:
+    """The S6 gate for one relayed call, as (action, proving_note).
+
+    ``send`` — the composed engine's decision for the call's window
+    is an agree; present it, with the engine's PROVING standing note.
+    ``skip`` — a decision exists and is not an agree (veto / skip /
+    cold / unavailable): never present this call. ``wait`` — no
+    decision yet: leave the call pending, because composition may
+    still land inside the window.
+
+    The engine is duck-typed (``decision_for_window`` /
+    ``proving_note``, the composed engine's presentation reads) so
+    this module keeps no import of it. Recording is never gated
+    here: relayed calls land in the store exactly as they do with
+    the callmaker flag off; only presentation consults the gate."""
+    info = LANES.get(str(call.get("lane") or ""))
+    if info is None:
+        return "skip", None
+    found = engine.decision_for_window(
+        asset=str(call["asset"]), horizon=int(info["horizon"]),
+        window_start=int(call["window_start"]))
+    if found is None:
+        return "wait", None
+    if found.get("decision") != "agree":
+        return "skip", None
+    return "send", engine.proving_note()
+
+
 def _et(epoch: int) -> str:
     return datetime.fromtimestamp(epoch, UTC).astimezone(_ET).strftime(
         "%I:%M %p").lstrip("0")
@@ -461,12 +489,18 @@ def _price(value: float) -> str:
     return f"{float(value):g}"
 
 
-def format_desk_call_message(call: dict) -> str:
+def format_desk_call_message(call: dict, *,
+                             proving: str | None = None) -> str:
     """The operator-facing DM text for one relayed Desk call. The
     call-reporting rule binds: coin, window length, the window's clock
     times, direction, and entry price in plain words, under the Desk
     lane's label — never only a lane code, never dressed as a RivaL
-    model call."""
+    model call.
+
+    ``proving`` is the S6 callmaker's standing line: it is passed
+    only when the composed engine agreed with this call and is
+    therefore the reason the call is presented at all, and the
+    closing line says exactly that instead of the relay-only one."""
     start = _et(int(call["window_start"]))
     end = _et(int(call["window_end"]))
     direction = str(call["direction"])
@@ -498,7 +532,14 @@ def format_desk_call_message(call: dict) -> str:
         lines.append(
             "This call's window had already ended when the relay "
             "carried it — relayed for the record (replay).")
-    lines.append(
-        "Relayed by RivaL from the Trading Desk's live trigger lane. "
-        "Not a RivaL model call. Paper call — no order was placed.")
+    if proving is not None:
+        lines.append(proving)
+        lines.append(
+            "Relayed by RivaL from the Trading Desk's live trigger "
+            "lane and presented because RivaL's composed engine "
+            "agreed with it. Paper call — no order was placed.")
+    else:
+        lines.append(
+            "Relayed by RivaL from the Trading Desk's live trigger lane. "
+            "Not a RivaL model call. Paper call — no order was placed.")
     return "\n".join(lines)

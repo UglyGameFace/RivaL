@@ -225,6 +225,11 @@ class DeskCall:
     elapsed_s: float | None = None
     received_at: datetime | None = None
     replay: bool = False
+    # S6 callmaker only: the composed engine's PROVING standing line
+    # and the moment it decided. Both stay None with the flag off,
+    # and every render below is then exactly the pre-cutover one.
+    proving_note: str | None = None
+    decided_at: datetime | None = None
 
     @classmethod
     def from_panel_row(cls, row: dict) -> DeskCall:
@@ -349,8 +354,16 @@ def live_polymarket_embed(
             f"**{desk_call.direction.upper()} @ ${desk_call.entry_price:.2f}**"
             + (f" · {elapsed}" if elapsed else "")
             + f" · closes <t:{desk_call.window_end}:R>"
+            + (f"\n{desk_call.proving_note}"
+               if desk_call.proving_note else "")
         ), inline=False)
         embed.add_field(name="⚠️ Limits", value=(
+            "Paper call only — RivaL never trades. The Desk's trigger "
+            "proposed this call and RivaL's composed engine agreed "
+            "with it; the engine is the call-maker while it proves "
+            "itself, and it is scored on this call when the contract "
+            "closes."
+            if desk_call.proving_note else
             "Paper call only — RivaL never trades. This is the Desk's "
             "call, relayed exactly as it fired; it is scored on this "
             "call when the contract closes."), inline=False)
@@ -486,12 +499,20 @@ class LivePolymarketBoardService:
         reader: PolymarketReader, market: PerpetualMarketStore | None,
         research: PolymarketResearch | None = None,
         desk_relay: DeskRelayStore | None = None,
+        callmaker: bool = False,
     ) -> None:
         self.bot = bot
         self.store = store
         self.reader = reader
         self.market = market
         self.research = research
+        # S6 cutover: while callmaker is on, a relayed call headlines
+        # (and pings) only when the composed engine's decision for
+        # its window is an agree, and it carries the engine's
+        # PROVING label. The bot sets composed_engine when the
+        # trigger loop builds it; with the flag off neither is read.
+        self.callmaker = bool(callmaker)
+        self.composed_engine = None
         # The headline call source: the Desk relay store on the same
         # hot store (its own labeled tables, never the bot's ledgers).
         self.desk_relay = desk_relay or DeskRelayStore(store.store)
@@ -594,7 +615,14 @@ class LivePolymarketBoardService:
     ) -> DeskCall | None:
         """The Desk Live 2 call for this exact contract, if the relay
         has landed it. One indexed store lookup off the loop; any
-        failure reads as no call, never as a guessed one."""
+        failure reads as no call, never as a guessed one.
+
+        S6 callmaker: while the flag is on, the relayed call is the
+        panel's call only when the composed engine's decision for
+        this window is an agree — a veto, skip, cold or unavailable
+        decision, no decision yet, or an unreadable engine all read
+        as no call — and the call carries the engine's PROVING label
+        and standing note. The relay record itself is never gated."""
         try:
             row = await asyncio.wait_for(
                 asyncio.to_thread(
@@ -603,7 +631,44 @@ class LivePolymarketBoardService:
                 timeout=3)
         except Exception:  # noqa: BLE001 - unavailable relay is no call
             return None
-        return DeskCall.from_panel_row(row) if row is not None else None
+        if row is None:
+            return None
+        call = DeskCall.from_panel_row(row)
+        if not self.callmaker:
+            return call
+        engine = self.composed_engine
+        if engine is None:
+            return None
+
+        def _gate():
+            found = engine.decision_for_window(
+                asset=asset, horizon=horizon,
+                window_start=int(current.opens.timestamp()))
+            if found is None or found.get("decision") != "agree":
+                return None
+            return found, engine.proving_note()
+
+        try:
+            gated = await asyncio.wait_for(
+                asyncio.to_thread(_gate), timeout=3)
+        except Exception:  # noqa: BLE001 - no decision read, no call
+            return None
+        if gated is None:
+            return None
+        found, note = gated
+        from dataclasses import replace
+
+        from parlay_bot.perpetuals.polymarket_composed import (
+            PRESENTED_LABEL,
+        )
+        decided = found.get("decided_at")
+        return replace(
+            call,
+            label=PRESENTED_LABEL,
+            proving_note=note,
+            decided_at=(datetime.fromisoformat(str(decided))
+                        if decided else None),
+        )
 
     async def _observation(
         self, asset: str, horizon: int,
@@ -1040,7 +1105,7 @@ class LivePolymarketBoardService:
         """One new DM (which notifies) when the Desk's Live 2 call for
         the tracked contract lands in the relay store.
 
-        Freshness is measured on when the relay received the call
+        Freshness is measured on when the call became presentable
         (within the last minute) with more than a minute of the
         window left, so a restart never pings an old call and nothing
         pings in a contract's final minute. Replay rows never ping.
@@ -1048,6 +1113,15 @@ class LivePolymarketBoardService:
         notify on Discord, so this is a separate one-line message.
         """
         now = datetime.now(UTC)
+        # Freshness is measured on when the call became presentable:
+        # the relay receipt normally, but under the S6 callmaker the
+        # composed decision is what makes the call presentable, and
+        # it can land minutes after the receipt — so a callmaker
+        # call's freshness runs from its decision time. decided_at
+        # is None whenever the flag is off, which leaves the receipt
+        # rule exactly as it was.
+        stamp = (call.decided_at if call.decided_at is not None
+                 else call.received_at)
         if (call.direction not in ("Up", "Down")
                 or call.replay
                 or board is None or board.current is None
@@ -1055,8 +1129,8 @@ class LivePolymarketBoardService:
                 or call.horizon != tracker.horizon
                 or call.window_start != int(board.current.opens.timestamp())
                 or call.window_end != int(board.current.closes.timestamp())
-                or call.received_at is None
-                or not timedelta(0) <= now - call.received_at <= timedelta(seconds=60)
+                or stamp is None
+                or not timedelta(0) <= now - stamp <= timedelta(seconds=60)
                 or call.window_end - now.timestamp() <= 60
                 or self._pinged.get(tracker.user_id) == call.call_id):
             return

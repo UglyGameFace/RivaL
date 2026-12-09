@@ -105,6 +105,10 @@ _LOG = logging.getLogger(__name__)
 MODEL = "polymarket-composed-engine-v1"
 DECISIONS = ("agree", "veto", "skip", "cold", "unavailable")
 
+# Rows per fetchmany chunk when summary() stream-folds the decisions
+# ledger (the house chunk size for streamed reads).
+SUMMARY_FETCH_CHUNK = 2000
+
 # The label a presented call carries while the engine is the
 # call-maker but has not passed the promotion gate (plan S6: before
 # the gate passes, its calls are the presented calls labeled PROVING
@@ -693,84 +697,112 @@ class PolymarketComposedEngine:
         skipped count and would-be mean net beside the kept-agree
         mean net, per scope, never pooled."""
         self.initialize()
+        # Stream-folded (2026-12-09): the previous body fetchall()ed
+        # the whole decisions ledger, evidence_json included (~30 MB
+        # per call and growing ~4-5 MB/day — the measured source of
+        # the bot's >=50 MB memory steps). Only the columns the fold
+        # reads are selected, rows arrive in fetchmany chunks, and
+        # every aggregate is a running fold in encounter order, so
+        # the sums are the same values the list version computed.
+        by_decision = {decision: 0 for decision in DECISIONS}
+        by_state: dict = {}
+        total = 0
+
+        def _new_fold():
+            return {"total": 0, "graded": 0, "wins": 0, "nets_sum": 0.0,
+                    "nets_n": 0, "call_brier": 0.0, "market_brier": 0.0,
+                    "brier_n": 0}
+
+        def _fold_add(fold, row):
+            fold["total"] += 1
+            outcome = row["outcome"]
+            if outcome not in ("UP", "DOWN"):
+                return
+            fold["graded"] += 1
+            won = outcome == row["trigger_direction"]
+            fold["wins"] += int(won)
+            issued = datetime.fromisoformat(str(row["call_issued_at"]))
+            rate = polymarket_scheduled_fee_rate(
+                asset=row["asset"], horizon=int(row["horizon"]),
+                issued_at=issued)
+            entry = float(row["entry_price"])
+            fold["nets_sum"] += (1.0 if won else 0.0) - entry \
+                - polymarket_fee(entry, rate)
+            fold["nets_n"] += 1
+            if row["call_baseline"] is not None:
+                y = 1.0 if outcome == "UP" else 0.0
+                p = 1.0 if row["trigger_direction"] == "UP" else 0.0
+                fold["call_brier"] += (p - y) ** 2
+                fold["market_brier"] += (float(row["call_baseline"]) - y) ** 2
+                fold["brier_n"] += 1
+
+        def _grade(fold):
+            return {
+                "graded": fold["graded"], "wins": fold["wins"],
+                "pending": fold["total"] - fold["graded"],
+                "after_fee_mean_net_cents": (
+                    fold["nets_sum"] / fold["nets_n"] * 100
+                    if fold["nets_n"] else None),
+                "call_brier": (
+                    fold["call_brier"] / fold["brier_n"]
+                    if fold["brier_n"] else None),
+                "market_baseline_brier": (
+                    fold["market_brier"] / fold["brier_n"]
+                    if fold["brier_n"] else None),
+            }
+
+        folds: dict = {}
+        scopes: dict = {}
         with self.store.connect() as conn:
-            rows = conn.execute(
-                """SELECT d.*, o.direction AS outcome,
+            cursor = conn.execute(
+                """SELECT d.decision, d.learner_state, d.asset, d.horizon,
+                          d.trigger_direction, d.entry_price,
+                          o.direction AS outcome,
                           c.issued_at AS call_issued_at,
                           c.market_baseline AS call_baseline
                    FROM rival_poly_composed_decisions d
                    LEFT JOIN rival_polymarket_ai_outcomes o
                      ON o.slug=d.slug AND o.condition_id=d.condition_id
                    LEFT JOIN rival_poly_trigger_calls c
-                     ON c.model=d.trigger_model AND c.slug=d.slug"""
-            ).fetchall()
-        by_decision = {decision: 0 for decision in DECISIONS}
-        by_state: dict = {}
-        for row in rows:
-            by_decision[row["decision"]] = \
-                by_decision.get(row["decision"], 0) + 1
-            by_state[row["learner_state"]] = \
-                by_state.get(row["learner_state"], 0) + 1
+                     ON c.model=d.trigger_model AND c.slug=d.slug""")
+            while True:
+                chunk = cursor.fetchmany(SUMMARY_FETCH_CHUNK)
+                if not chunk:
+                    break
+                for row in chunk:
+                    total += 1
+                    by_decision[row["decision"]] = \
+                        by_decision.get(row["decision"], 0) + 1
+                    by_state[row["learner_state"]] = \
+                        by_state.get(row["learner_state"], 0) + 1
+                    _fold_add(folds.setdefault(
+                        row["decision"], _new_fold()), row)
+                    scope = scopes.setdefault(
+                        (row["asset"], int(row["horizon"])),
+                        {"total": 0,
+                         "counts": {d: 0 for d in DECISIONS},
+                         "folds": {}})
+                    scope["total"] += 1
+                    scope["counts"][row["decision"]] = \
+                        scope["counts"].get(row["decision"], 0) + 1
+                    _fold_add(scope["folds"].setdefault(
+                        row["decision"], _new_fold()), row)
 
-        def grade(selected):
-            graded = wins = 0
-            nets = []
-            call_brier = market_brier = 0.0
-            brier_n = 0
-            for row in selected:
-                outcome = row["outcome"]
-                if outcome not in ("UP", "DOWN"):
-                    continue
-                graded += 1
-                won = outcome == row["trigger_direction"]
-                wins += int(won)
-                issued = datetime.fromisoformat(str(row["call_issued_at"]))
-                rate = polymarket_scheduled_fee_rate(
-                    asset=row["asset"], horizon=int(row["horizon"]),
-                    issued_at=issued)
-                entry = float(row["entry_price"])
-                nets.append((1.0 if won else 0.0) - entry
-                            - polymarket_fee(entry, rate))
-                if row["call_baseline"] is not None:
-                    y = 1.0 if outcome == "UP" else 0.0
-                    p = 1.0 if row["trigger_direction"] == "UP" else 0.0
-                    call_brier += (p - y) ** 2
-                    market_brier += (float(row["call_baseline"]) - y) ** 2
-                    brier_n += 1
-            return {
-                "graded": graded, "wins": wins,
-                "pending": len(selected) - graded,
-                "after_fee_mean_net_cents": (
-                    sum(nets) / len(nets) * 100 if nets else None),
-                "call_brier": call_brier / brier_n if brier_n else None,
-                "market_baseline_brier": (
-                    market_brier / brier_n if brier_n else None),
-            }
+        agreed_grade = _grade(folds.get("agree", _new_fold()))
+        vetoed_grade = _grade(folds.get("veto", _new_fold()))
+        skipped_grade = _grade(folds.get("skip", _new_fold()))
 
-        agrees = [row for row in rows if row["decision"] == "agree"]
-        vetoes = [row for row in rows if row["decision"] == "veto"]
-        skips = [row for row in rows if row["decision"] == "skip"]
-        agreed_grade = grade(agrees)
-        vetoed_grade = grade(vetoes)
-        skipped_grade = grade(skips)
-
-        def scope_block(selected):
+        def scope_block(scope):
             """One scope's own record: its decisions and, side by
             side, what its kept agreements netted and what its vetoes
             and skips would have netted — per scope, never pooled
             into a decision about any other scope."""
-            counts = {decision: 0 for decision in DECISIONS}
-            for row in selected:
-                counts[row["decision"]] = counts.get(row["decision"], 0) + 1
-            s_agreed = grade(
-                [r for r in selected if r["decision"] == "agree"])
-            s_vetoed = grade(
-                [r for r in selected if r["decision"] == "veto"])
-            s_skipped = grade(
-                [r for r in selected if r["decision"] == "skip"])
+            s_agreed = _grade(scope["folds"].get("agree", _new_fold()))
+            s_vetoed = _grade(scope["folds"].get("veto", _new_fold()))
+            s_skipped = _grade(scope["folds"].get("skip", _new_fold()))
             return {
-                "decisions": len(selected),
-                "by_decision": counts,
+                "decisions": scope["total"],
+                "by_decision": scope["counts"],
                 "agreed_graded": s_agreed["graded"],
                 "agreed_after_fee_mean_net_cents":
                     s_agreed["after_fee_mean_net_cents"],
@@ -782,22 +814,18 @@ class PolymarketComposedEngine:
                     s_skipped["after_fee_mean_net_cents"],
             }
 
-        grouped: dict = {}
-        for row in rows:
-            grouped.setdefault(
-                (row["asset"], int(row["horizon"])), []).append(row)
         by_scope = {
-            f"{asset}:{horizon}": scope_block(selected)
-            for (asset, horizon), selected in sorted(grouped.items())
+            f"{asset}:{horizon}": scope_block(scope)
+            for (asset, horizon), scope in sorted(scopes.items())
         }
         return {
             "model": MODEL,
             "proposer_model": PROPOSER_MODEL,
             "learner_model": LEARNER_MODEL,
-            "decisions": len(rows),
+            "decisions": total,
             "by_decision": by_decision,
             "by_learner_state": by_state,
-            "agrees": len(agrees),
+            "agrees": folds.get("agree", _new_fold())["total"],
             "agreed_graded": agreed_grade["graded"],
             "agreed_wins": agreed_grade["wins"],
             "agreed_pending": agreed_grade["pending"],
@@ -806,11 +834,11 @@ class PolymarketComposedEngine:
             "agreed_call_brier": agreed_grade["call_brier"],
             "agreed_market_baseline_brier":
                 agreed_grade["market_baseline_brier"],
-            "vetoes": len(vetoes),
+            "vetoes": folds.get("veto", _new_fold())["total"],
             "vetoed_graded": vetoed_grade["graded"],
             "vetoed_would_be_after_fee_mean_net_cents":
                 vetoed_grade["after_fee_mean_net_cents"],
-            "skips": len(skips),
+            "skips": folds.get("skip", _new_fold())["total"],
             "skipped_graded": skipped_grade["graded"],
             "skipped_pending": skipped_grade["pending"],
             "skipped_would_be_after_fee_mean_net_cents":

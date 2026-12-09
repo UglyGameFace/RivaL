@@ -130,26 +130,38 @@ def calibrate_snapshot(rows: list[dict], *, x0=None) -> tuple:
 
 
 # ------------------------------------------------------- barrier estimator
-def _bridge_extremes(params, tau_max: float, *, seed: int = MC_SEED,
+def _bridge_extremes(params, taus, *, seed: int = MC_SEED,
                      n_paths: int = MC_PATHS, chunk: int = MC_CHUNK):
     """Bridge-adjusted running extremes of Kou log-return paths.
 
-    Simulates ``n_paths`` paths on a 5-minute grid out to ``tau_max``
-    years and returns (step_years, maxima, minima): per-path running
-    maximum / minimum of the bridge-adjusted log-return sampled at
-    every step, shape (n_paths, n_steps). One uniform per path-step
-    per side inverts the reference's bridge crossing formula, so a
-    barrier read-off at any level is the same estimator the reference
-    implements per barrier.
+    Simulates ``n_paths`` paths on a 5-minute grid and returns a dict
+    mapping each requested horizon (years) to (maxima, minima): the
+    per-path running maximum / minimum of the bridge-adjusted
+    log-return through the first step ending at or after that horizon.
+    One uniform per path-step per side inverts the reference's bridge
+    crossing formula, so a barrier read-off at any level is the same
+    estimator the reference implements per barrier.
+
+    Memory is bounded by the path chunk and the 512-step block, never
+    by the horizon: running extremes are kept per path and copied out
+    only at the requested horizons. (The first Worker run of this
+    evaluator was RAM-killed because an earlier shape stored the
+    extremes at every step: 20,000 paths x a 30-day grid x 2 arrays
+    is ~2.8 GB in a 362 MB container.)
     """
     sigma, lam, p, eta1, eta2 = (float(v) for v in params)
     zeta = p * eta1 / (eta1 - 1.0) + (1.0 - p) * eta2 / (eta2 + 1.0) - 1.0
     mu = -0.5 * sigma * sigma - lam * zeta
     dt = STEP_SECONDS / YEAR_SECONDS
-    n_steps = max(1, math.ceil(tau_max / dt))
+    if isinstance(taus, (int, float)):
+        taus = [taus]
+    wanted = sorted({float(t) for t in taus})
+    # First step index (0-based) whose end time is >= the horizon.
+    capture_at = {max(0, math.ceil(t / dt) - 1): t for t in wanted}
+    n_steps = max(capture_at) + 1
+    maxima = {t: np.empty(n_paths) for t in wanted}
+    minima = {t: np.empty(n_paths) for t in wanted}
     rng = np.random.default_rng(seed)
-    maxima = np.empty((n_paths, n_steps), dtype=np.float64)
-    minima = np.empty((n_paths, n_steps), dtype=np.float64)
     block = 512
     var_dt = sigma * sigma * dt
     done = 0
@@ -194,26 +206,25 @@ def _bridge_extremes(params, tau_max: float, *, seed: int = MC_SEED,
             block_min = np.minimum.accumulate(
                 np.concatenate(
                     [run_min[:, None], step_min], axis=1), axis=1)[:, 1:]
-            maxima[done:done + m, start:start + steps] = block_max
-            minima[done:done + m, start:start + steps] = block_min
+            for j in range(steps):
+                t = capture_at.get(start + j)
+                if t is not None:
+                    maxima[t][done:done + m] = block_max[:, j]
+                    minima[t][done:done + m] = block_min[:, j]
             run_max = block_max[:, -1]
             run_min = block_min[:, -1]
             level = path[:, -1]
         done += m
-    step_years = dt * (np.arange(n_steps) + 1)
-    return step_years, maxima, minima
+    return {t: (maxima[t], minima[t]) for t in wanted}
 
 
 def barrier_probability(extremes, log_barrier: float, tau: float, *,
                         upper: bool) -> float:
     """Read one first-passage probability off batched extremes."""
-    step_years, maxima, minima = extremes
-    idx = int(np.searchsorted(step_years, tau, side="left"))
-    idx = min(idx, len(step_years) - 1)
-    series = maxima if upper else minima
+    maxima, minima = extremes[float(tau)]
     if upper:
-        return float(np.mean(series[:, idx] >= log_barrier))
-    return float(np.mean(series[:, idx] <= log_barrier))
+        return float(np.mean(maxima >= log_barrier))
+    return float(np.mean(minima <= log_barrier))
 
 
 # ------------------------------------------------------------- observations
@@ -316,7 +327,7 @@ class ObservationBuilder:
                     i += 2
         if barrier_rows:
             extremes = _bridge_extremes(
-                params, max(t for _r, t in barrier_rows))
+                params, [t for _r, t in barrier_rows])
             for row, tau in barrier_rows:
                 if row["contract_type"] == "reach":
                     barrier = math.log(float(row["strike_low"]) / underlying)

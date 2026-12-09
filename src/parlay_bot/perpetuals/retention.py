@@ -180,6 +180,9 @@ AGED_TABLES = (
     # permanent and deliberately absent here.
     ("rival_stock_market_snapshots", "snapshot_at", 35),
     ("rival_stock_underlying_snapshots", "snapshot_at", 35),
+    # Stock lane book-depth snapshots (2026-12-09): same 35-day rule,
+    # registered in the same change that created the table.
+    ("rival_stock_book_snapshots", "snapshot_at", 35),
     # PMUS price-target snapshots (slice 5, 2026-12-01): same 35-day
     # rule, registered in the same change that created the tables.
     # Issuance features are frozen into the target calls table, so

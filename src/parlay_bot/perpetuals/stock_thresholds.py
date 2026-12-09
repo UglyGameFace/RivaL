@@ -29,6 +29,18 @@ settlement pin, tie rule and fee schedule persist ONCE per market in
 carry only the key and top-of-book numbers. Both snapshot tables are in
 ``retention.AGED_TABLES`` at 35 days from this first change.
 
+Depth slice (2026-12-09): the 11 Daily Up/Down markets additionally
+write one fixed-shape book-depth + volume row per stamp to
+``rival_stock_book_snapshots`` (same 35-day retention, registered in
+the same change). The PR #897 data audit measured depth/volume as the
+lane's one missing input family; this slice only makes the data exist
+-- no learner feature reads it yet. Depth is a compact summary (level
+counts and resting size within 2c / 5c of the touch, plus totals),
+never a raw book dump. Availability is explicit per row: a book that
+could not be fetched stores depth_available=0 with NULL bands, while a
+fetched-but-empty side stores real zeros; the same split applies to
+volume (a venue-reported 0.0 is data, a missing field is not).
+
 Settlement pins are stored per market at discovery, never recomputed:
 Kalshi grades (in a later slice) only on Kalshi's published result;
 Polymarket SPX Up/Down pins to the WSJ close, SPY and every single name
@@ -488,6 +500,164 @@ def clob_top_of_book(book: dict) -> dict | None:
             "yes_ask_size": ask_size, "last_price": last}
 
 
+# ---------------------------------------------------------------------------
+# Book depth + volume (DUD depth slice, 2026-12-09; measured live + fixtures)
+# ---------------------------------------------------------------------------
+
+
+def _levels_from_pairs(levels) -> list[tuple[float, float]]:
+    """Parse [[price, size], ...] pairs (Kalshi orderbook shape)."""
+    parsed = []
+    for level in levels if isinstance(levels, list) else []:
+        if not isinstance(level, (list, tuple)) or len(level) < 2:
+            continue
+        try:
+            price = float(level[0])
+            size = float(level[1])
+        except (TypeError, ValueError):
+            continue
+        if 0.0 <= price <= 1.0 and math.isfinite(size) and size >= 0:
+            parsed.append((price, size))
+    return parsed
+
+
+def _levels_from_dicts(levels) -> list[tuple[float, float]]:
+    """Parse [{'price': .., 'size': ..}, ...] levels (CLOB book shape)."""
+    parsed = []
+    for level in levels if isinstance(levels, list) else []:
+        if not isinstance(level, dict):
+            continue
+        try:
+            price = float(level.get("price"))
+            size = float(level.get("size"))
+        except (TypeError, ValueError):
+            continue
+        if 0.0 <= price <= 1.0 and math.isfinite(size) and size >= 0:
+            parsed.append((price, size))
+    return parsed
+
+
+def depth_summary(bids: list, asks: list) -> dict:
+    """Fixed-shape depth summary for one contract's book, YES scale.
+
+    Bands are resting size within 0.02 / 0.05 of that side's best price,
+    plus the side total and level count -- a compact fixed shape, never
+    the raw book. An empty side is a real zero (0 levels, 0.0 size); a
+    book that could not be fetched at all never reaches this function --
+    the stored row carries depth_available=0 with NULL bands instead.
+    """
+    def _side(levels, *, bid_side: bool):
+        if not levels:
+            return 0, 0.0, 0.0, 0.0
+        best = (max(price for price, _ in levels) if bid_side
+                else min(price for price, _ in levels))
+        near2 = near5 = total = 0.0
+        for price, size in levels:
+            total += size
+            distance = (best - price) if bid_side else (price - best)
+            if distance <= 0.02 + 1e-9:
+                near2 += size
+            if distance <= 0.05 + 1e-9:
+                near5 += size
+        return len(levels), near2, near5, total
+
+    bid_levels, bid2, bid5, bid_all = _side(bids, bid_side=True)
+    ask_levels, ask2, ask5, ask_all = _side(asks, bid_side=False)
+    return {
+        "bid_levels": bid_levels, "ask_levels": ask_levels,
+        "bid_size_2c": bid2, "bid_size_5c": bid5, "bid_size_all": bid_all,
+        "ask_size_2c": ask2, "ask_size_5c": ask5, "ask_size_all": ask_all,
+    }
+
+
+def clob_depth_summary(book: dict) -> dict | None:
+    """Depth summary from a CLOB book payload (full levels, unsorted)."""
+    if not isinstance(book, dict):
+        return None
+    return depth_summary(_levels_from_dicts(book.get("bids")),
+                         _levels_from_dicts(book.get("asks")))
+
+
+def kalshi_depth_summary(book: dict) -> dict | None:
+    """Depth summary from a Kalshi orderbook payload, on the YES scale.
+
+    ``orderbook_fp`` carries resting bids per contract: ``yes_dollars``
+    are YES bids at their own price; ``no_dollars`` are NO bids, and a
+    NO bid at p is a YES ask at 1 - p carrying the same size.
+    """
+    if not isinstance(book, dict):
+        return None
+    inner = book.get("orderbook_fp")
+    if not isinstance(inner, dict):
+        return None
+    bids = _levels_from_pairs(inner.get("yes_dollars"))
+    asks = [(1.0 - price, size)
+            for price, size in _levels_from_pairs(inner.get("no_dollars"))]
+    return depth_summary(bids, asks)
+
+
+def _num_any(value) -> float | None:
+    """Numeric parse accepting the venues' string-encoded numbers.
+
+    Kalshi's ``*_fp`` fields and some Gamma volume fields arrive as
+    JSON strings ("1702.35"); the strict ``_num`` used for prices
+    rejects strings -- which is why Kalshi's top-of-book sizes were
+    never populated in the snapshot table. Only the depth/volume
+    fields use this looser parse.
+    """
+    if isinstance(value, str):
+        try:
+            value = float(value.strip())
+        except ValueError:
+            return None
+    return _num(value)
+
+
+def kalshi_volume_fields(market: dict) -> dict:
+    """Traded volume + open interest from a Kalshi market payload.
+
+    The fields ride the markets-list payload the collector already
+    fetches (``volume_fp`` / ``volume_24h_fp`` / ``open_interest_fp``,
+    in contracts). A field the venue did not send stays None; a field
+    sent as 0.0 is a real zero (a market that has not traded yet), and
+    ``volume_available`` records which of those two cases this is.
+    Kalshi sends no book-liquidity figure on this payload: the column
+    stays None.
+    """
+    if not isinstance(market, dict):
+        return {"volume_available": 0, "volume": None, "volume_24h": None,
+                "open_interest": None, "liquidity": None}
+    volume = _num_any(market.get("volume_fp"))
+    return {
+        "volume_available": 1 if volume is not None else 0,
+        "volume": volume,
+        "volume_24h": _num_any(market.get("volume_24h_fp")),
+        "open_interest": _num_any(market.get("open_interest_fp")),
+        "liquidity": None,
+    }
+
+
+def poly_volume_fields(market: dict) -> dict:
+    """Traded volume + book liquidity from a Gamma market payload.
+
+    Gamma states ``volume`` / ``volume24hr`` as lifetime / 24h USDC
+    notional and ``liquidity`` as the book's USDC depth figure.
+    Polymarket exposes no open interest for these markets: the column
+    stays None, never a fabricated zero.
+    """
+    if not isinstance(market, dict):
+        return {"volume_available": 0, "volume": None, "volume_24h": None,
+                "open_interest": None, "liquidity": None}
+    volume = _num_any(market.get("volume"))
+    return {
+        "volume_available": 1 if volume is not None else 0,
+        "volume": volume,
+        "volume_24h": _num_any(market.get("volume24hr")),
+        "open_interest": None,
+        "liquidity": _num_any(market.get("liquidity")),
+    }
+
+
 def parse_yahoo_chart(payload: dict, symbol: str) -> dict | None:
     """The latest bar close + session metadata from a Yahoo chart payload."""
     if not isinstance(payload, dict):
@@ -545,6 +715,14 @@ _SNAPSHOT_COLUMNS = (
     "yes_bid_size", "yes_ask_size", "last_price",
 )
 
+_BOOK_COLUMNS = (
+    "market_key", "snapshot_at", "depth_available",
+    "bid_levels", "ask_levels", "bid_size_2c", "bid_size_5c",
+    "bid_size_all", "ask_size_2c", "ask_size_5c", "ask_size_all",
+    "volume_available", "volume", "volume_24h", "open_interest",
+    "liquidity",
+)
+
 
 class StockThresholdsRecorder:
     """Idempotent storage + public-API capture for the stock lane.
@@ -597,6 +775,21 @@ CREATE TABLE IF NOT EXISTS rival_stock_underlying_snapshots (
     level DOUBLE PRECISION NOT NULL, source TEXT NOT NULL,
     PRIMARY KEY (underlying, snapshot_at)
 );
+CREATE TABLE IF NOT EXISTS rival_stock_book_snapshots (
+    market_key INTEGER NOT NULL, snapshot_at TEXT NOT NULL,
+    depth_available INTEGER NOT NULL,
+    bid_levels INTEGER, ask_levels INTEGER,
+    bid_size_2c DOUBLE PRECISION, bid_size_5c DOUBLE PRECISION,
+    bid_size_all DOUBLE PRECISION,
+    ask_size_2c DOUBLE PRECISION, ask_size_5c DOUBLE PRECISION,
+    ask_size_all DOUBLE PRECISION,
+    volume_available INTEGER NOT NULL,
+    volume DOUBLE PRECISION, volume_24h DOUBLE PRECISION,
+    open_interest DOUBLE PRECISION, liquidity DOUBLE PRECISION,
+    PRIMARY KEY (market_key, snapshot_at)
+);
+CREATE INDEX IF NOT EXISTS idx_stock_book_snapshots_at
+    ON rival_stock_book_snapshots (snapshot_at);
 """
 
     def initialize(self) -> None:
@@ -685,6 +878,46 @@ CREATE TABLE IF NOT EXISTS rival_stock_underlying_snapshots (
                 written += len(landed)
         return written
 
+    def record_book_snapshots(self, entries: list[dict], *,
+                              snapshot_at: datetime) -> int:
+        """Append one depth/volume row per entry; returns rows written.
+
+        Entries carry (venue, market_id) and are resolved to the
+        dimension key here, exactly like record_rows; an entry whose
+        market was never recorded is skipped. Availability flags are
+        stored verbatim: depth_available=0 keeps the band columns NULL
+        (book not fetched), while a fetched-but-empty side stores real
+        zeros; volume_available does the same for the volume columns.
+        Units follow the venue (Kalshi contracts, Polymarket USDC) --
+        the venue is on the dimension row the key joins to.
+        """
+        self.initialize()
+        stamp = _iso(snapshot_at)
+        written = 0
+        with self._lock, self.store.connect() as conn:
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                found = conn.execute(
+                    "SELECT market_key FROM rival_stock_markets "
+                    "WHERE venue=? AND market_id=?",
+                    (entry.get("venue"), entry.get("market_id"))).fetchone()
+                if found is None:
+                    continue
+                values = tuple(
+                    found["market_key"] if column == "market_key"
+                    else stamp if column == "snapshot_at"
+                    else entry.get(column)
+                    for column in _BOOK_COLUMNS)
+                landed = conn.execute(
+                    "INSERT INTO rival_stock_book_snapshots ("
+                    + ", ".join(_BOOK_COLUMNS) + ") VALUES ("
+                    + ", ".join("?" for _ in _BOOK_COLUMNS)
+                    + ") ON CONFLICT DO NOTHING RETURNING market_key",
+                    values).fetchall()
+                written += len(landed)
+        return written
+
     # -- reads (tests / later slices) ---------------------------------------
 
     def markets(self) -> list[dict]:
@@ -706,6 +939,13 @@ CREATE TABLE IF NOT EXISTS rival_stock_underlying_snapshots (
             return [dict(row) for row in conn.execute(
                 "SELECT * FROM rival_stock_underlying_snapshots "
                 "ORDER BY snapshot_at, underlying")]
+
+    def book_snapshots(self) -> list[dict]:
+        self.initialize()
+        with self.store.connect() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT * FROM rival_stock_book_snapshots "
+                "ORDER BY snapshot_at, market_key")]
 
     # -- Kalshi --------------------------------------------------------------
 
@@ -734,19 +974,55 @@ CREATE TABLE IF NOT EXISTS rival_stock_underlying_snapshots (
                 break
         return markets
 
+    async def _kalshi_book_entry(self, client: httpx.AsyncClient,
+                                 market: dict) -> dict:
+        """Depth + volume entry for one Kalshi DUD market.
+
+        Volume rides the markets-list payload already fetched; depth
+        needs the per-market orderbook (2 DUD markets, so 2 extra reads
+        per stamp). A failed book fetch degrades to depth_available=0
+        on the stored row -- the gap is recorded, never zero-filled.
+        """
+        entry = {"venue": "kalshi", "market_id": market.get("ticker"),
+                 "depth_available": 0, **kalshi_volume_fields(market)}
+        try:
+            response = await client.get(
+                KALSHI_BASE + f"/markets/{market.get('ticker')}/orderbook")
+            response.raise_for_status()
+            summary = kalshi_depth_summary(response.json())
+        except Exception:  # noqa: BLE001 - the gap is recorded on the row
+            summary = None
+        if summary is not None:
+            entry.update(summary)
+            entry["depth_available"] = 1
+        return entry
+
     async def capture_kalshi(self, client: httpx.AsyncClient, *,
                              now: datetime) -> dict:
         receipt: dict = {}
         for spec in KALSHI_SERIES:
             try:
                 markets = await self._fetch_kalshi_series(client, spec)
-                rows = [row for market in markets
-                        if (row := kalshi_market_row(spec, market)) is not None]
+                rows = []
+                book_entries = []
+                for market in markets:
+                    row = kalshi_market_row(spec, market)
+                    if row is None:
+                        continue
+                    rows.append(row)
+                    if spec.family == "dud":
+                        book_entries.append(
+                            await self._kalshi_book_entry(client, market))
                 written, skipped = await asyncio.to_thread(
                     self.record_rows, rows, snapshot_at=now)
-                receipt[spec.series_ticker] = {
+                series_receipt = {
                     "markets": len(markets), "rows": written,
                     "skipped": len(markets) - len(rows) + skipped}
+                if book_entries:
+                    series_receipt["book_rows"] = await asyncio.to_thread(
+                        self.record_book_snapshots, book_entries,
+                        snapshot_at=now)
+                receipt[spec.series_ticker] = series_receipt
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - one series stays local
@@ -775,12 +1051,18 @@ CREATE TABLE IF NOT EXISTS rival_stock_underlying_snapshots (
             return payload[0] if payload and isinstance(payload[0], dict) else None
         return payload if isinstance(payload, dict) else None
 
-    async def _clob_top(self, client: httpx.AsyncClient,
-                        token_id: str) -> dict | None:
+    async def _clob_book(self, client: httpx.AsyncClient,
+                         token_id: str) -> dict | None:
         response = await client.get(CLOB_BASE + "/book",
                                     params={"token_id": token_id})
         response.raise_for_status()
-        return clob_top_of_book(response.json())
+        payload = response.json()
+        return payload if isinstance(payload, dict) else None
+
+    async def _clob_top(self, client: httpx.AsyncClient,
+                        token_id: str) -> dict | None:
+        book = await self._clob_book(client, token_id)
+        return clob_top_of_book(book) if book is not None else None
 
     async def capture_polymarket(self, client: httpx.AsyncClient, *,
                                  now: datetime) -> dict:
@@ -788,6 +1070,7 @@ CREATE TABLE IF NOT EXISTS rival_stock_underlying_snapshots (
         receipt: dict = {}
         day = now.astimezone(ET).date()
         rows: list[dict] = []
+        book_entries: list[dict] = []
         for spec in POLY_DUD_SERIES:
             slug = poly_dud_slug(spec.underlying, day)
             try:
@@ -802,13 +1085,32 @@ CREATE TABLE IF NOT EXISTS rival_stock_underlying_snapshots (
                     if row is None:
                         continue
                     tokens = _json_list(market.get("clobTokenIds"))
+                    book = None
                     if tokens:
                         try:
-                            top = await self._clob_top(client, str(tokens[0]))
+                            book = await self._clob_book(
+                                client, str(tokens[0]))
                         except Exception:  # noqa: BLE001 - book is a bonus
-                            top = None
+                            book = None
+                    if book is not None:
+                        top = clob_top_of_book(book)
                         if top is not None:
                             row.update(top)
+                    # One fetch, two products: the same book payload the
+                    # top came from also yields the depth summary, and
+                    # the Gamma market carries the volume fields. A
+                    # failed book fetch still records the row with
+                    # depth_available=0 -- the gap is explicit.
+                    entry = {"venue": "polymarket",
+                             "market_id": row["market_id"],
+                             "depth_available": 0,
+                             **poly_volume_fields(market)}
+                    summary = (clob_depth_summary(book)
+                               if book is not None else None)
+                    if summary is not None:
+                        entry.update(summary)
+                        entry["depth_available"] = 1
+                    book_entries.append(entry)
                     rows.append(row)
                     found += 1
                 receipt[slug] = {"events": 1, "rows": found}
@@ -845,7 +1147,12 @@ CREATE TABLE IF NOT EXISTS rival_stock_underlying_snapshots (
                 self.record_rows, rows, snapshot_at=now)
         else:
             written, skipped = 0, 0
-        receipt["_total"] = {"rows": written, "skipped": skipped}
+        book_rows = 0
+        if book_entries:
+            book_rows = await asyncio.to_thread(
+                self.record_book_snapshots, book_entries, snapshot_at=now)
+        receipt["_total"] = {"rows": written, "skipped": skipped,
+                             "book_rows": book_rows}
         return receipt
 
     # -- Yahoo underlyings -----------------------------------------------------

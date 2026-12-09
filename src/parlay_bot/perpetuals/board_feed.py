@@ -46,6 +46,7 @@ from parlay_bot.perpetuals import (
     convergence_evaluation,
     evidence_score_receipt,
     fair_value_evaluation,
+    late_window_core_evaluation,
     late_window_evaluation,
     live_grading,
     live_stream,
@@ -565,6 +566,49 @@ class _Counter:
         self._backing[key] = value
 
 
+class _LateWindowCoreFold:
+    """collect_observations for the refined-core test, streamed.
+
+    Transcribes late_window_core_evaluation.collect_observations'
+    filter order and exclusion counting over the same window stream
+    the parent fold consumes -- the parent's collection discipline
+    with the core epoch in the epoch slot. Retains only the (small)
+    observation dicts -- no window dicts, no Calls-feed bookkeeping;
+    the core test has no live-calls surface.
+    """
+
+    def __init__(self) -> None:
+        self.observations: list[dict] = []
+        self.exclusions: dict = {}
+        self._offset = timedelta(
+            seconds=late_window_evaluation.CHECKPOINT_OFFSET)
+
+    def add(self, window: dict) -> None:
+        if window.get("venue") != late_window_evaluation.VENUE:
+            return
+        exc = self.exclusions
+        opened = window["window_open"]
+        opened_check = opened
+        if opened_check.tzinfo is None:
+            opened_check = opened_check.replace(tzinfo=UTC)
+        if (opened_check + self._offset
+                < late_window_core_evaluation.REGISTRATION_EPOCH):
+            exc["pre_epoch"] = exc.get("pre_epoch", 0) + 1
+            return
+        if window.get("settlement") is None:
+            exc["settlement_unavailable"] = (
+                exc.get("settlement_unavailable", 0) + 1)
+            return
+        if window.get("strike") is None:
+            exc["strike_unavailable"] = exc.get("strike_unavailable", 0) + 1
+            return
+        obs = fair_value_evaluation._observe(
+            window, late_window_evaluation.CHECKPOINT_OFFSET,
+            observation_exclusions=_Counter(exc))
+        if obs is not None:
+            self.observations.append(obs)
+
+
 def _late_window_block_stream(fold: _LateWindowFold,
                               now: datetime) -> dict:
     """_late_window_block's assembly over the streamed fold.
@@ -663,6 +707,30 @@ def evaluate_late_window_stream(store, now: datetime) -> dict:
                 recording_info=recording_info):
             fold.add(window)
     return late_window_evaluation.grade_late_window(
+        fold.observations, now=now, exclusions=fold.exclusions)
+
+
+def evaluate_late_window_core_stream(store, now: datetime) -> dict:
+    """The refined-core report over the streamed window supply.
+
+    Returns exactly the report dict
+    ``late_window_core_evaluation.evaluate_late_window_core(
+    load_windows(store))`` produces -- the registered
+    ``grade_late_window_core`` state machine fed by the streamed
+    fold's observations -- computed with bounded memory (one asset
+    series' windows in flight at a time), so the daily evaluator can
+    run inside the memory-capped Worker container. Only Polymarket
+    series stream: the collector skips every other venue uncounted.
+    """
+    fold = _LateWindowCoreFold()
+    aux = _fv_aux_maps(store)
+    recording_info = _recording_info(store)
+    for asset in fair_value_evaluation.ASSETS:
+        for window in _stream_series_windows(
+                store, venue="polymarket", asset=asset, aux=aux,
+                recording_info=recording_info):
+            fold.add(window)
+    return late_window_core_evaluation.grade_late_window_core(
         fold.observations, now=now, exclusions=fold.exclusions)
 
 

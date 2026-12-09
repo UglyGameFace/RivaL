@@ -935,3 +935,76 @@ def test_gd_metrics_match_a_second_hand_computation(tmp_path):
     assert score["calls"]["n"] == len(call_nets)
     assert abs(score["calls"]["mean_net"]
                - sum(call_nets) / len(call_nets)) < 1e-12
+
+
+def _gd_multi_asset_store(tmp_path):
+    """Two scored assets plus traps for the streamed G-D screen.
+
+    12 days x 60 rows/day per asset clears the 300-row fit floor
+    after the 7-day burn-in; one BTC row settles three days late (it
+    must enter fit pools only once its outcome ages past a day
+    boundary, at its original scope position); one SOL row carries a
+    truncated feature vector (unparseable in both loaders).
+    """
+    store = SQLiteHotStore(tmp_path / "gd-stream.sqlite")
+    with store.connect() as conn:
+        for ddl in _GD_DDL:
+            conn.execute(ddl, ())
+        for asset in ("BTC", "SOL"):
+            for d in range(12):
+                for i in range(60):
+                    issued = GD_T0 + timedelta(days=d, minutes=i * 10)
+                    _gd_insert(conn, issued=issued, label=i % 2,
+                               asset=asset,
+                               contract=f"{asset}-{i % 7}")
+        # Issued on day 1, outcome observed on day 10: eligible for
+        # fit pools from day 11 on, never before.
+        late_issued = GD_T0 + timedelta(days=1, minutes=5)
+        _gd_insert(conn, issued=late_issued, label=1, asset="BTC",
+                   contract="BTC-late")
+        conn.execute(
+            "UPDATE perp_forward_audit SET settled_at=?"
+            " WHERE contract='BTC-late'",
+            ((GD_T0 + timedelta(days=10)).isoformat(),))
+        # Truncated feature vector: seen by the join, rejected by
+        # the parse in both the materialized and streamed loaders.
+        _gd_insert(conn, issued=GD_T0 + timedelta(days=2), label=0,
+                   asset="SOL", contract="SOL-bad", features=[0.1, 0.2])
+    return store
+
+
+def test_gd_streamed_matches_materialized_screen(tmp_path):
+    store = _gd_multi_asset_store(tmp_path)
+    registrations = [
+        _gd_registration(asset="BTC", mask=(0, 1)),
+        {**_gd_registration(asset="BTC", mask=(2, 3)),
+         "id": "llm-mask-btc-wide"},
+        _gd_registration(asset="SOL", mask=(0, 1)),
+        _gd_registration(asset="ETH", mask=(0, 1)),
+    ]
+    rows, coverage = gen.load_gd_record(store)
+    materialized = gen.screen_llm_masks(rows, registrations)
+    streamed, streamed_coverage = gen.screen_llm_masks_streamed(
+        store, registrations)
+    assert streamed_coverage == coverage
+    assert streamed == materialized
+    # The comparison is not vacuous: scored fits happened, the
+    # no-record asset kept its named cause in both screens.
+    btc = streamed["candidates"]["llm-mask-btc-trend"]
+    assert btc["coverage"]["scored_days"] == 5
+    assert btc["coverage"]["scope_rows"] == 12 * 60 + 1
+    eth = streamed["candidates"]["llm-mask-eth-trend"]
+    assert eth["cause"] == gen.LLM_CAUSE
+
+
+def test_gd_streamed_per_asset_rows_match_loader_scope(tmp_path):
+    store = _gd_multi_asset_store(tmp_path)
+    rows, coverage = gen.load_gd_record(store)
+    streamed_coverage = {"settled_rows_seen": 0, "unparseable_row": 0,
+                         "eligible_rows": 0}
+    for asset in ("BTC", "SOL", "ETH"):
+        streamed_rows = list(
+            gen.iter_gd_asset_rows(store, asset, streamed_coverage))
+        assert streamed_rows == [r for r in rows
+                                 if r["asset"] == asset]
+    assert streamed_coverage == coverage

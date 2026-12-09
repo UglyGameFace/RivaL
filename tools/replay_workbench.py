@@ -326,8 +326,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.screen == "llm-intake":
         proposals, rejected = gen.load_llm_proposals(store)
         registrations = gen.llm_registrations(proposals)
-        gd_rows, gd_coverage = gen.load_gd_record(store)
-        graded = gen.screen_llm_masks(gd_rows, registrations)
+        graded, gd_coverage = gen.screen_llm_masks_streamed(
+            store, registrations)
         entries = []
         for reg in registrations:
             cand = graded["candidates"][reg["id"]]

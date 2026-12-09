@@ -387,3 +387,83 @@ def test_stale_but_accepted_source_gets_less_influence(tmp_path):
         assert sum(x["weight"] for x in contributions.values()) == pytest.approx(1.)
     finally:
         store.close()
+
+
+def _seed_report_rows(store, *, day_diffs):
+    """Insert settled perp_multi_forward rows directly.
+
+    day_diffs: one (probability_up, reference_probability_up, outcome)
+    tuple per UTC day; 8 identical windows are written per day, so the
+    paired Brier gain for a day is exactly (ref-outcome)^2 -
+    (prob-outcome)^2 with zero within-day variance.
+    """
+    a = MultiExchangeResearch(store)
+    a.initialize()
+    base = datetime(2026, 11, 1, tzinfo=UTC)
+    with store.connect() as conn:
+        for day, (prob, ref, outcome) in enumerate(day_diffs):
+            for k in range(8):
+                target = base + timedelta(days=day, hours=k)
+                conn.execute(
+                    """INSERT INTO perp_multi_forward
+                       (asset,horizon_minutes,target_opened_at,issued_at,
+                        model_version,probability_up,reference_probability_up,
+                        reference_venue,reference_contract,reference_quote,
+                        reference_opened_at,contributor_count,contributors_json,
+                        settled_at,outcome_up,challenger_brier,incumbent_brier)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    ("BTC", 5, target.isoformat(),
+                     (target - timedelta(minutes=2)).isoformat(),
+                     MODEL, prob, ref, "hyperliquid", "BTC", "USDC",
+                     target.isoformat(), 3, "[]",
+                     (target + timedelta(minutes=6)).isoformat(), outcome,
+                     (prob - outcome) ** 2, (ref - outcome) ** 2),
+                )
+    now = base + timedelta(days=len(day_diffs), hours=1)
+    return a.report(asset="BTC", horizon_minutes=5, now=now)
+
+
+def test_model_advantage_uses_positivity_not_retired_005(tmp_path):
+    # Paired Brier gain +0.004975: positive but below the retired
+    # 0.005 constant, identical every day, so the day-block lower
+    # bound is the gain itself and every day is positive.
+    store = SQLiteHotStore(tmp_path / "advantage.sqlite")
+    try:
+        proof = _seed_report_rows(store, day_diffs=[(.505, .500, 1)] * 21)
+        assert proof["settled"] == 168
+        assert proof["brier_improvement"] == pytest.approx(0.004975)
+        assert proof["calibration"]["day_block_lower"] == pytest.approx(0.004975)
+        assert proof["calibration"]["positive_days"] == 21
+        assert proof["model_advantage_qualified"] is True
+        # The advantage leg alone never qualifies a candidate: the
+        # after-cost quote leg still fails with no recorded quotes.
+        assert proof["shadow_candidate_qualified"] is False
+    finally:
+        store.close()
+
+
+def test_model_advantage_rejects_inconsistent_small_gain(tmp_path):
+    # Same small positive gain on 11 days, a slightly larger loss on
+    # 10 days: the pooled gain is ~zero and only 11/21 days are
+    # positive, below the 80%-positive-days rule.
+    store = SQLiteHotStore(tmp_path / "inconsistent.sqlite")
+    try:
+        diffs = [(.505, .500, 1) if d % 2 == 0 else (.505, .500, 0)
+                 for d in range(21)]
+        proof = _seed_report_rows(store, day_diffs=diffs)
+        assert proof["calibration"]["positive_days"] == 11
+        assert proof["model_advantage_qualified"] is False
+    finally:
+        store.close()
+
+
+def test_model_advantage_rejects_zero_gain(tmp_path):
+    # Challenger identical to the incumbent: gain exactly 0 is not
+    # positive, so the leg fails even with perfect consistency.
+    store = SQLiteHotStore(tmp_path / "zerogain.sqlite")
+    try:
+        proof = _seed_report_rows(store, day_diffs=[(.500, .500, 1)] * 21)
+        assert proof["brier_improvement"] == pytest.approx(0.0)
+        assert proof["model_advantage_qualified"] is False
+    finally:
+        store.close()

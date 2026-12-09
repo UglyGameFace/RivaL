@@ -19,6 +19,7 @@ from parlay_bot.perpetuals.fusion import (
     fuse_forecasts,
     utc,
 )
+from parlay_bot.perpetuals.governance import MIN_GAIN
 from parlay_bot.perpetuals.live_quotes import (
     SOURCE_QUOTE_CURRENCIES,
     BookQuote,
@@ -694,11 +695,24 @@ class MultiExchangeResearch:
         coverage_by_reference_venue = split["quote_coverage_by_reference_venue"]
         severe = cost_results.get("severe", {})
         severe_daily = daily_stats.get("severe", {})
+        # Corrected gain leg (Nov 29 effect-size derivation, as in
+        # governance.py): the old bl-ml >= 0.005 demanded a ~7.07pp
+        # corrected bias (Murphy identity) against measured 1-3pp
+        # biases. The leg is now positivity of the paired Brier gain;
+        # significance comes from the calibration day-block stress
+        # bound and the 80%-positive-days rule, both already computed
+        # by unique_window_calibration over the same paired windows.
+        calibration_lower = calibration.get("day_block_lower")
+        calibration_days = int(calibration.get("utc_days") or 0)
+        calibration_positive = int(calibration.get("positive_days") or 0)
         incumbent_outperformed = (
             n >= MIN_PAIRED_WINDOWS and
             int(aggregate["days"] or 0) >= MIN_DAYS and
             ml is not None and bl is not None and
-            bl-ml >= 0.005
+            bl-ml > MIN_GAIN and
+            calibration_lower is not None and calibration_lower > 0 and
+            calibration_days > 0 and
+            calibration_positive >= math.ceil(0.8 * calibration_days)
         )
         cost_advantage = (
             paired >= MIN_PAIRED_WINDOWS and coverage >= 0.80

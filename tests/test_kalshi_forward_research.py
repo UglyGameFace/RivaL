@@ -414,3 +414,72 @@ def test_legacy_untimestamped_quote_is_never_claimed_as_book_proof(tmp_path):
     assert ledger.observe(asset="BTC",market=m,at=stamp)
     assert ledger.executable_quote_evidence(
         ticker=m.ticker)["status"]=="no_timestamped_book_receipt"
+
+
+def _seed_kalshi_series(ledger, *, candidate, baseline, series="KXBTC15M"):
+    """168 settled, book-verified rows over 21 days in ONE series.
+
+    Half the rows settle yes with (candidate, baseline) as given and
+    half settle no with mirrored probabilities (1-candidate,
+    1-baseline), so the paired Brier gain is identical on every row.
+    """
+    ledger.initialize()
+    start = datetime(2026, 8, 1, tzinfo=UTC)
+    with ledger.store.connect() as db:
+        for i in range(168):
+            at = start + timedelta(days=i // 8, minutes=(i % 8) * 10)
+            yes = i % 2 == 0
+            cand = candidate if yes else 1 - candidate
+            base = baseline if yes else 1 - baseline
+            db.execute(
+                """INSERT INTO rival_kalshi_forward
+                   (ticker,asset,series_ticker,close_at,issued_at,
+                    first_quote_sha256,market_rules_sha256,
+                    features_json,baseline_yes,yes_ask,no_ask,candidate_yes,
+                    result,settlement_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (f"{series}-{i}", "BTC", series,
+                 (at + timedelta(minutes=15)).isoformat(), at.isoformat(),
+                 "a" * 64, "b" * 64, "[0,0,0]", base, .5, .5, cand,
+                 "yes" if yes else "no",
+                 (at + timedelta(minutes=20)).isoformat()),
+            )
+            db.execute(
+                """INSERT INTO rival_kalshi_book_evidence
+                   (ticker,observed_at,yes_ask_depth,no_ask_depth)
+                   VALUES (?,?,?,?)""",
+                (f"{series}-{i}", at.isoformat(), 10., 10.),
+            )
+
+
+def test_kalshi_research_gate_uses_positivity_not_retired_005(tmp_path):
+    # Paired Brier gain +0.0036 on every row: positive but below the
+    # retired .005 constant, with a constant daily gain (day-block
+    # lower bound equals the gain) and every day positive.
+    ledger = KalshiForwardResearch(
+        SQLiteHotStore(tmp_path / "kalshi-gate.sqlite"))
+    _seed_kalshi_series(ledger, candidate=.92, baseline=.90)
+    proof = ledger.summary(asset="BTC")
+    series = proof["by_series"]["KXBTC15M"]
+    assert series["count"] == 168
+    assert series["days"] == 21
+    assert series["brier_gain"] == pytest.approx(0.0036)
+    assert series["daily_brier_gain_lower_bound"] == pytest.approx(0.0036)
+    assert series["positive_day_share"] == pytest.approx(1.0)
+    assert series["research_gate_passed"] is True
+    assert proof["candidate_research_evidence_qualified"] is True
+    # The research gate never promotes: the hard-codes stay.
+    assert series["approved_model"] is False
+    assert series["verified_after_cost"] is False
+    assert proof["approved_model"] is False
+
+
+def test_kalshi_research_gate_rejects_zero_gain(tmp_path):
+    # Candidate identical to the baseline: gain exactly 0 is not
+    # positive, so the gate still fails.
+    ledger = KalshiForwardResearch(
+        SQLiteHotStore(tmp_path / "kalshi-zero.sqlite"))
+    _seed_kalshi_series(ledger, candidate=.90, baseline=.90)
+    series = ledger.summary(asset="BTC")["by_series"]["KXBTC15M"]
+    assert series["brier_gain"] == pytest.approx(0.0)
+    assert series["research_gate_passed"] is False

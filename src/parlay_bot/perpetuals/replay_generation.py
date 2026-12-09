@@ -1312,9 +1312,8 @@ def _screen_one_mask_streamed(rows, cand: dict, *,
     scope_days = 0
     current_day = None
     seq = 0
-    for row in rows:
-        scope_rows += 1
-        seq += 1
+    for seq, row in enumerate(rows, start=1):
+        scope_rows = seq
         if row["day"] != current_day:
             current_day = row["day"]
             scope_days += 1

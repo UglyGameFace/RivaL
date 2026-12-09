@@ -462,11 +462,26 @@ def callmaker_gate(engine, call: dict) -> tuple[str, str | None]:
     decision yet: leave the call pending, because composition may
     still land inside the window.
 
+    Correction 2's off-ramp rides in front of the per-call gate:
+    while the engine's presentation state is off (its running mean
+    net on the last 150 settled outcomes turned negative, or the
+    standing cannot be read), every call reads as ``skip`` — nothing
+    is presented at all. An engine without a presentation read (a
+    test double) is judged by the per-call gate alone.
+
     The engine is duck-typed (``decision_for_window`` /
     ``proving_note``, the composed engine's presentation reads) so
     this module keeps no import of it. Recording is never gated
     here: relayed calls land in the store exactly as they do with
     the callmaker flag off; only presentation consults the gate."""
+    presentation_state = getattr(engine, "presentation_state", None)
+    if callable(presentation_state):
+        try:
+            standing = presentation_state()
+        except Exception:  # noqa: BLE001 - unreadable standing is off
+            return "skip", None
+        if not standing.get("on"):
+            return "skip", None
     info = LANES.get(str(call.get("lane") or ""))
     if info is None:
         return "skip", None

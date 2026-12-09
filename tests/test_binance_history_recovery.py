@@ -43,7 +43,12 @@ def make_zip(symbol: str, period: str, start: datetime, bars: int, *,
         )
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
-        archive.writestr(f"{symbol}-5m-{period}.csv", "\n".join(lines))
+        # Pin the entry timestamp: writestr() stamps the current time, so
+        # two generations of the "same" zip differ across a 2-second
+        # boundary and the served checksum then mismatches the served zip.
+        info = zipfile.ZipInfo(
+            f"{symbol}-5m-{period}.csv", date_time=(2026, 1, 1, 0, 0, 0))
+        archive.writestr(info, "\n".join(lines))
     return buffer.getvalue()
 
 

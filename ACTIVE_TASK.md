@@ -104,6 +104,15 @@ for the four recorder tables and the 45-day score-hours cap live in
 [RECORDER_TABLE_RETENTION.md](docs/RECORDER_TABLE_RETENTION.md)
 (adopted 2026-11-30; confirmed by correction 5 on 2026-12-08).
 
+### Riders adopted with correction 5
+
+- **Sub-threshold quote recorder (approved):** record the
+  sub-threshold band so the 56/44 call threshold becomes measurable
+  from saved data. The constant itself is NOT changed. (Build owed.)
+- **Process rules (2026-12-08):** production-container probes are
+  bounded/streamed only; any chat deploying to the bot app
+  announces it in the milestones chat at deploy time.
+
 ### PROVING presentation rule (correction 2)
 
 This text replaces the 2026-11-28 regime wording ("the proving tier

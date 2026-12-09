@@ -57,6 +57,16 @@ This module writes its own table, graded on
   passes. Recording is identical either way — the flag changes who
   makes the presented calls, never what is recorded, never the gate.
 
+Correction 2 (owner-adopted 2026-12-08) governs that presentation:
+the standing note names the gate leg the engine has not passed, and
+presentation carries an automatic off-ramp — ``presentation_state``
+reads the running mean net on the last ``PRESENTATION_WINDOW``
+settled agreements, and while that mean is negative (or the standing
+cannot be read, or fewer than that many outcomes have settled)
+presentation is off and both surfaces present nothing. The
+off-ramp guards presentation only; recording and the promotion
+gate itself are untouched by it.
+
 Exactly-once: one decision per (proposer, slug), enforced by the
 table's UNIQUE key and insert-on-conflict-do-nothing, keyed to the
 S2 read — a decision row cannot exist without its learner read
@@ -73,6 +83,7 @@ says why — never dressed up as a fire-moment judgment.
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import threading
 import time
@@ -89,6 +100,8 @@ from parlay_bot.perpetuals.polymarket_learning import (
 from parlay_bot.perpetuals.polymarket_trigger import MODEL as PROPOSER_MODEL
 from parlay_bot.perpetuals.polymarket_trigger import _table_columns
 
+_LOG = logging.getLogger(__name__)
+
 MODEL = "polymarket-composed-engine-v1"
 DECISIONS = ("agree", "veto", "skip", "cold", "unavailable")
 
@@ -102,6 +115,37 @@ PRESENTED_LABEL = "Composed engine · PROVING"
 # record changes; the summary behind proving_note() is cached on the
 # engine instance for this long.
 _STANDING_TTL_SECONDS = 120.0
+
+# Correction 2's presentation terms, in one number: the presenter of
+# record must hold at least this many settled outcomes, and its
+# presentation ends automatically when the running mean net on the
+# last this-many settled agreements turns negative. The same 150 is
+# the promotion gate's settled-outcomes floor.
+PRESENTATION_WINDOW = 150
+
+
+def _unpassed_gate_leg(record: dict) -> str | None:
+    """The first promotion-gate leg the composed record has not
+    passed, derived from ``summary()``'s own fields in the gate's
+    order — settled outcomes, then calibration, then after-cost net.
+
+    Calibration is judged on the summary's own Brier pair: the
+    engine's agreed-call Brier must beat the market baseline's, and
+    an unreadable pair has not passed. ``summary()`` exposes no
+    day-count or quote-coverage read for this engine, so when every
+    exposed leg passes this returns None and the standing note keeps
+    the generic unpassed wording rather than inventing a leg."""
+    if int(record["agreed_graded"]) < PRESENTATION_WINDOW:
+        return "settled outcomes"
+    call_brier = record["agreed_call_brier"]
+    market_brier = record["agreed_market_baseline_brier"]
+    if (call_brier is None or market_brier is None
+            or float(call_brier) >= float(market_brier)):
+        return "calibration"
+    mean = record["agreed_after_fee_mean_net_cents"]
+    if mean is None or float(mean) <= 0:
+        return "after-cost net"
+    return None
 
 
 def presents(decision: str | None) -> bool:
@@ -183,6 +227,10 @@ class PolymarketComposedEngine:
         self._lock = threading.RLock()
         self._initialized = False
         self._standing_cache: tuple[float, dict] | None = None
+        self._presentation_cache: tuple[float, dict] | None = None
+        # The last presentation on/off this instance observed, for
+        # transition logging; None until the first state read.
+        self._presentation_on: bool | None = None
 
     def initialize(self):
         if self._initialized:
@@ -425,14 +473,17 @@ class PolymarketComposedEngine:
             "agrees": int(record["agrees"]),
             "agreed_mean_net_cents":
                 record["agreed_after_fee_mean_net_cents"],
+            "unpassed_leg": _unpassed_gate_leg(record),
         }
         self._standing_cache = (now, standing)
         return standing
 
     def proving_note(self) -> str:
         """The PROVING standing line presented beside a callmaker
-        call: the promotion gate is unpassed, and the engine's record
-        so far rides with every call it makes."""
+        call: the promotion gate is unpassed — Correction 2 requires
+        the note to name the leg it has not passed, when the gate's
+        own numbers expose one — and the engine's record so far rides
+        with every call it makes."""
         standing = self.standing()
         settled = standing["settled_agrees"]
         if not settled:
@@ -441,9 +492,124 @@ class PolymarketComposedEngine:
                     "is unpassed.")
         mean = standing["agreed_mean_net_cents"]
         mean_text = f"{mean:+.2f}¢" if mean is not None else "n/a"
+        leg = standing["unpassed_leg"]
+        if leg is not None:
+            gate_text = (f"the promotion gate is unpassed — the {leg} "
+                         f"leg has not passed.")
+        else:
+            gate_text = "the promotion gate is unpassed."
         return (f"PROVING — composed engine record: {settled} settled "
-                f"calls, {mean_text} mean net after fees; the "
-                f"promotion gate is unpassed.")
+                f"calls, {mean_text} mean net after fees; {gate_text}")
+
+    def presentation_state(self) -> dict:
+        """Correction 2's automatic off-ramp, as one standing read
+        shared by both presentation surfaces (the live panel headline
+        and the Desk-feed subscriber DMs).
+
+        Presentation is ON only while the running mean net on the
+        last ``PRESENTATION_WINDOW`` settled agreements is not
+        negative. It is OFF — fail-closed — when that mean turns
+        negative, when fewer than ``PRESENTATION_WINDOW`` outcomes
+        have settled, or when the standing cannot be read at all.
+        Cached like ``standing()``; a change of state is logged once,
+        at the transition, so a trip is visible in the record."""
+        now = time.monotonic()
+        cached = self._presentation_cache
+        if cached is not None and now - cached[0] < _STANDING_TTL_SECONDS:
+            return cached[1]
+        state = self._read_presentation_state()
+        if (self._presentation_on is not None
+                and bool(state["on"]) != self._presentation_on):
+            if state["on"]:
+                _LOG.info(
+                    "RivaL composed engine PROVING presentation "
+                    "resumed: settled=%s last-%s mean net %s",
+                    state["settled_agrees"], PRESENTATION_WINDOW,
+                    state["window_mean_net_cents"])
+            else:
+                _LOG.warning(
+                    "RivaL composed engine PROVING presentation "
+                    "ended (Correction 2 off-ramp): reason=%s "
+                    "settled=%s last-%s mean net %s",
+                    state["reason"], state["settled_agrees"],
+                    PRESENTATION_WINDOW,
+                    state["window_mean_net_cents"])
+        self._presentation_on = bool(state["on"])
+        self._presentation_cache = (now, state)
+        return state
+
+    def _read_presentation_state(self) -> dict:
+        """The off-ramp read itself: the last ``PRESENTATION_WINDOW``
+        settled agreements (by settlement time) from this engine's
+        own decisions ledger, each netted exactly as ``summary()``
+        grades an agreement — payout − entry − the venue's scheduled
+        fee. Bounded: the window query never reads more than
+        ``PRESENTATION_WINDOW`` rows. Any failure reads as OFF."""
+        state = {
+            "on": False, "reason": "unavailable",
+            "settled_agrees": 0, "window_settled": 0,
+            "window_mean_net_cents": None,
+        }
+        try:
+            self.initialize()
+            with self.store.connect() as conn:
+                settled = int(conn.execute(
+                    """SELECT COUNT(*) AS n
+                       FROM rival_poly_composed_decisions d
+                       JOIN rival_polymarket_ai_outcomes o
+                         ON o.slug=d.slug
+                        AND o.condition_id=d.condition_id
+                       WHERE d.decision='agree'
+                         AND o.direction IN ('UP','DOWN')"""
+                ).fetchone()["n"])
+                rows = conn.execute(
+                    """SELECT d.trigger_direction AS direction,
+                              d.entry_price AS entry_price,
+                              d.asset AS asset,
+                              d.horizon AS horizon,
+                              o.direction AS outcome,
+                              c.issued_at AS call_issued_at
+                       FROM rival_poly_composed_decisions d
+                       JOIN rival_polymarket_ai_outcomes o
+                         ON o.slug=d.slug
+                        AND o.condition_id=d.condition_id
+                       LEFT JOIN rival_poly_trigger_calls c
+                         ON c.model=d.trigger_model AND c.slug=d.slug
+                       WHERE d.decision='agree'
+                         AND o.direction IN ('UP','DOWN')
+                       ORDER BY o.resolved_at DESC, d.slug DESC
+                       LIMIT ?""",
+                    (PRESENTATION_WINDOW,),
+                ).fetchall()
+            nets = []
+            for row in rows:
+                issued = datetime.fromisoformat(
+                    str(row["call_issued_at"]))
+                rate = polymarket_scheduled_fee_rate(
+                    asset=row["asset"], horizon=int(row["horizon"]),
+                    issued_at=issued)
+                entry = float(row["entry_price"])
+                won = row["outcome"] == row["direction"]
+                nets.append((1.0 if won else 0.0) - entry
+                            - polymarket_fee(entry, rate))
+        except Exception:  # noqa: BLE001 - unreadable standing is OFF
+            _LOG.exception(
+                "RivaL composed engine presentation standing "
+                "unreadable; presentation is off")
+            return state
+        state["settled_agrees"] = settled
+        state["window_settled"] = len(nets)
+        if nets:
+            state["window_mean_net_cents"] = sum(nets) / len(nets) * 100
+        if settled < PRESENTATION_WINDOW:
+            state["reason"] = "insufficient_settled"
+        elif (state["window_mean_net_cents"] is not None
+                and state["window_mean_net_cents"] < 0):
+            state["reason"] = "negative_window_mean"
+        else:
+            state["on"] = True
+            state["reason"] = "ok"
+        return state
 
     # ---- proof + record ----------------------------------------------
 

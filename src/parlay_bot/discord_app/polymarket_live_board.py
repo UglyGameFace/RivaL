@@ -622,7 +622,10 @@ class LivePolymarketBoardService:
         this window is an agree — a veto, skip, cold or unavailable
         decision, no decision yet, or an unreadable engine all read
         as no call — and the call carries the engine's PROVING label
-        and standing note. The relay record itself is never gated."""
+        and standing note. Correction 2's off-ramp rides in front of
+        the per-window gate: while the engine's presentation state
+        is off, no call headlines at all. The relay record itself is
+        never gated."""
         try:
             row = await asyncio.wait_for(
                 asyncio.to_thread(
@@ -641,6 +644,11 @@ class LivePolymarketBoardService:
             return None
 
         def _gate():
+            presentation_state = getattr(
+                engine, "presentation_state", None)
+            if callable(presentation_state) and not \
+                    presentation_state().get("on"):
+                return None
             found = engine.decision_for_window(
                 asset=asset, horizon=horizon,
                 window_start=int(current.opens.timestamp()))

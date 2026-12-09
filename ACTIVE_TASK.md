@@ -108,7 +108,12 @@ for the four recorder tables and the 45-day score-hours cap live in
 
 - **Sub-threshold quote recorder (approved):** record the
   sub-threshold band so the 56/44 call threshold becomes measurable
-  from saved data. The constant itself is NOT changed. (Build owed.)
+  from saved data. The constant itself is NOT changed. (Built
+  2026-12-09: both-CASH forecasts are recorded in the separate
+  `rival_family_quote_shadow_subthreshold` table, identical schema;
+  the gate's reads of `rival_family_quote_shadow` are unchanged.
+  Footprint/disposal declaration in
+  docs/RECORDER_TABLE_RETENTION.md.)
 - **Process rules (2026-12-08):** production-container probes are
   bounded/streamed only; any chat deploying to the bot app
   announces it in the milestones chat at deploy time.

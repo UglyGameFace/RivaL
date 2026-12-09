@@ -65,6 +65,35 @@ not measured when this policy was adopted (the grader was not run
 under the read-only scope of the decisions sheet). Confirm before
 acting on clocks 2 or 3.
 
+## Sub-threshold quote table (added 2026-12-09)
+
+**`rival_family_quote_shadow_subthreshold`** — footprint and disposal
+declaration, per correction 5's structural rule. Built under the
+correction 5 rider (sub-threshold quote recorder, approved
+2026-12-08): it records executable entry/exit quotes for forecasts
+whose challenger AND incumbent probabilities both sit strictly inside
+the (0.44, 0.56) band — the population the main quote recorder never
+captured, which is why the 56/44 threshold's sensitivity was
+unmeasurable from saved data. Identical schema and row shape to
+`rival_family_quote_shadow`; the same graces, $25 depth check, and
+60-row per-observation cap bound its rate. It is a separate table on
+purpose: the promotion gate reads `rival_family_quote_shadow` for its
+coverage denominator and after-cost legs, and writing both-CASH rows
+there would shift gate inputs. `SCORE_THRESHOLD` is unchanged.
+
+- **Footprint:** one new table, same columns and row size as
+  `rival_family_quote_shadow`. The both-CASH share of forecast
+  issuance is NOT MEASURED in the saved records, so no rows/day
+  figure is claimed at build time; the first production week is to be
+  measured and the figure appended here.
+- **Disposal clock:** wholesale deletion only after the 56/44
+  sensitivity question this table exists to answer has been read
+  from its data AND the owner's decision on the constant is recorded
+  (keep or move) — never thinning, never pre-read deletion. This
+  table is deliberately NOT in `retention.py`'s aged quote-evidence
+  deletion; acting on this clock ships as its own verified change,
+  exactly like the clocks above.
+
 ## What this policy is not
 
 - It is not a retention rule in `retention.py`, and no code deletes

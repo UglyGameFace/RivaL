@@ -13,13 +13,13 @@ from datetime import UTC, datetime, timedelta
 
 from parlay_bot.perpetuals.calibration_validation import unique_window_calibration
 from parlay_bot.perpetuals.forward_audit import MODEL as SOURCE_MODEL
-from parlay_bot.perpetuals.governance import MIN_GAIN
 from parlay_bot.perpetuals.fusion import (
     SourceForecast,
     SourceSkill,
     fuse_forecasts,
     utc,
 )
+from parlay_bot.perpetuals.governance import MIN_GAIN
 from parlay_bot.perpetuals.live_quotes import (
     SOURCE_QUOTE_CURRENCIES,
     BookQuote,

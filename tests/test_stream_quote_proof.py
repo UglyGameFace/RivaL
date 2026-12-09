@@ -425,7 +425,19 @@ async def test_websocket_subscription_reconnect_and_stop_without_network(monkeyp
         assert hub.snapshot("hyperliquid", "BTC") is not None
     finally:
         task.cancel()
-        result = await asyncio.gather(task, return_exceptions=True)
+        try:
+            # Bound the shutdown wait: a hub task that ignores its cancel
+            # must fail this test fast with its stack, never hang the whole
+            # suite until the CI ceiling kills it.
+            result = await asyncio.wait_for(
+                asyncio.gather(task, return_exceptions=True), timeout=10)
+        except TimeoutError:
+            stack = "\n".join(
+                f"{frame.f_code.co_filename}:{frame.f_lineno} "
+                f"{frame.f_code.co_name}"
+                for frame in (task.get_stack() or []))
+            pytest.fail(
+                "hub task did not stop after cancel; stack:\n" + stack)
         assert isinstance(result[0], asyncio.CancelledError)
         assert not hub.health()["hyperliquid"]["connected"]
 

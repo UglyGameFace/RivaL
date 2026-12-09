@@ -656,6 +656,14 @@ class StreamingBookHub:
                         try:
                             message = await asyncio.wait_for(socket.recv(),
                                                              timeout=RECEIVE_CHECK_SECONDS)
+                            # asyncio.wait_for() swallows a cancellation that
+                            # lands while the inner recv has already finished:
+                            # it returns the result instead of re-raising.
+                            # A requested cancel must still stop this task —
+                            # otherwise a single lost cancel leaves the stream
+                            # looping (and shutdown waiting) forever.
+                            if asyncio.current_task().cancelling():
+                                raise asyncio.CancelledError()
                             if venue == "kucoin" and _kucoin_is_ping(message):
                                 await socket.send(json.dumps({"type": "pong"}))
                             elif self.accept(venue, message):

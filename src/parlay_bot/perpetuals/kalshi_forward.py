@@ -20,6 +20,14 @@ MODEL = "kalshi-online-logit-shadow-v1"
 MIN_TRAINED = 100
 MIN_PROSPECTIVE = 150
 MIN_DAYS = 21
+# Corrected gain leg (Nov 29 effect-size derivation, as in
+# governance.py): the old 0.005 minimum demanded a ~7.07pp corrected
+# bias (Murphy identity: correcting bias b gains exactly b^2 in
+# expected Brier) against measured 1-3pp biases. The leg is now
+# positivity of the paired Brier gain; significance is supplied by
+# the day-block lower bound and the positive-day-share rule in the
+# per-series research gate below.
+MIN_BRIER_GAIN = 0.0
 
 
 def _iso(value: datetime) -> str:
@@ -695,7 +703,7 @@ class KalshiForwardResearch:
                 evidence["count"] >= MIN_PROSPECTIVE
                 and evidence["days"] >= MIN_DAYS
                 and evidence["brier_gain"] is not None
-                and evidence["brier_gain"] >= .005
+                and evidence["brier_gain"] > MIN_BRIER_GAIN
                 and evidence["model_ece"] <= .10
                 and evidence["daily_brier_gain_lower_bound"] is not None
                 and evidence["daily_brier_gain_lower_bound"] > 0

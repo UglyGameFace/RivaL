@@ -7,12 +7,17 @@ import pytest
 
 from parlay_bot.perpetuals.family_governance import (
     MAX_INVALID_RATE,
+    QUOTE_RECORDER_START,
     FamilyPromotion,
+    quote_recorder_start,
     valid_records_ok,
 )
 from parlay_bot.perpetuals.family_quotes import FamilyQuoteShadow
 from parlay_bot.perpetuals.forward_audit import ForwardAccuracyMonitor
-from parlay_bot.perpetuals.live_quotes import PerpReferenceBook
+from parlay_bot.perpetuals.live_quotes import (
+    SOURCE_QUOTE_CURRENCIES,
+    PerpReferenceBook,
+)
 from parlay_bot.perpetuals.market_store import PerpetualMarketStore
 from parlay_bot.perpetuals.model_competition import FAMILIES
 
@@ -515,3 +520,85 @@ def test_single_invalid_row_tolerated_at_promotion_scale(learning_store):
     assert evidence["qualified"] is True
     assert result["status"]=="promoted_paper"
     assert result["selected_family"]==family
+
+
+def test_recorder_start_map_covers_every_quote_source_venue():
+    """Correction 3 completeness (2026-12-09): every venue that can
+    supply an executable quote has a recorded recorder start, so no
+    quote-source venue silently keeps the full-lookback denominator.
+    A future venue added to SOURCE_QUOTE_CURRENCIES fails this test
+    until its measured start is recorded in the map."""
+    assert set(QUOTE_RECORDER_START) == set(SOURCE_QUOTE_CURRENCIES)
+    for venue, start in QUOTE_RECORDER_START.items():
+        assert start.tzinfo is not None
+        assert quote_recorder_start(venue) == start
+        assert quote_recorder_start(venue.upper()) == start
+    # Venues with no quote source have no start and get no alignment.
+    assert quote_recorder_start("dydx") is None
+    assert quote_recorder_start("bybit") is None
+
+
+def test_binance_recorder_start_boundary(learning_store):
+    """Binance's recorder start (2026-11-30T22:45:39Z, measured live
+    2026-12-09: the first binance target ever issued is the first one
+    the recorder demonstrably served). Targets issued before it leave
+    the coverage denominator even when covered; a target issued
+    exactly at it stays in."""
+    # Seed days land Nov 10 - Dec 1: the Nov 30 seed day is issued
+    # ~00:29-01:04Z (before the start) and the Dec 1 day after it.
+    # quote_count=160 covers exactly the 160 pre-start targets.
+    now=datetime(2026,12,4,0,30,tzinfo=UTC)
+    family=_seed(learning_store,now,quote_count=160,venue="binance")
+    start=datetime(2026,11,30,22,45,39,tzinfo=UTC)
+    target=datetime(2026,11,30,22,50,tzinfo=UTC)
+    reference=target-timedelta(minutes=5)
+    score=(.95-1.)**2
+    with learning_store.connect() as conn:
+        conn.execute(
+            """INSERT INTO rival_model_shadow_forecasts (
+              venue,contract,quote,asset,horizon_minutes,family,
+              reference_opened_at,issued_at,target_opened_at,
+              probability_up,incumbent_up,baseline_up,
+              training_count,training_sha256,settled_at,outcome_up,
+              model_brier,incumbent_brier,baseline_brier)
+              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            ("binance","BTC","USDC","BTC",5,family,
+             reference.isoformat(),start.isoformat(),target.isoformat(),
+             .95,.5,.5,300,"a"*64,
+             (target+timedelta(minutes=6)).isoformat(),1,
+             score,.25,.25),
+        )
+        conn.execute(
+            """INSERT INTO rival_family_quote_shadow (
+              venue,contract,quote,asset,horizon_minutes,family,
+              reference_opened_at,issued_at,target_close_at,
+              training_sha256,challenger_up,incumbent_up,
+              challenger_side,incumbent_side,entry_at,
+              entry_bid,entry_ask,quantity,state,
+              exit_at,exit_bid,exit_ask,
+              challenger_gross_bps,incumbent_gross_bps)
+              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            ("binance","BTC","USDC","BTC",5,family,
+             reference.isoformat(),start.isoformat(),
+             (target+timedelta(minutes=5)).isoformat(),
+             "a"*64,.95,.5,"LONG","CASH",
+             (start+timedelta(seconds=10)).isoformat(),
+             100.,100.1,.25,"EXIT_QUOTED",
+             (target+timedelta(minutes=5,seconds=20)).isoformat(),
+             104.,104.1,350.0,0.),
+        )
+    owner=FamilyPromotion(learning_store)
+    result=owner.evaluate(
+        now=now,asset="BTC",venue="binance",contract="BTC",
+        quote="USDC",horizon=5)
+    evidence=result["families"][family]
+    # Paired evidence still scores the full lookback (169 targets).
+    assert evidence["targets"]==169
+    # Quote accounting: the 8 post-start seed targets (uncovered) plus
+    # the one target issued exactly at the start (covered). The 160
+    # covered pre-start targets count in neither side.
+    assert evidence["eligible_quotes"]==9
+    assert evidence["closed_quotes"]==1
+    assert evidence["quote_coverage"]==pytest.approx(1/9)
+    assert evidence["quote_window_start"]=="2026-11-30T22:45:39+00:00"
+    assert evidence["cost_proof"]["severe"]["windows"]==1

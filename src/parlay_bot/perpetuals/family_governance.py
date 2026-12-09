@@ -42,7 +42,17 @@ LOOKBACK = timedelta(days=30)
 # 2026-11-29 and floored to the second, so no covered target is ever
 # excluded by the alignment. A venue absent from this map keeps the
 # full-lookback denominator (no alignment).
+# Binance completes the map (Correction 3 close-out, 2026-12-09): its
+# forecasts and its recorder both begin 2026-11-30T22:45:39Z -- the
+# first binance target ever issued is also the first one the recorder
+# demonstrably served (measured live 2026-12-09) -- so it was the one
+# quote-source venue still carrying the full-lookback denominator and
+# a None quote_window_start in its recorded evidence. Every venue in
+# live_quotes.SOURCE_QUOTE_CURRENCIES now has a start here; the gate
+# tests pin that completeness so a future quote source cannot be
+# added without one.
 QUOTE_RECORDER_START = {
+    "binance": datetime(2026, 11, 30, 22, 45, 39, tzinfo=UTC),
     "bitget": datetime(2026, 11, 16, 3, 35, 21, tzinfo=UTC),
     "deribit": datetime(2026, 11, 16, 3, 35, 34, tzinfo=UTC),
     "gate": datetime(2026, 11, 16, 3, 35, 29, tzinfo=UTC),

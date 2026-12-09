@@ -282,6 +282,15 @@ class ObservationBuilder:
             if tau <= 0:
                 self.exclusions["expired_at_snapshot"] += 1
                 continue
+            if (row["yes_price"] is None
+                    or (row["contract_type"] in ("above", "reach", "range")
+                        and row["strike_low"] is None)
+                    or (row["contract_type"] in ("range", "dip")
+                        and row["strike_high"] is None)):
+                # The recorder stores rows whose level parse failed;
+                # without the fields the observation cannot be priced.
+                self.exclusions["missing_fields"] += 1
+                continue
             live_rows.append((row, tau))
             if row["contract_type"] in ("reach", "dip"):
                 barrier_rows.append((row, tau))

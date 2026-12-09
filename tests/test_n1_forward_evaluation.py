@@ -101,6 +101,8 @@ def test_build_observations_end_to_end():
         _market_row("c-reach", "reach", end7, 0.20, low=115000.0),
         # Unsettled: observed but not settled.
         _market_row("c-open", "above", end7, 0.50, low=S0),
+        # Level parse failed at collection: skipped + counted.
+        _market_row("c-nostrike", "above", end7, 0.50, low=None),
     ]
     outcomes = {"c-yes": True, "c-nofee": False, "c-flat": False,
                 "c-reach": False}
@@ -109,6 +111,8 @@ def test_build_observations_end_to_end():
     by_id = {o["condition_id"]: o for o in observations}
     assert exclusions["fee_unavailable"] == 1
     assert "c-nofee" not in by_id
+    assert exclusions["missing_fields"] == 1
+    assert "c-nostrike" not in by_id
     assert stats["calibration_iv_rmse_mean"] < 0.02
     yes = by_id["c-yes"]
     assert yes["conditioned"] and yes["is_call"]

@@ -1059,59 +1059,107 @@ def load_gd_record(store) -> tuple[list[dict], dict]:
     """
     from parlay_bot.perpetuals.forward_audit import MODEL as PERP_MODEL
 
-    sql = (
-        "SELECT l.venue, l.contract, l.quote, l.horizon_minutes,"
-        " l.reference_opened_at, l.issued_at, l.features_json,"
-        " f.asset, f.target_opened_at, f.probability_up, f.baseline_up,"
-        " f.outcome_up, f.settled_at"
-        " FROM rival_forward_model_lineage l"
-        " JOIN perp_forward_audit f"
-        " ON f.venue=l.venue AND f.contract=l.contract"
-        " AND f.quote=l.quote AND f.horizon_minutes=l.horizon_minutes"
-        " AND f.model_version=l.model_version"
-        " AND f.reference_opened_at=l.reference_opened_at"
-        " AND f.issued_at=l.issued_at"
-        " WHERE l.model_version=? AND l.features_json IS NOT NULL"
-        " AND l.issued_at>=? AND f.settled_at IS NOT NULL"
-        " AND f.outcome_up IN (0,1) AND f.settled_at>f.issued_at"
-        " AND f.baseline_up>0 AND f.baseline_up<1"
-        " ORDER BY l.issued_at, l.venue, l.contract, l.quote,"
-        " l.horizon_minutes"
-    )
     rows: list[dict] = []
     coverage = {"settled_rows_seen": 0, "unparseable_row": 0}
-    for raw in _stream_gd(store, sql, (PERP_MODEL, GD_FEATURES_CUTOFF)):
+    for raw in _stream_gd(store, _GD_RECORD_SQL.format(asset_clause=""),
+                          (PERP_MODEL, GD_FEATURES_CUTOFF)):
         coverage["settled_rows_seen"] += 1
-        issued = wb._parse_time(raw["issued_at"])
-        settled = wb._parse_time(raw["settled_at"])
-        target = wb._parse_time(raw["target_opened_at"])
-        try:
-            features = [float(v) for v in json.loads(raw["features_json"])]
-        except (TypeError, ValueError):
-            features = None
-        if issued is None or settled is None or target is None \
-                or target + timedelta(minutes=5) <= issued \
-                or features is None \
-                or len(features) != EXCHANGE_FEATURE_COUNT \
-                or not all(math.isfinite(v) for v in features):
+        row = _gd_parse_row(raw)
+        if row is None:
             coverage["unparseable_row"] += 1
             continue
-        rows.append({
-            "venue": str(raw["venue"]), "contract": str(raw["contract"]),
-            "quote": str(raw["quote"]),
-            "cluster": f"{raw['asset']}:{target.isoformat()}",
-            "asset": str(raw["asset"]),
-            "horizon": int(raw["horizon_minutes"]),
-            "issued_at": issued, "day": issued.date().isoformat(),
-            "probability_up": float(raw["probability_up"]),
-            "market_baseline": float(raw["baseline_up"]),
-            "label": int(raw["outcome_up"]),
-            "direction": "UP" if int(raw["outcome_up"]) == 1 else "DOWN",
-            "outcome_observed_at": settled,
-            "features": tuple(features),
-        })
+        rows.append(row)
     coverage["eligible_rows"] = len(rows)
     return rows, coverage
+
+
+# The G-D loader's join, shared by load_gd_record and the streamed
+# per-asset iterator below. {asset_clause} is empty for the whole
+# record or " AND f.asset=?" for one asset's shard; the ORDER BY is
+# the loader's own, so a shard yields its rows in exactly the order
+# load_gd_record's scope filter + issued_at sort produces.
+_GD_RECORD_SQL = (
+    "SELECT l.venue, l.contract, l.quote, l.horizon_minutes,"
+    " l.reference_opened_at, l.issued_at, l.features_json,"
+    " f.asset, f.target_opened_at, f.probability_up, f.baseline_up,"
+    " f.outcome_up, f.settled_at"
+    " FROM rival_forward_model_lineage l"
+    " JOIN perp_forward_audit f"
+    " ON f.venue=l.venue AND f.contract=l.contract"
+    " AND f.quote=l.quote AND f.horizon_minutes=l.horizon_minutes"
+    " AND f.model_version=l.model_version"
+    " AND f.reference_opened_at=l.reference_opened_at"
+    " AND f.issued_at=l.issued_at"
+    " WHERE l.model_version=? AND l.features_json IS NOT NULL"
+    " AND l.issued_at>=? AND f.settled_at IS NOT NULL"
+    " AND f.outcome_up IN (0,1) AND f.settled_at>f.issued_at"
+    " AND f.baseline_up>0 AND f.baseline_up<1"
+    "{asset_clause}"
+    " ORDER BY l.issued_at, l.venue, l.contract, l.quote,"
+    " l.horizon_minutes"
+)
+
+
+def _gd_parse_row(raw) -> dict | None:
+    """Parse one joined G-D row; None when the row is ineligible."""
+    issued = wb._parse_time(raw["issued_at"])
+    settled = wb._parse_time(raw["settled_at"])
+    target = wb._parse_time(raw["target_opened_at"])
+    try:
+        features = [float(v) for v in json.loads(raw["features_json"])]
+    except (TypeError, ValueError):
+        features = None
+    if issued is None or settled is None or target is None \
+            or target + timedelta(minutes=5) <= issued \
+            or features is None \
+            or len(features) != EXCHANGE_FEATURE_COUNT \
+            or not all(math.isfinite(v) for v in features):
+        return None
+    return {
+        "venue": str(raw["venue"]), "contract": str(raw["contract"]),
+        "quote": str(raw["quote"]),
+        "cluster": f"{raw['asset']}:{target.isoformat()}",
+        "asset": str(raw["asset"]),
+        "horizon": int(raw["horizon_minutes"]),
+        "issued_at": issued, "day": issued.date().isoformat(),
+        "probability_up": float(raw["probability_up"]),
+        "market_baseline": float(raw["baseline_up"]),
+        "label": int(raw["outcome_up"]),
+        "direction": "UP" if int(raw["outcome_up"]) == 1 else "DOWN",
+        "outcome_observed_at": settled,
+        "features": tuple(features),
+    }
+
+
+def iter_gd_asset_rows(store, asset: str, coverage: dict | None = None):
+    """Yield load_gd_record's parsed rows for one asset, streamed.
+
+    Same join, same eligibility, same per-row parse, same order as
+    the whole-record loader restricted to the asset; rows are parsed
+    and released one at a time instead of accumulated, so a grading
+    pass over one asset never materializes the record (measured
+    2026-12-08: materializing even the smallest asset's rows cost
+    ~250 MB in the bot container and crossed its stop line before
+    grading began). When a coverage dict is given it is updated
+    exactly as load_gd_record updates its own (settled rows seen,
+    unparseable rows, eligible rows), so a caller that streams each
+    asset once assembles the loader's whole-record coverage.
+    """
+    from parlay_bot.perpetuals.forward_audit import MODEL as PERP_MODEL
+
+    sql = _GD_RECORD_SQL.format(asset_clause=" AND f.asset=?")
+    params = (PERP_MODEL, GD_FEATURES_CUTOFF, asset)
+    for raw in _stream_gd(store, sql, params):
+        if coverage is not None:
+            coverage["settled_rows_seen"] += 1
+        row = _gd_parse_row(raw)
+        if row is None:
+            if coverage is not None:
+                coverage["unparseable_row"] += 1
+            continue
+        if coverage is not None:
+            coverage["eligible_rows"] += 1
+        yield row
 
 
 def _gd_call(row: dict, g: float) -> tuple[float, float] | None:
@@ -1234,6 +1282,154 @@ def screen_llm_masks(rows: list[dict],
         out[cand["id"]] = entry
     return {"screen": "G-D", "grading_version": GD_GRADING_VERSION,
             "candidates": out}
+
+
+def _screen_one_mask_streamed(rows, cand: dict, *,
+                              family_size: int) -> dict:
+    """screen_llm_masks' entry for one candidate over a streamed scope.
+
+    `rows` yields load_gd_record-shaped rows for the candidate's own
+    asset in loader order. The walk-forward state stays bounded: the
+    fit pool holds at most FIT_WINDOW settled rows (a row that falls
+    out of the eligible set's last FIT_WINDOW can never re-enter it
+    -- the eligible set only grows, and a row's follower count within
+    it never decreases), plus the rows still waiting for their
+    outcome to age past the next day boundary. Every fit receives
+    exactly the rows screen_llm_masks would fit, in the same order,
+    and observations are appended in exactly its order, so the entry
+    produced is identical to the materialized screen's.
+    """
+    mask = tuple(int(i) for i in cand["mask"])
+    pool: list = []     # (seq, features, label), seq-ordered fit pool
+    pending: list = []  # arrived rows not yet fit-eligible, seq order
+    observations: list[dict] = []
+    weights = None
+    day_weights = None
+    scored_days = 0
+    unscored_fit_floor = 0
+    fit_sizes: list[int] = []
+    scope_rows = 0
+    scope_days = 0
+    current_day = None
+    seq = 0
+    for seq, row in enumerate(rows, start=1):
+        scope_rows = seq
+        if row["day"] != current_day:
+            current_day = row["day"]
+            scope_days += 1
+            day_start = datetime.combine(
+                datetime.fromisoformat(current_day).date(),
+                time.min, tzinfo=UTC)
+            still = []
+            for p in pending:
+                if p[1] < day_start:
+                    bisect.insort(pool, (p[0], p[4], p[5]))
+                else:
+                    still.append(p)
+            pending = still
+            if len(pool) > FIT_WINDOW:
+                del pool[:len(pool) - FIT_WINDOW]
+            day_weights = None
+            if scope_days > BURN_IN_DAYS:
+                if len(pool) < GD_FIT_MIN_ROWS:
+                    unscored_fit_floor += 1
+                else:
+                    scored_days += 1
+                    fit_sizes.append(len(pool))
+                    weights = fit_logistic(
+                        [(features, label)
+                         for _seq, features, label in pool],
+                        mask, warm=weights)
+                    day_weights = weights
+        pending.append((seq, row["outcome_observed_at"],
+                        row["issued_at"], row["day"], row["features"],
+                        row["label"], row["market_baseline"],
+                        row["cluster"], row["horizon"]))
+        if day_weights is not None:
+            g = wb._clamp(predict_logistic(
+                day_weights, mask, row["features"]))
+            y = int(row["label"])
+            baseline = float(row["market_baseline"])
+            call = _gd_call(row, g)
+            observations.append({
+                "issued_at": row["issued_at"], "day": row["day"],
+                "delta_log_loss": wb._log_loss(g, y)
+                - wb._log_loss(baseline, y),
+                "delta_brier": (g - y) ** 2 - (baseline - y) ** 2,
+                "call_net": call[0] if call else None,
+                "call_cost": call[1] if call else None,
+                "cluster": row["cluster"], "asset": row["asset"],
+                "horizon": row["horizon"],
+            })
+    block = wb._paired_block(observations,
+                             family_size=max(1, family_size))
+    verdict = wb._four_leg_verdict(
+        block, min_rows=GD_FLOORS["min_rows"],
+        min_days=GD_FLOORS["min_days"],
+        min_calls=GD_FLOORS["min_calls"],
+        min_clusters=GD_FLOORS["min_clusters"])
+    floors = {
+        "rows": {"have": block["rows"], "need": GD_FLOORS["min_rows"]},
+        "days": {"have": block["days"], "need": GD_FLOORS["min_days"]},
+        "calls": {"have": block["calls"]["n"],
+                  "need": GD_FLOORS["min_calls"]},
+        "clusters": {"have": block.get("clusters"),
+                     "need": GD_FLOORS["min_clusters"]},
+    }
+    entry = {
+        **verdict, "floors": floors, "score": block,
+        "grading_version": GD_GRADING_VERSION,
+        "coverage": {
+            "scope_rows": scope_rows, "scope_days": scope_days,
+            "scored_days": scored_days,
+            "unscored_days_fit_floor": unscored_fit_floor,
+            "fit_rows_last_day": fit_sizes[-1] if fit_sizes else 0,
+            "pricing": "IMPLIED-PRICE (baseline-implied; no perp"
+                       " fee recorded, call nets are upper bounds)",
+            "features_cutoff": GD_FEATURES_CUTOFF,
+            "cluster_unit": GD_CLUSTER_UNIT,
+            "overlap_independence_proven": False,
+        },
+    }
+    if not scope_rows:
+        entry.update({
+            "status": "NOT_MEASURABLE", "verdict": None,
+            "cause": LLM_CAUSE,
+            "reason": "no settled lineage rows with a recorded "
+                      "exchange feature vector exist for this "
+                      "asset at or after the features column "
+                      "landed (2026-11-20); earlier rows keep no "
+                      "recorded vector and design section 4.1 "
+                      "forbids reconstructing one",
+        })
+    return entry
+
+
+def screen_llm_masks_streamed(store, registrations: list[dict]
+                              ) -> tuple[dict, dict]:
+    """Screen G-D without materializing the record.
+
+    Returns (report, loader coverage) with the same shapes
+    screen_llm_masks + load_gd_record produce. Each candidate is
+    graded over its own streamed per-asset pass
+    (iter_gd_asset_rows + _screen_one_mask_streamed); the loader
+    coverage is counted on each asset's first pass only, so its
+    totals are the whole-record loader's own.
+    """
+    coverage = {"settled_rows_seen": 0, "unparseable_row": 0,
+                "eligible_rows": 0}
+    counted: set = set()
+    out = {}
+    family_size = max(1, len(registrations))
+    for cand in registrations:
+        asset = cand["asset"]
+        sink = coverage if asset not in counted else None
+        counted.add(asset)
+        out[cand["id"]] = _screen_one_mask_streamed(
+            iter_gd_asset_rows(store, asset, sink), cand,
+            family_size=family_size)
+    return {"screen": "G-D", "grading_version": GD_GRADING_VERSION,
+            "candidates": out}, coverage
 
 
 def llm_registrations(proposals: list[dict]) -> list[dict]:

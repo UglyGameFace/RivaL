@@ -144,6 +144,208 @@ defect alongside the number. Also owed in the same change: verify
 whether every live gate path implements the 2026-11-29 effect-size
 calibration leg (not measured at adoption).
 
+## Registration — late-window refined core (registered 2026-12-09)
+
+**Registered:** 2026-12-09, by the controller under the registration
+requirements above (corrections 1, 4, 5). This is a new, separate
+registration over the same observation stream as the frozen
+late-window test (2026-11-27). The frozen test is untouched: it keeps
+its floors, legs, and 2027-01-31 deadline exactly as registered and
+finishes on its own terms.
+**Prospective epoch:** 2026-12-09T06:00:00Z. Only windows whose
+t=840s decision time falls at or after the epoch count. Everything
+before the epoch — the mechanism study and the feasibility record
+below — is hypothesis source, never evidence in this test, in either
+direction.
+**Status of this section:** FROZEN at registration. Floors, legs,
+subset constants, and the deadline do not move. A shortfall is
+ACCRUAL_FAILED, never a re-cut.
+
+### 1. Mechanism
+
+Polymarket 15-minute Up/Down windows settle on a 60-second Chainlink
+TWAP average, not on the spot price at the close. At t=840s (60
+seconds before the close), 45 of the 60 seconds in the closing
+average have not yet printed, but the settlement variable is an
+average: its remaining variance collapses far faster than a point
+price's. The executable book, however, still prices the two sides
+off the live spot relationship. The 2026-12-08 mechanism study of
+the parent test's record measured the consequence: on called
+windows the book priced the settlement-favoured side at ≈0.79 on
+average while that side went on to win 84.5% of the time, and the
+money concentrated exactly where the mechanism predicts — strongest
+when the projected settlement average sits near the strike, where
+the average rather than spot decides the outcome (+16.52¢/call over
+90 calls), decaying monotonically as the executable price converges
+to fair value, and turning negative once the entry cost reaches
+≈0.85, where the book has already absorbed the information
+(−1.63¢/call over 341 calls at ≥0.85). Stated as the claim of this
+registration: **in the last minute of a TWAP-settled window, buying
+the side the projected settlement average favours earns a positive
+mean net after full taker costs when the projected average sits
+near the strike (|z| < 1), the executable entry cost is still below
+0.85, and the model edge is decisive (≥ 0.10) — the refined core of
+the parent rule, with the parent's high-cost, small-edge tail
+excluded by design.**
+
+### 2. Candidate, subset, costs (inherited unless stated)
+
+- **Candidate:** the parent fair-value model's calls at t=840s only,
+  produced by the parent's pre-registered call rule (parent design
+  §6.4, unchanged — the same calls the frozen late-window test
+  grades). No fitted parameters anywhere in the chain.
+- **Subset (the claim of this registration):** a parent call counts
+  in this test only if, at its t=840s checkpoint, ALL THREE hold:
+  - **Near strike:** |mu − strike| < remaining_std, where mu is the
+    parent fair value's projected settlement average and
+    remaining_std its remaining standard deviation at t=840s —
+    equivalently |z| < 1 for z = (mu − strike) / remaining_std.
+    (The parent observation's `near_strike` field, verbatim.)
+  - **Entry cost < 0.85:** the called leg's executable cost —
+    depth-walked entry price plus the taker fee, exactly the `cost`
+    the parent's call rule computes (buy-Up = avg_ask + fee(avg_ask);
+    buy-Down = (1 − avg_bid) + fee(1 − avg_bid)) — is strictly
+    below 0.85.
+  - **Model edge ≥ 0.10:** the model edge on the called leg — the
+    called side's fair value minus its executable cost (fair −
+    (avg_ask + fee) for Up; (1 − fair) − ((1 − avg_bid) + fee) for
+    Down) — is at least 0.10.
+- **Fees, labels, venue:** inherited from the parent registration
+  verbatim (Polymarket taker fee at the snapshot's stored fee_rate;
+  net = settlement payoff − (entry price + fee); Polymarket's own
+  published settlement per window; Polymarket only; BTC, ETH, SOL,
+  XRP 15-minute windows; snapshot nearest t=840s within ±45s;
+  fail-closed exclusions counted, never imputed).
+- **Admitted weakness:** the subset was chosen by decomposing the
+  parent test's post-epoch record (mechanism study, 2026-12-08).
+  That is exactly how false discoveries happen. Therefore the
+  numbers in §4 are a hypothesis source and a feasibility input,
+  never evidence: this test grades exclusively post-epoch windows
+  under the criteria frozen here, and the hypothesis dies on those
+  criteria like any other.
+
+### 3. Class ruling (correction 4)
+
+Ruled in writing at registration, against the adopted test — does
+the signal's information exist independently of the venue's own
+traded price at issuance? **Settlement-mechanics class** (a
+measurement-process class). The signal is the projected settlement
+average — computed from the Chainlink index TWAP, the settlement
+source itself — against the window's strike. The venue's traded
+price enters only as the executable cost the mechanism prices
+against, never as an input to the fair value; nothing is fitted on
+the venue's price history. This is the standing registration aim's
+first priority family (settlement mechanics), with the late-window
+test as its working example.
+
+### 4. Feasibility record (correction 1)
+
+Measured 2026-12-09 by a read-only probe in the RivaL-Worker over
+the parent test's recorded observation stream (the probe reproduced
+the mechanism study's pooled cross-check exactly: 627 calls,
++4.27¢ mean net, day-clustered 95% CI [+1.35¢, +7.65¢]).
+
+- **Pre-registration observation window:** 2026-11-27T22:45:00Z
+  (the parent epoch) to 2026-12-09 — 13 UTC days carrying 1,149
+  observations, of which 11 are full days (2026-11-28…2026-12-08).
+- **Measured firing rate:** the refined core fired **46 calls**,
+  on 10 distinct days (10 of the 11 full days). Rate: **4.18
+  calls/day** over the full days; 3.54 calls/day over all 13 days.
+  Planning rate: **3.5 calls/day** (the conservative all-days
+  figure). Qualifying-day rate: 0.91/day over full days.
+- **Funnel (called population, same window):** 627 parent calls →
+  90 near strike → all 90 also entry cost < 0.85 → 46 with model
+  edge ≥ 0.10. (On this record the cost condition is implied by
+  near-strike; it is retained as a pre-specified constant because
+  it binds in principle — a near-strike call whose book has fully
+  converged prices at ≥0.85 — and the mechanism names it as one of
+  the three core conditions.)
+- **Floor/deadline reachability at the planning rate:** expected
+  accrual over the 90-day span ≈ 315 calls against the 150-call
+  floor (**2.1× margin**; 2.5× at the full-day rate) and ≈82
+  qualifying days against the 21-day floor (3.9×). The floors keep
+  the program's evidentiary standard (the parent's 150 / 21 / 50);
+  the deadline is what is sized to the measured rate.
+- **Pre-registration evidence (NOT accrual, never a verdict):**
+  the 46 core calls earned mean net **+16.32¢/call**, day-clustered
+  bootstrap 95% CI **[+5.32¢, +27.15¢]** (the parent's
+  `_day_cluster_interval`, 2,000 replicates), chronological halves
+  +3.33¢ (n=23) / +29.30¢ (n=23), adverse share 0.0%, win rate
+  63.0%, total +$7.51. The interval does not correct for the
+  subset selection in §2; it is recorded because the registration
+  decision rule requires the evidence's lower bound above zero,
+  which it is.
+
+### 5. Floors, legs, deadline, early-close
+
+- **Floors (all required before any verdict):** ≥ **150** core
+  calls (post-epoch); ≥ **21** distinct UTC days among core calls;
+  ≥ **50** core calls in each chronological half (halves split the
+  call sequence by decision time).
+- **Accrual deadline: 2027-03-09T23:59:59Z.** Floors unmet at the
+  deadline → **ACCRUAL_FAILED**, terminal, no extensions.
+- **Legs (at full floors, ALL must hold for PASS; any failure =
+  KILL):** the parent's three legs, verbatim — (1) pooled mean net
+  per call > 0 AND the day-clustered bootstrap 95% interval (the
+  parent's `_day_cluster_interval`) lies entirely above 0;
+  (2) mean net per call > 0 in each chronological half; (3) the
+  share of calls with net ≤ −0.90 is ≤ 15%. Deliberately no
+  probability leg, for the parent's stated reason: the parent test
+  owns the probability question and has answered it; this test
+  claims the refined call subset only.
+- **Accrual early-close (correction 1a):** if at 25% of the
+  accrual span (≈2026-12-31T22:30Z) the accrual is below 25% of
+  any floor, or the measured qualifying rate over any 30-day span
+  is zero, the test closes **ACCRUAL_FAILED** at the next daily
+  read instead of running out its clock.
+- **Determined-verdict early-close (correction 1b):** if an
+  interim full read on the frozen criteria above determines the
+  verdict, the test closes on that verdict and grading for it
+  stops. (The shared observation recording is not this test's to
+  stop; it continues under its own registrations and clocks.)
+
+### 6. Data footprint and disposal clock (correction 5)
+
+- **Footprint:** no new tables, no new recorder, no new collection.
+  This test reads the existing fair-value recording stream — the
+  same recorded windows, snapshots, index ticks, and settlements
+  the parent evaluator reads. Its own footprint is this section
+  plus its evaluator's output lines.
+- **Disposal clock:** this registration creates no stockpile of
+  its own. It does add a reader to the shared stream, so the
+  standing ticks clock is amended accordingly (same change, in
+  docs/RECORDER_TABLE_RETENTION.md): `rival_settlement_index_ticks`
+  becomes deletable only after the fair-value Polymarket verdict,
+  the late-window verdict, **and this test's verdict** are all
+  final. The PM snapshot clock is unchanged (its gating events —
+  G-C and N1 forward — land no earlier than this test's deadline).
+
+### 7. Evaluator and reporting
+
+The evaluator is the next build, after this inscription: a
+subset-filtered variant of `tools/evaluate_late_window.py` /
+`parlay_bot.perpetuals.late_window_evaluation`. It collects the
+parent's t=840s observations from the continuously recorded stream,
+extends each called observation with the checkpoint fields the
+subset needs (entry cost, model edge, near-strike — the mechanism
+probe's enriched observation is the reference implementation),
+applies the §2 subset filter, and runs the parent's floors/legs
+state machine unchanged over the filtered calls, grading from the
+2026-12-09T06:00:00Z epoch. Until the evaluator ships, accrual is
+not graded — the observations it will grade are already being
+recorded, so no accrual is lost. Reporting mirrors the parent: one
+line per run with status (ACCRUAL / PASS / KILL / ACCRUAL_FAILED),
+the floor counts, the legs, the pooled and per-half mean nets, the
+adverse share, and the exclusion counts, with standing numbers
+labeled preliminary during accrual. Per-asset breakdowns are
+reported, never gated.
+
+A PASS would establish that the refined core — the parent rule
+restricted to where the settlement-averaging mechanism is strong —
+made money after full costs on prospective data under frozen
+criteria. It would not rehabilitate the parent model's
+probabilities, the pooled parent rule, or any fitted family.
+
 ## Milestones P0–P6
 - **P0 Production reliability — hardened, verdict pending.** Pool checkout fix #640. On 2026-11-20 the bot's own incident ledger proved a distinct saturation failure (pool arithmetic max_size=8, uncached full-window aggregations over multi-GB tables, hour-boundary job stacking); PRs #737–#740 bound, batch, de-stack, or stream each traced mechanism (details below). A 15-minute collection watchdog is live. Whether saturation is *gone* needs days of clean incident-ledger history — not yet claimable. Memory: #727 streaming shipped, but RIVAL-41 fired again on 2026-11-20 after it deployed, so the 7-day no-pressure bar's clock restarted (verdicts Nov 25 / ~Nov 27 below).
 - **P1 Authentic data recovery + 12 XMarket scopes — chain whole; scopes partial.** Collect→verify→join→split proven end to end by workflow run #103 (2026-11-19); the recorded metadata repair stamped 152 files, 7 already valid, 0 unfixable, and no admission rule was relaxed to get there. Step-8 inner fold accruing at 2/7 days. XMarket fits: 5 of 12 scopes (BTC 15m/60m, SOL 15m, XRP 15m/60m); 7 missing (BTC 5m, ETH 5m/15m/60m, SOL 5m/60m, XRP 5m — ETH has no fitted scope at any horizon); 0 after-cost qualified. Do not force the missing scopes; they fit when per-scope data clears the unchanged inner gate.

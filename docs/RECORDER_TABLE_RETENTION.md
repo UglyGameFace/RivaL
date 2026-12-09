@@ -42,11 +42,13 @@ instant-level thinning would silently lose observations.
 
 ## Verdict clocks
 
-1. **`rival_settlement_index_ticks`** — deletable only after BOTH the
-   fair-value Polymarket verdict AND the late-window verdict are
-   final. Late-window deadline: **2027-01-31** (plus the fair-value PM
-   one borderline +7-day extension, if triggered). No registered test
-   reads ticks after that.
+1. **`rival_settlement_index_ticks`** — deletable only after the
+   fair-value Polymarket verdict, the late-window verdict, AND the
+   late-window refined-core verdict (registered 2026-12-09 in
+   ACTIVE_TASK.md) are all final. Late-window deadline:
+   **2027-01-31** (plus the fair-value PM one borderline +7-day
+   extension, if triggered); refined-core deadline: **2027-03-09**.
+   No registered test reads ticks after that.
 2. **`rival_kalshi_threshold_snapshots`** — deletable after the G-C
    verdict is treated as final. **Prep gap (open):** the Kalshi
    recorder's own governing registration was not located in the docs

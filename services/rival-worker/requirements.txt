@@ -5,3 +5,9 @@ psycopg[binary]>=3.2,<4
 pydantic>=2.9,<3
 pydantic-settings>=2.6,<3
 httpx>=0.28,<1
+# numpy + scipy serve exactly one consumer: the N1 forward evaluator
+# (parlay_bot.perpetuals.n1_forward_evaluation / kou_model), whose
+# registered Kou calibration and Monte Carlo run in this container
+# like the other daily evaluators. Nothing else imports them.
+numpy>=1.26,<3
+scipy>=1.11,<2

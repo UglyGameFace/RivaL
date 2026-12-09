@@ -1,6 +1,6 @@
 # RivaL ACTIVE_TASK — canonical execution plan
 
-Updated 2026-11-25. This is a repository checkpoint, not a global task lock; prior details remain in Git history. The current user-directed priority below supersedes older next-action lists.
+Updated 2026-12-08. This is a repository checkpoint, not a global task lock; prior details remain in Git history. The current user-directed priority below supersedes older next-action lists.
 
 ## Current user-directed priority — model measurement integrity
 
@@ -44,6 +44,105 @@ gate read FAIL on every leg that matters and the designs were retired
 2026-11-29 (PR #822). A new registration that is a pooled 5m/15m
 directional design needs an owner decision recorded in its
 registration before it uses the fast-lane template at all.
+
+## Registration requirements and policy adoptions (owner-adopted 2026-12-08)
+
+Adopted by the owner on 2026-12-08 from the standing-rules audit
+(corrections 1–5). These bind registrations made after 2026-12-08
+only; no existing or frozen test changes — every registered test
+keeps its floors, deadlines, and terms exactly as frozen.
+
+### Feasibility record and early-close clauses (correction 1)
+
+Every new registration must carry a feasibility record before its
+floors freeze: the signal's measured firing rate from a
+pre-registration observation window, and a floor/deadline pair that
+is reachable at that rate with ≥2× margin. A registration whose
+floors cannot be reached at the measured rate does not freeze — the
+floors or the deadline are re-set to reachable values first, or the
+test is not registered. Every registration carries two early-close
+rules:
+
+- **Accrual early-close** — if at 25% of the deadline the accrual is
+  below 25% of the floor, or the measured qualifying rate over any
+  30-day span is zero, the test closes ACCRUAL_FAILED at the next
+  daily read instead of running out its clock.
+- **Determined-verdict early-close** — if an interim full read on
+  the frozen criteria determines the verdict, the test closes on
+  that verdict and recording for it stops.
+
+Neither rule changes any leg, floor, or criterion; they change only
+how long a decided test keeps spending.
+
+### Class ruling (correction 4)
+
+Class rulings are made in writing at registration time, by the
+controller, against one test: does the signal's information exist
+independently of the venue's own traded price at issuance? A
+cross-venue measurement gap (mark vs index, venue vs settlement
+source) is measurement-process class. Banned-class data may be used
+for measurement and execution studies that fit no directional
+forecaster. A candidate whose class is unruled does not accrue; the
+ruling is due within 7 days of the question being raised, or the
+candidate is formally retired. The venue-price ban itself is
+unchanged.
+
+Ruling on record (2026-12-08): basis (mark vs index gap) is a
+cross-venue measurement gap and is therefore measurement-process
+class; it is registerable forward. The ruling is not a registration
+— a basis registration must still carry the feasibility record
+above before its floors freeze.
+
+### Data footprint and disposal clock (correction 5)
+
+Every new registration or recorder declares, at creation, its data
+footprint (tables, expected growth) and its disposal clock (which
+verdict or date ends the stockpile, and the delete that follows). No
+registration freezes without its feasibility record AND its
+footprint declaration. The standing post-verdict delete-all clocks
+for the four recorder tables and the 45-day score-hours cap live in
+[RECORDER_TABLE_RETENTION.md](docs/RECORDER_TABLE_RETENTION.md)
+(adopted 2026-11-30; confirmed by correction 5 on 2026-12-08).
+
+### PROVING presentation rule (correction 2)
+
+This text replaces the 2026-11-28 regime wording ("the proving tier
+is standing and display, not serving"), which stopped describing the
+live system on 2026-12-08 when the composed engine became the
+presenter of record on the live Polymarket panel and the Desk-feed
+subscriber DMs.
+
+PROVING has two rungs. Display: any challenger may show its live
+prospective record, labeled PROVING. Presentation: a challenger may
+become the presenter of record for a surface only if it has ≥150
+settled outcomes, a positive mean net after costs on that record,
+and every presented call carries the PROVING label and its current
+standing (settled count, mean net, and the name of the gate leg it
+has not passed). Presentation is not qualification, confers no
+promotion, and ends automatically if the running mean net on the
+last 150 settled outcomes turns negative. The qualification gates
+are unchanged.
+
+Standing at adoption: the composed engine meets the presentation
+conditions (1,838 settled agrees, +2.04¢ mean net after fees at the
+2026-12-08 flip); the gate leg it has not passed is the calibration
+leg. Owed in code: the automatic off-ramp as a guard on the
+presentation path, and the presented-call standing note naming the
+unpassed leg (it currently says "the promotion gate is unpassed"
+generically).
+
+### Coverage leg — window alignment and dYdX (correction 3)
+
+The ≥80% executable quote coverage leg denominates over targets
+issued after that venue's quote recorder start. The 0.80 bar, the
+90-second graces, and the $25 depth check are unchanged. dYdX is
+ruled out of the coverage measure until a quote source exists for
+it; its structural zero (no quote source) is not a model property.
+Owed in code: the coverage computation change in the gate paths;
+until it ships, gate reads that cite coverage state the window
+defect alongside the number. Also owed in the same change: verify
+whether every live gate path implements the 2026-11-29 effect-size
+calibration leg (not measured at adoption).
 
 ## Milestones P0–P6
 - **P0 Production reliability — hardened, verdict pending.** Pool checkout fix #640. On 2026-11-20 the bot's own incident ledger proved a distinct saturation failure (pool arithmetic max_size=8, uncached full-window aggregations over multi-GB tables, hour-boundary job stacking); PRs #737–#740 bound, batch, de-stack, or stream each traced mechanism (details below). A 15-minute collection watchdog is live. Whether saturation is *gone* needs days of clean incident-ledger history — not yet claimable. Memory: #727 streaming shipped, but RIVAL-41 fired again on 2026-11-20 after it deployed, so the 7-day no-pressure bar's clock restarted (verdicts Nov 25 / ~Nov 27 below).

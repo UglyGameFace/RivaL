@@ -6,6 +6,13 @@ rule. It authorizes no deletion today: every deletion below waits for
 its verdict clock, and acting on a clock is a separate, separately
 verified step at that time.
 
+Confirmed 2026-12-08: correction 5 of the standing-rules audit
+re-adopted items 1–2 of the 2026-11-30 open-decisions sheet — the
+three verdict clocks below and the 45-day score-hours cap noted at
+the end of this document — and added the footprint-declaration
+requirement for future registrations and recorders, recorded in
+ACTIVE_TASK.md ("Registration requirements and policy adoptions").
+
 ## The tables and the registered cost
 
 | Table | Role |

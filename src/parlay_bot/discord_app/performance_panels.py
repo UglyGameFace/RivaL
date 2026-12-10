@@ -256,6 +256,15 @@ def build(coin, horizon, reports, *, section, now, venues=()):
             field(trials["name"], trials["table"] + trials["missing"], "trials")
             if trials.get("proving"):
                 field("🔬 PROVING — not qualified", trials["proving"], "trials")
+        if rows:
+            # Why each live model has not qualified: the failing legs of
+            # its saved promotion gate, so "waiting on days" is never the
+            # only visible story when other legs are the real blockers.
+            from parlay_bot.discord_app import trial_board as _tb
+
+            gates = _tb.gate_lines(rows)
+            if gates:
+                field("Promotion gates — still failing", gates, "trials")
         field("Comparison scope", trials["how_to_read"] or "No scored trial comparisons yet.", "trials")
         # The stopped trial record's home is here now (it lived only in
         # Full evidence): rows whose issuance is off or that were cut,

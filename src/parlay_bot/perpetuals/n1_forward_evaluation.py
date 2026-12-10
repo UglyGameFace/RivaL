@@ -64,6 +64,8 @@ reference's.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
@@ -253,6 +255,37 @@ class ObservationBuilder:
                 float(np.mean(self.calib_rmse)) if self.calib_rmse else None),
         }
 
+    def state_dict(self) -> dict:
+        """The builder's full cross-snapshot state, JSON-safe.
+
+        This is everything a later run needs to continue exactly
+        where this one stopped: the per-asset calibration warm start
+        (float64 parameters; a JSON repr round-trip is exact), the
+        exclusion counter, and the calibration statistics inputs.
+        """
+        return {
+            "exclusions": dict(self.exclusions),
+            "calibrations": self.calibrations,
+            "calibration_failures": self.calibration_failures,
+            "calib_rmse": [float(v) for v in self.calib_rmse],
+            "warm": {
+                asset: [float(v) for v in params]
+                for asset, params in self._warm.items()
+            },
+        }
+
+    def load_state(self, state: dict) -> None:
+        """Restore a state produced by :meth:`state_dict` (or folded
+        from checkpoint records by :func:`fold_builder_state`)."""
+        self.exclusions = Counter(state["exclusions"])
+        self.calibrations = int(state["calibrations"])
+        self.calibration_failures = int(state["calibration_failures"])
+        self.calib_rmse = [float(v) for v in state["calib_rmse"]]
+        self._warm = {
+            asset: np.array(params, dtype=float)
+            for asset, params in state["warm"].items()
+        }
+
     def add_snapshot(self, surface_rows: list[dict],
                      market_rows: list[dict]) -> list[dict]:
         """Observations for one snapshot hour (both assets)."""
@@ -353,8 +386,6 @@ class ObservationBuilder:
             if is_call:
                 side = "no" if wedge > 0 else "yes"
                 entry = (1.0 - market_price) if side == "no" else market_price
-            label = self.outcomes.get(row["condition_id"])
-            y = (1.0 if label else 0.0) if label is not None else None
             obs = {
                 "snapshot_at": snap,
                 "day": snap.date().isoformat(),
@@ -369,17 +400,8 @@ class ObservationBuilder:
                 "is_call": is_call,
                 "call_side": side,
                 "entry_price": entry,
-                "settled": label is not None,
-                "label": (1 if label else 0) if label is not None else None,
             }
-            if y is not None:
-                obs["d_logloss"] = (
-                    _logloss(prob, y) - _logloss(market_price, y))
-                obs["d_brier"] = (
-                    (prob - y) ** 2 - (market_price - y) ** 2)
-            if y is not None and is_call:
-                payoff = y if side == "yes" else 1.0 - y
-                obs["call_net"] = payoff - (entry + fee)
+            attach_label_fields(obs, self.outcomes.get(row["condition_id"]))
             observations.append(obs)
         return observations
 
@@ -405,6 +427,180 @@ def build_observations(surface_rows: list[dict], market_rows: list[dict],
         observations.extend(builder.add_snapshot(
             surface.get(snap, []), markets.get(snap, [])))
     return observations, dict(builder.exclusions), builder.stats()
+
+
+def attach_label_fields(obs: dict, label) -> dict:
+    """Attach the settlement-derived fields to an observation.
+
+    ``label`` is the venue-published ``resolved_yes`` for the
+    contract, or None while unsettled. This is the single code path
+    that derives ``settled`` / ``label`` / ``d_logloss`` /
+    ``d_brier`` / ``call_net`` from (implied_prob, market_price,
+    call_side, entry_price, fee) — the builder calls it at pricing
+    time, and the incremental finalize calls it with the outcomes
+    read at finalize time, so both derive bit-identical fields from
+    the same persisted inputs.
+    """
+    obs["settled"] = label is not None
+    obs["label"] = (1 if label else 0) if label is not None else None
+    if label is None:
+        return obs
+    y = 1.0 if label else 0.0
+    prob = obs["implied_prob"]
+    market_price = obs["market_price"]
+    obs["d_logloss"] = _logloss(prob, y) - _logloss(market_price, y)
+    obs["d_brier"] = (prob - y) ** 2 - (market_price - y) ** 2
+    if obs["is_call"]:
+        payoff = y if obs["call_side"] == "yes" else 1.0 - y
+        obs["call_net"] = payoff - (obs["entry_price"] + obs["fee"])
+    return obs
+
+
+# ------------------------------------------------- incremental checkpoints
+# A checkpoint record covers one snapshot hour. It persists the
+# label-free observation records in builder emission order plus the
+# builder state after that hour, so a later run can (a) resume
+# pricing exactly where the last run stopped and (b) finalize the
+# grading sample from the records alone, with labels read fresh at
+# finalize time. An incremental finalize at time T is therefore the
+# full pass run at time T, by construction.
+
+_RECORD_FIELDS = (
+    "day", "condition_id", "asset", "contract_type", "market_price",
+    "implied_prob", "wedge", "fee", "conditioned", "is_call",
+    "call_side", "entry_price",
+)
+
+
+def observation_record(obs: dict) -> dict:
+    """The label-free, JSON-safe record persisted for one observation.
+
+    Float64 values round-trip exactly through JSON repr; the
+    timestamp is stored as an ISO string that ``_as_utc`` parses back
+    to the identical instant.
+    """
+    record = {"snapshot_at": _as_utc(obs["snapshot_at"]).isoformat()}
+    for field in _RECORD_FIELDS:
+        record[field] = obs[field]
+    return record
+
+
+def observation_from_record(record: dict, label) -> dict:
+    """Rebuild a full observation from its record and a fresh label."""
+    obs = {"snapshot_at": _as_utc(record["snapshot_at"])}
+    for field in _RECORD_FIELDS:
+        obs[field] = record[field]
+    return attach_label_fields(obs, label)
+
+
+def builder_checkpoint(builder: ObservationBuilder,
+                       rmse_before: int) -> dict:
+    """The per-snapshot builder-state block of a checkpoint record.
+
+    Cumulative counters and the full warm-start map are stored
+    verbatim; the calibration RMSE list is stored as only the values
+    this snapshot appended (``rmse_before`` is the list length before
+    the snapshot ran), so folding the records in order rebuilds the
+    builder's exact list.
+    """
+    state = builder.state_dict()
+    return {
+        "exclusions": state["exclusions"],
+        "calibrations": state["calibrations"],
+        "calibration_failures": state["calibration_failures"],
+        "calib_rmse_new": state["calib_rmse"][rmse_before:],
+        "warm": state["warm"],
+    }
+
+
+def fold_builder_state(records: list[dict]) -> dict:
+    """Fold checkpoint records into a builder state (see state_dict).
+
+    The cumulative fields are the last record's; the RMSE list is the
+    concatenation of every record's appended values, in order — the
+    identical list the uninterrupted builder holds.
+    """
+    state = {
+        "exclusions": {},
+        "calibrations": 0,
+        "calibration_failures": 0,
+        "calib_rmse": [],
+        "warm": {},
+    }
+    for record in records:
+        block = record["builder"]
+        state["exclusions"] = block["exclusions"]
+        state["calibrations"] = block["calibrations"]
+        state["calibration_failures"] = block["calibration_failures"]
+        state["calib_rmse"].extend(block["calib_rmse_new"])
+        state["warm"] = block["warm"]
+    return state
+
+
+def _canonical(value):
+    """A JSON-stable rendering of one loaded row value."""
+    if isinstance(value, datetime):
+        return _as_utc(value).isoformat()
+    if isinstance(value, float):
+        return repr(value)
+    if isinstance(value, (str, int, bool)) or value is None:
+        return value
+    return str(value)
+
+
+def snapshot_digest(market_rows: list[dict],
+                    surface_rows: list[dict]) -> str:
+    """Content digest of one snapshot hour, over the loaded rows.
+
+    Covers every field the evaluator reads, in the order the rows
+    were loaded, so any rewrite of a recorded hour — a changed price,
+    an added or dropped row — changes the digest. (A pure row
+    reordering also changes it: that invalidates conservatively,
+    costing a reprice, never correctness.)
+    """
+    h = hashlib.md5()
+    for rows in (market_rows, surface_rows):
+        h.update(b"[")
+        for row in rows:
+            canon = {k: _canonical(v) for k, v in sorted(row.items())}
+            h.update(json.dumps(canon, sort_keys=True).encode())
+        h.update(b"]")
+    return h.hexdigest()
+
+
+def surviving_prefix(records: list[dict],
+                     expected: list[tuple]) -> int:
+    """How many leading checkpoint records still match the database.
+
+    ``expected`` is the current stamp list as (snapshot key,
+    content digest) in processing order. Records are a prefix of
+    that order by construction; the first record whose key or
+    digest differs marks a rewritten hour — it and everything after
+    it are discarded, because the warm-start state folded from the
+    tail depends on the rewritten history.
+    """
+    keep = 0
+    for record, (key, digest) in zip(records, expected):
+        if (record["snapshot_at"] != key
+                or record.get("digest") != digest):
+            break
+        keep += 1
+    return keep
+
+
+def sample_from_records(records: list[dict], outcomes: dict) -> dict:
+    """The grading sample for checkpoint records + fresh outcomes.
+
+    Feeds the records, in persisted (emission) order, through the
+    same SampleAccumulator the full pass feeds — thinning and all
+    accumulation happen here, identically.
+    """
+    acc = SampleAccumulator()
+    for record in records:
+        for obs_record in record["observations"]:
+            acc.add(observation_from_record(
+                obs_record, outcomes.get(obs_record["condition_id"])))
+    return acc.sample()
 
 
 def _logloss(p: float, y: float) -> float:

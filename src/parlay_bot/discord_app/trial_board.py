@@ -20,7 +20,7 @@ import logging
 import math
 import re
 import textwrap
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 
 from parlay_bot.storage.optional_reads import optional_rows
@@ -94,6 +94,9 @@ class TrialRow:
     calls: int = 0                # graded up/down calls, last HIT_DAYS days
     right: int = 0                # of those, how many came true
     gain_basis: str = "market"    # "market" | "baseline": what gain compares to
+    gate_status: dict = field(default_factory=dict)
+    # the best scope's saved promotion gate legs (name -> passed), so the
+    # Models view can show what is actually blocking qualification
 
     @property
     def hit_rate(self) -> float | None:
@@ -188,6 +191,12 @@ def fold(evidence_rows, stops, *, retired=frozenset()) -> list[TrialRow]:
         else:
             gain, ahead, basis = None, 0, "market"
         cut = len(stopped.get(family, set()) & {(v, c) for v, c, _ in scopes})
+        # The gate legs shown for the row are the best single scope's own
+        # saved evaluation (most results, then most days) — the same rule
+        # the model page uses, never a cross-exchange blend.
+        best_info = max(scopes, key=lambda s: (int(s[2].get("targets") or 0),
+                                               int(s[2].get("days") or 0)))[2]
+        gates = best_info.get("gate_status")
         row = TrialRow(
             name=short_name(family),
             days=max(int(info["days"]) for _, _, info in scopes),
@@ -198,6 +207,8 @@ def fold(evidence_rows, stops, *, retired=frozenset()) -> list[TrialRow]:
             after_fees_bps=fees_sum / fees_weight if fees_weight else None,
             family=family,
             gain_basis=basis,
+            gate_status=({str(k): bool(v) for k, v in gates.items()}
+                         if isinstance(gates, dict) else {}),
         )
         key = family if family.startswith("lab_") else row.name
         best = rows.get(key)
@@ -408,6 +419,38 @@ def leader_line(rows: list[TrialRow]) -> str:
     else:
         need = " Still requires the complete promotion checks."
     return f"Closest on current evidence: **{lead.name}** ({where}).{need}"
+
+
+# The promotion gate legs the Models view names, in display order: the
+# evidence's own gate_status keys and their short labels. "days" is
+# rendered with the row's own count against MIN_DAYS instead of a label.
+_GATE_LEG_LABELS = (("after-cost proof", "after-cost"),
+                    ("calibration", "calibration"),
+                    ("baseline superiority", "beats baseline"))
+
+
+def gate_lines(rows: list[TrialRow]) -> str:
+    """Each live model's still-failing promotion gate legs, one line each.
+
+    Read from the evidence's saved gate_status (the best scope's own
+    evaluation, carried on the row by fold()) — never recomputed here.
+    A passed model has nothing failing and is skipped; a model whose
+    evidence carries no gate_status is skipped rather than guessed at.
+    """
+    lines = []
+    for row in rows[:MAX_ROWS]:
+        if row.passed or not row.gate_status:
+            continue
+        failing = [label for key, label in _GATE_LEG_LABELS
+                   if row.gate_status.get(key) is False]
+        if row.gate_status.get("days") is False:
+            failing.append(f"days {min(row.days, 99)}/{MIN_DAYS}")
+        named = {"after-cost proof", "calibration", "baseline superiority", "days"}
+        if any(v is False for k, v in row.gate_status.items() if k not in named):
+            failing.append("other checks")
+        if failing:
+            lines.append(f"• {row.name} — still failing: {' · '.join(failing)}")
+    return "\n".join(lines)
 
 
 def read(store, *, asset: str, horizon: int, now: datetime | None = None,

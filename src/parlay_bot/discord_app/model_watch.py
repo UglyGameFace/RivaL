@@ -22,8 +22,8 @@ import discord
 
 from parlay_bot.discord_app.model_detail import HORIZONS, model_report
 from parlay_bot.discord_app.trial_board import (
-    BASELINE_GROUP_LABELS,
     _ORDER,
+    BASELINE_GROUP_LABELS,
     LEVEL_WITHIN,
     MIN_DAYS,
     TOO_FEW,

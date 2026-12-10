@@ -51,6 +51,13 @@ LEARNING_RATE = 0.02
 PRIOR_PULL = 0.01  # L2 toward the start (the market), per update
 LEARN_EVERY_SECONDS = 120
 LEARN_BATCH = 500
+# Learner keys per chunked state lookup in learn(): each key contributes
+# three parameters, so a chunk stays far below either backend's parameter
+# limit while the whole state table is never loaded.
+STATE_KEY_CHUNK = 200
+# Rows per fetchmany chunk when streaming the status read (the
+# SCORECARD_FETCH_CHUNK pattern from polymarket_learning).
+STATUS_FETCH_CHUNK = 2000
 PRIOR = (0.0, 1.0, 0.0, 0.0, 0.0, 0.0)
 GAP_LIMIT = 6.0
 
@@ -182,14 +189,28 @@ class OddsLagLearner:
                        ORDER BY o.observed_at, r.slug LIMIT ?""",
                     (FORMULA, PRESSURE, clock, LEARN_BATCH),
                 ).fetchall()
-                raw_states = {
-                    (str(row["asset"]), int(row["horizon"]), str(row["schema_key"])): row
+                # Only the states this batch can touch are read: the
+                # distinct learner keys present in the batch, fetched in
+                # STATE_KEY_CHUNK-sized keyed lookups. The rows stay raw
+                # here; decoding is still lazy per touched key in phase 2,
+                # so a corrupt state for an untouched key is never read
+                # and never raises, exactly as the full-table read behaved.
+                batch_keys = list(dict.fromkeys(
+                    (str(row["asset"]), int(row["horizon"]), str(row["schema_key"]))
+                    for row in rows))
+                raw_states = {}
+                for start in range(0, len(batch_keys), STATE_KEY_CHUNK):
+                    part = batch_keys[start:start + STATE_KEY_CHUNK]
+                    where = " OR ".join(
+                        "(asset=? AND horizon=? AND schema_key=?)" for _ in part)
+                    params = [value for key in part for value in key]
                     for row in conn.execute(
-                        """SELECT asset,horizon,schema_key,weights_json,
-                                  weights_sha256,updates
-                           FROM rival_poly_lag_state"""
-                    ).fetchall()
-                }
+                            """SELECT asset,horizon,schema_key,weights_json,
+                                      weights_sha256,updates
+                               FROM rival_poly_lag_state WHERE """ + where,
+                            params).fetchall():
+                        raw_states[(str(row["asset"]), int(row["horizon"]),
+                                    str(row["schema_key"]))] = row
             # Phase 2: compute with no connection held. States are decoded
             # lazily, exactly as _load would decode them, so a corrupt state
             # still raises before anything is written, and a contract with
@@ -294,18 +315,29 @@ class OddsLagLearner:
 
     def status(self) -> list[dict]:
         self.initialize()
+        out = []
         with self.store.connect() as conn:
-            rows = conn.execute(
+            cursor = conn.execute(
                 """SELECT asset,horizon,schema_key,weights_json,updates,trained_at
                    FROM rival_poly_lag_state ORDER BY asset,horizon,schema_key""",
-            ).fetchall()
-        out = []
-        for row in rows:
-            weights = json.loads(row["weights_json"])
-            out.append({"asset": row["asset"], "horizon": int(row["horizon"]),
-                        "schema_key": row["schema_key"], "updates": int(row["updates"]),
+            )
+            # Streamed in STATUS_FETCH_CHUNK chunks: rows are decoded and
+            # appended in the query's own order, so the returned list is
+            # identical to the fetchall version's without ever holding
+            # the whole state table at once.
+            while True:
+                chunk = cursor.fetchmany(STATUS_FETCH_CHUNK)
+                if not chunk:
+                    break
+                for row in chunk:
+                    weights = json.loads(row["weights_json"])
+                    out.append({
+                        "asset": row["asset"], "horizon": int(row["horizon"]),
+                        "schema_key": row["schema_key"],
+                        "updates": int(row["updates"]),
                         "issuing": int(row["updates"]) >= MIN_LABELS,
-                        "trust_in_market": weights[1], "weight_on_live_price": weights[2],
+                        "trust_in_market": weights[1],
+                        "weight_on_live_price": weights[2],
                         "weight_on_book_pressure": weights[3],
                         "trained_at": row["trained_at"]})
         return out

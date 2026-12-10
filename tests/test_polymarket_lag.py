@@ -269,6 +269,74 @@ def test_learn_releases_the_connection_before_it_computes(learning_store):
     assert learner.status()[0]["updates"] == 5
 
 
+def test_learn_never_reads_states_outside_the_batch(learning_store):
+    contest = setup(learning_store)
+    last = _lagging_market(learning_store, contest, 10)
+    learner = OddsLagLearner(learning_store)
+    assert learner.learn(now=last.expires + timedelta(hours=1), force=True) == 10
+    schema = learner.status()[0]["schema_key"]
+    untouched = ("BTC", 30, schema)
+    with learning_store.connect() as conn:
+        # A corrupt state for a key this learner never touches: the old
+        # full-table read held the row but decoded lazily, so it never
+        # raised. The keyed read must not raise either — and must not
+        # even fetch the row.
+        conn.execute(
+            "INSERT INTO rival_poly_lag_state VALUES (?,?,?,?,?,?,?)",
+            ("BTC", 15, schema, "[0,1,0,0,0,9]", "0" * 64, 3,
+             "2026-01-01T00:00:00+00:00"))
+        # A valid state for another untouched key, to prove it is left
+        # exactly as it was.
+        conn.execute(
+            "INSERT INTO rival_poly_lag_state VALUES (?,?,?,?,?,?,?)",
+            (*untouched, polymarket_lag._canonical(list(PRIOR)),
+             polymarket_lag._sha(PRIOR), 77, "2026-01-02T00:00:00+00:00"))
+    for i in range(10, 15):
+        last = _round(learning_store, contest, i, formula=.8, outcome_up=True)
+    recorder = _BorrowRecorder(learning_store)
+    learner2 = OddsLagLearner(recorder)
+    learner2.initialize()
+    recorder.reset()
+    assert learner2.learn(now=last.expires + timedelta(hours=1), force=True) == 5
+    reads = recorder.borrows[0]
+    state_reads = [sql for sql in reads if "rival_poly_lag_state" in sql]
+    assert state_reads and all("WHERE" in sql for sql in state_reads)
+    status = {row["horizon"]: row for row in learner.status()}
+    assert status[60]["updates"] == 15
+    assert status[30]["updates"] == 77
+    assert status[30]["trained_at"] == "2026-01-02T00:00:00+00:00"
+    assert status[15]["updates"] == 3  # present, unread, unharmed
+
+
+def test_status_streams_a_multi_page_state_table(learning_store, monkeypatch):
+    learner = OddsLagLearner(learning_store)
+    learner.initialize()
+    monkeypatch.setattr(polymarket_lag, "STATUS_FETCH_CHUNK", 2)
+    rows = [
+        ("BTC", 15, "s1", 0.11, 3), ("BTC", 60, "s1", 0.22, MIN_LABELS),
+        ("BTC", 60, "s2", 0.33, 0), ("ETH", 15, "s1", 0.44, 7),
+        ("ETH", 60, "s1", 0.55, MIN_LABELS + 1),
+    ]
+    with learning_store.connect() as conn:
+        for asset, horizon, schema, trust, updates in rows:
+            weights = [0.0, trust, 0.01, 0.02, 0.0, 0.0]
+            conn.execute(
+                "INSERT INTO rival_poly_lag_state VALUES (?,?,?,?,?,?,?)",
+                (asset, horizon, schema, polymarket_lag._canonical(weights),
+                 polymarket_lag._sha(weights), updates,
+                 "2026-01-03T00:00:00+00:00"))
+    status = learner.status()
+    assert [(row["asset"], row["horizon"], row["schema_key"]) for row in status] == [
+        (asset, horizon, schema) for asset, horizon, schema, _t, _u in rows]
+    for row, (_a, _h, _s, trust, updates) in zip(status, rows):
+        assert row["trust_in_market"] == trust
+        assert row["weight_on_live_price"] == 0.01
+        assert row["weight_on_book_pressure"] == 0.02
+        assert row["updates"] == updates
+        assert row["issuing"] == (updates >= MIN_LABELS)
+        assert row["trained_at"] == "2026-01-03T00:00:00+00:00"
+
+
 def test_outcomes_observed_at_is_indexed(tmp_path):
     store = SQLiteHotStore(tmp_path / "index.sqlite")
     try:

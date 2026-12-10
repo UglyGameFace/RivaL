@@ -27,6 +27,8 @@ import logging
 import sys
 import time
 from collections import Counter
+from collections.abc import Mapping
+from contextlib import suppress
 from datetime import UTC, datetime
 
 from parlay_bot.discord_app.memory_census_log import MemoryCensusLog
@@ -58,6 +60,21 @@ STORED_EVERY_S = 3600
 # walk as partial, which the receipt already knows how to say.
 HOLDERS_WALK_TIMEOUT_S = 120
 TOP = 8
+# The container census counts ENTRIES, not bytes, and looks where the
+# holders walk cannot: module globals, class attributes, and containers
+# held by library objects (the Discord client state is the standing
+# example -- its types are not parlay_bot types, so the walk skips
+# them). The 2026-12-08 -> 2026-12-10 step window is why: repeated
+# >=50 MB steps whose byte census showed only dict/set TABLE growth
+# (+1.5..+3.8 MB per interval, i.e. a few large containers gaining
+# entries whose keys/values are atomics the GC census never sees),
+# while every holder the walk could name stayed flat for days. A
+# per-owner entry count, stored on the same cadence as the holders
+# line, turns "some dict somewhere grows" into a named owner with a
+# per-interval entry delta.
+CONTAINER_MIN_LEN = 1000
+CONTAINER_TOP = 10
+CONTAINER_LOG_TOP = 6
 
 
 def _malloc_trim() -> bool:
@@ -227,6 +244,81 @@ def memory_holders(top: int = 10, node_budget: int = 4_000_000,
     return holders, budget[0] <= 0
 
 
+def container_census(top: int = CONTAINER_TOP) -> list[tuple[str, int]]:
+    """Largest live containers by ENTRY COUNT, named by owner.
+
+    Returns ``[(owner_name, len), ...]``, largest first. Owners are
+    module globals (``mod:<module>.<name>``), class attributes
+    (``cls:<Class>.<name>``), and instance attributes
+    (``<Class>.<name>``, the largest single instance's count per
+    name). Only dict/set/frozenset/list values with at least
+    CONTAINER_MIN_LEN entries are named: below that, a container
+    cannot carry a >=50 MB step. len() only -- no deep walk -- so
+    this is cheap next to the holders walk it complements. Fail-safe
+    by section: a section that raises is skipped, never propagated,
+    because instrumentation must not break the receipt.
+    """
+    best: dict[str, int] = {}
+
+    def offer(name: str, value: object) -> None:
+        if not isinstance(value, (dict, set, frozenset, list)):
+            return
+        try:
+            n = len(value)
+        except Exception:  # noqa: BLE001 - a hostile len() must not break this
+            return
+        if n >= CONTAINER_MIN_LEN and n > best.get(name, 0):
+            best[name] = n
+
+    try:
+        for mod_name, module in list(sys.modules.items()):
+            if module is None:
+                continue
+            namespace = None
+            with suppress(Exception):  # some modules refuse vars()
+                namespace = vars(module)
+            if not isinstance(namespace, dict):
+                continue
+            short = mod_name.rsplit(".", 1)[-1] if mod_name else "?"
+            for name, value in list(namespace.items()):
+                offer(f"mod:{short}.{name}", value)
+    except Exception:  # noqa: BLE001 - instrumentation must not break jobs
+        _LOG.warning("RivaL memory container census (modules) failed",
+                     exc_info=True)
+    try:
+        for obj in gc.get_objects():
+            obj_type = type(obj)
+            # A test double's attribute access is itself a mock (see
+            # _deep_size): skip doubles rather than record calls on them.
+            if getattr(obj_type, "__module__", None) == "unittest.mock":
+                continue
+            if isinstance(obj, type):
+                namespace = None
+                with suppress(Exception):  # some types refuse vars()
+                    namespace = vars(obj)
+                if not isinstance(namespace, Mapping):  # vars(cls) is a mappingproxy
+                    continue
+                # The owner is the class itself, not its metaclass:
+                # type(cls).__name__ is just "type" for every class.
+                cls_name = getattr(obj, "__name__", "?")
+                for name, value in list(namespace.items()):
+                    offer(f"cls:{cls_name}.{name}", value)
+                continue
+            # Some live objects raise on ANY getattr (pydantic's mock
+            # validator is the measured example): the fetch is guarded
+            # per object so one hostile object cannot blind the pass.
+            namespace = None
+            with suppress(Exception):
+                namespace = getattr(obj, "__dict__", None)
+            if isinstance(namespace, dict):
+                for name, value in list(namespace.items()):
+                    offer(f"{obj_type.__name__}.{name}", value)
+    except Exception:  # noqa: BLE001 - instrumentation must not break jobs
+        _LOG.warning("RivaL memory container census (objects) failed",
+                     exc_info=True)
+    return sorted(best.items(), key=lambda kv: kv[1], reverse=True)[:top]
+
+
 class MemoryReceipt:
     def __init__(self) -> None:
         self._last_counts: Counter | None = None
@@ -382,6 +474,17 @@ class MemoryReceipt:
             level = logging.WARNING if getattr(memory, "pressure", False) else logging.INFO
             for rank, (name, size) in enumerate(holders, start=1):
                 _LOG.log(level, f"RivaL memory holder #{rank}: %s=%dMB", name, size // MIB)
+        if stored:
+            # Entry counts ride on their OWN stored line, for the same
+            # 180-char reason as the bytes and holders lines above.
+            # Computed only on stored receipts: the stored cadence
+            # (hourly, and at once on a real step) is exactly the
+            # cadence at which an entry delta names a growing owner.
+            containers = container_census()
+            if containers:
+                combined = ", ".join(
+                    f"{name}={n}" for name, n in containers[:CONTAINER_LOG_TOP])
+                _LOG.warning("RivaL memory containers %s", combined)
         return line
 
 

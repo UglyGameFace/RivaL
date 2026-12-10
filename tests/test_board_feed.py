@@ -120,6 +120,106 @@ def test_late_window_stream_matches_block_builder():
     assert fold.exclusions == exclusions
 
 
+def _zigzag_ticks(opened: datetime, *, base: float = 100.45,
+                  amp: float = 0.003):
+    """A noisy path hovering at the strike: real volatility, no drift,
+    so the fair value lands mid-range instead of saturating."""
+    out = []
+    stamp = opened - timedelta(seconds=3600)
+    close = opened + timedelta(seconds=900)
+    i = 0
+    while stamp <= close:
+        out.append((stamp, base * (1.0 + (amp if i % 2 == 0 else -amp))))
+        stamp += timedelta(seconds=60)
+        i += 1
+    return out
+
+
+def _retention_windows() -> list[dict]:
+    """A long Polymarket history covering every retention class."""
+    windows = []
+    for k in range(24):
+        opened = OPEN + timedelta(minutes=15 * k)
+        if k % 2 == 0:  # drifting series against a low book: a call
+            windows.append(_fv_window(
+                "polymarket", opened, drift=0.004,
+                settlement=k % 4 == 0))
+        else:  # noisy series, book priced at fair: observation, no call
+            window = _fv_window(
+                "polymarket", opened, bid=0.78, ask=0.82,
+                settlement=k % 4 == 1)
+            window["index_ticks"] = _zigzag_ticks(opened)
+            windows.append(window)
+    gap = _fv_window("polymarket", OPEN + timedelta(minutes=15 * 24))
+    gap["index_ticks"] = []  # excluded inside _observe (index_gap)
+    windows.append(gap)
+    windows.append(_fv_window("polymarket", OPEN + timedelta(minutes=375),
+                              strike=None))
+    windows.append(_fv_window("polymarket", OPEN + timedelta(minutes=390),
+                              settlement=None))  # unsettled, long past
+    windows.append(_fv_window(  # settled, before the registration epoch
+        "polymarket", OPEN - timedelta(hours=3), drift=0.004))
+    # Duplicates: a call window restruck (the join reads the LAST
+    # copy), then a non-call window repeated verbatim.
+    call_original = windows[0]
+    restruck = dict(call_original)
+    restruck["strike"] = call_original["strike"] + 5.0
+    windows.append(restruck)
+    windows.append(dict(windows[1]))
+    # Open-call candidates and near-now unsettled windows.
+    windows.append(_fv_window("polymarket", NOW - timedelta(hours=2),
+                              settlement=None, drift=0.004))
+    windows.append(_fv_window("polymarket", NOW - timedelta(minutes=30),
+                              settlement=None, drift=0.004))
+    windows.append(_fv_window("polymarket", NOW - timedelta(minutes=5),
+                              settlement=None))  # checkpoint still ahead
+    return windows
+
+
+def test_late_window_fold_retains_only_feed_readable_windows():
+    """The bounded fold's block is byte-identical to the frozen block
+    builder's over the full window list, and the retained Calls-feed
+    set holds only entries the feed's reader can reach."""
+    import json
+
+    windows = _retention_windows()
+    expected = live_grading._late_window_block(
+        None, NOW, windows=[dict(w) for w in windows])
+    fold = board_feed._LateWindowFold(NOW)
+    for window in windows:
+        fold.add(window)
+    actual = board_feed._late_window_block_stream(fold, NOW)
+    assert actual == expected
+    assert json.dumps(actual["recent_calls"], sort_keys=True) == \
+        json.dumps(expected["recent_calls"], sort_keys=True)
+    observations, exclusions = late_window_evaluation.collect_observations(
+        [dict(w) for w in windows])
+    assert fold.observations == observations
+    assert fold.exclusions == exclusions
+    # The fixture really exercises the classes (no silent degenerate).
+    call_keys = {o["window_key"] for o in observations
+                 if o["call_side"] is not None}
+    non_call = [o for o in observations if o["call_side"] is None]
+    assert len(call_keys) >= 3
+    assert len(non_call) >= 3
+    # Retention: every retained entry is a full open-candidate dict
+    # or a stub for a call window (duplicates of one included).
+    retained = fold.windows_for_calls
+    assert 0 < len(retained) < len(windows) // 2
+    for entry in retained:
+        assert entry["settlement"] is None or \
+            entry["contract_id"] in call_keys
+    retained_ids = [e["contract_id"] for e in retained]
+    # The restruck duplicate of the call window is retained after the
+    # original, so the graded join still reads the last copy.
+    assert retained_ids.count(windows[0]["contract_id"]) == 2
+    # Classes the reader can never reach are gone entirely.
+    dropped = {windows[24]["contract_id"], windows[25]["contract_id"],
+               windows[26]["contract_id"], windows[27]["contract_id"],
+               windows[-1]["contract_id"]}
+    assert not dropped & set(retained_ids)
+
+
 def _conv_window(opened: datetime, *, pm_ask=0.40, kalshi_mid=0.50,
                  trigger=True) -> dict:
     if not trigger:

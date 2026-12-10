@@ -738,7 +738,11 @@ def test_stored_receipt_emits_the_containers_line(monkeypatch, caplog):
     WARNING line (the problem log's 180-char budget truncates any
     line they would share)."""
     receipt = _receipt_with_readings(monkeypatch, [100, 130])
-    hoard = _Hoard(memory_receipt.CONTAINER_MIN_LEN + 100)
+    # Far above CONTAINER_MIN_LEN: the test process itself holds
+    # containers with thousands of entries (the test runner's own
+    # session state), and the line carries only the top few -- the
+    # hoard must outrank them deterministically, in any runner.
+    hoard = _Hoard(200_000)
     receipt.sample()  # baseline
     with caplog.at_level(logging.WARNING, logger="parlay_bot.discord_app.memory_receipt"):
         receipt.sample()  # grew_mb=30 -> stored at once

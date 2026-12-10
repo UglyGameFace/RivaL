@@ -158,6 +158,18 @@ defect alongside the number. Also owed in the same change: verify
 whether every live gate path implements the 2026-11-29 effect-size
 calibration leg (not measured at adoption).
 
+Shipped 2026-12-09: the coverage computation change (PR #972,
+merge `4d1c41d9baef825902e8aaa71a645c2ad26c7fdb`). The
+calibration-leg verification shipped the same day (PR #973, merge
+`d3871aaa9d9bf3ca99a295ec126e4a261efaff58`, rollback
+`4d1c41d9baef825902e8aaa71a645c2ad26c7fdb`; live on the
+2026-12-09T13:35:32Z boot): every live gate path now implements
+the 2026-11-29 derivation, with the two frozen registered legs
+exempt by design. On saved production rows, F1 flips
+`model_advantage_qualified` False → True on 7 of 12 markets;
+`shadow_candidate_qualified` changes on none of the 12. F2
+changes zero historical reads. Both owed items above are closed.
+
 ## Registration — late-window refined core (registered 2026-12-09)
 
 **Registered:** 2026-12-09, by the controller under the registration

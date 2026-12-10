@@ -90,13 +90,22 @@ def test_hourly_receipt_reaches_recent_problems_storage(monkeypatch):
     handler = RecentProblems()
     logger = logging.getLogger("parlay_bot.discord_app.memory_receipt")
     logger.addHandler(handler)
+
+    def receipt_pending() -> int:
+        # Only the receipt template counts here: a stored receipt may
+        # legitimately carry companion stored lines (bytes, holders,
+        # containers) on their own templates, and this test's subject
+        # is the RECEIPT's storage cadence, not theirs.
+        return sum(v[0] for k, v in handler._pending.items()
+                   if k[3].startswith("RivaL memory receipt"))
+
     try:
         receipt = _receipt_with_readings(monkeypatch, [100, 103, 106])
         receipt.sample()
         receipt.sample()  # hourly: stored
-        assert sum(v[0] for v in handler._pending.values()) == 1
+        assert receipt_pending() == 1
         receipt.sample()  # in-hour sub-threshold: not stored
-        assert sum(v[0] for v in handler._pending.values()) == 1
+        assert receipt_pending() == 1
     finally:
         logger.removeHandler(handler)
 
@@ -690,3 +699,50 @@ def test_wrapped_job_transient_is_returned_at_job_end():
     delta = int(line.split("rss_delta_mb=")[1].split()[0])
     assert delta <= 64
     assert keep and cap  # the pins stay live for the whole bracket
+
+
+class _Hoard:
+    def __init__(self, n):
+        self.seen = {i for i in range(n)}
+        self.small = {1, 2, 3}
+
+
+def test_container_census_names_instance_module_and_class_containers():
+    """The holders walk sizes only RivaL instance attributes; the
+    container census must also name module globals and class
+    attributes, by entry count, and skip sub-threshold containers."""
+    import sys
+    import types as _types
+
+    hoard = _Hoard(memory_receipt.CONTAINER_MIN_LEN + 500)
+    fake_module = _types.ModuleType("fake_hoard_module")
+    fake_module.big_table = {i: i for i in range(memory_receipt.CONTAINER_MIN_LEN + 900)}
+    sys.modules["fake_hoard_module"] = fake_module
+
+    class WithClassHoard:
+        registry = [0] * (memory_receipt.CONTAINER_MIN_LEN + 700)
+
+    try:
+        census = dict(memory_receipt.container_census(top=50))
+    finally:
+        del sys.modules["fake_hoard_module"]
+    assert census["_Hoard.seen"] == memory_receipt.CONTAINER_MIN_LEN + 500
+    assert census["mod:fake_hoard_module.big_table"] == memory_receipt.CONTAINER_MIN_LEN + 900
+    assert census["cls:WithClassHoard.registry"] == memory_receipt.CONTAINER_MIN_LEN + 700
+    assert "_Hoard.small" not in census
+    del hoard
+
+
+def test_stored_receipt_emits_the_containers_line(monkeypatch, caplog):
+    """On a stored receipt, the largest containers land on their own
+    WARNING line (the problem log's 180-char budget truncates any
+    line they would share)."""
+    receipt = _receipt_with_readings(monkeypatch, [100, 130])
+    hoard = _Hoard(memory_receipt.CONTAINER_MIN_LEN + 100)
+    receipt.sample()  # baseline
+    with caplog.at_level(logging.WARNING, logger="parlay_bot.discord_app.memory_receipt"):
+        receipt.sample()  # grew_mb=30 -> stored at once
+    lines = [r.getMessage() for r in caplog.records
+             if r.getMessage().startswith("RivaL memory containers")]
+    assert lines and "_Hoard.seen=" in lines[0]
+    del hoard

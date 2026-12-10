@@ -42,8 +42,10 @@ def host_report():
         dummy = SimpleNamespace()
         panels = {}
         btc_lifecycle = None
-        # Menu untangle Phase 1: the XMarket block has ONE home — the
-        # Models view — so the probe renders that view only.
+        # The XMarket display was removed from Models (owner-approved,
+        # 2026-12-09): the probe renders that view and proves no
+        # XMarket text survives in it, while the lifecycle read itself
+        # (below) still has to come back recorded for every asset.
         for section, horizon in (("models", 15),):
             home = GuidedHome(owner_id=1, location=dummy, builder=dummy, collector=None,
                 market=market, targets=dummy, paper=dummy, quotes=dummy, profit=None,
@@ -55,16 +57,12 @@ def host_report():
                 lifecycle = _cached_page_read(_xmarket_record, market, "BTC", 0,
                                                max_age_seconds=60)
                 btc_lifecycle = lifecycle
-                text = "\n".join(f.value for e in embeds for f in e.fields
-                                 if f.name.startswith("XMarket"))
-                scopes = lifecycle.get("scopes", [])
+                text = "\n".join(
+                    [e.description or "" for e in embeds]
+                    + [f"{f.name}\n{f.value}" for e in embeds for f in e.fields])
                 panels[section] = {
                     "embeds": len(embeds), "characters": sum(map(len, embeds)),
-                    "all_timeframes_visible": len(scopes) == 3 and all(
-                        f"**{s['horizon_minutes']}m**" in text for s in scopes),
-                    "ledger_counts_match": lifecycle.get("status") == "recorded" and all(
-                        f"{s['issued_24h']:,} issued / {s['settled_24h']:,} settled" in text
-                        for s in scopes if s["issued_24h"]),
+                    "xmarket_absent": "xmarket" not in text.lower(),
                 }
             finally:
                 home.stop()
@@ -121,9 +119,8 @@ def checked_report(stdout: str, expected: dict) -> dict:
     for key in ("models",):
         part = panels[key]
         if (part["embeds"] != 1 or not 0 < part["characters"] <= 5900
-                or part["all_timeframes_visible"] is not True
-                or part["ledger_counts_match"] is not True):
-            raise ValueError("rendered XMarket evidence mismatch")
+                or part["xmarket_absent"] is not True):
+            raise ValueError("XMarket display present in rendered Models view")
     scopes = []
     for scope in report["scopes"]:
         asset, horizon = scope["asset"], scope["horizon_minutes"]
@@ -137,7 +134,7 @@ def checked_report(stdout: str, expected: dict) -> dict:
         raise ValueError("incomplete lifecycle read")
     return {"read_only": True, "proves_edge": False, "scopes": scopes,
             "panels": {k: {n: panels[k][n] for n in (
-                "embeds", "characters", "all_timeframes_visible", "ledger_counts_match")}
+                "embeds", "characters", "xmarket_absent")}
                 for k in ("models",)}}
 
 

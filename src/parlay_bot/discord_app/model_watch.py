@@ -22,6 +22,7 @@ import discord
 
 from parlay_bot.discord_app.model_detail import HORIZONS, model_report
 from parlay_bot.discord_app.trial_board import (
+    BASELINE_GROUP_LABELS,
     _ORDER,
     LEVEL_WITHIN,
     MIN_DAYS,
@@ -75,10 +76,11 @@ def compare_embed(reports: dict[str, dict | None], *, asset: str,
               for name, report in reports.items()}
     embed = discord.Embed(
         title=f"{'📡 Live watch' if live else '🧪 Compare'} · {asset} · {len(names)} models",
-        description=("Each model next to the others, scored against the market price "
-                     "at issuance on the same candles. Edge vs market (Brier pts) = "
-                     "less error than the market price at issuance (+ is better; on "
-                     "evidence from before the rework, vs the baseline model)."),
+        description=("Each model next to the others, scored on the same candles. "
+                     "Edge (Brier pts) = less error than the market price at "
+                     "issuance where a market reference exists (+ is better; "
+                     "where none exists, vs the baseline model — the table's "
+                     "group headings name the comparison)."),
         color=discord.Color.blurple(),
     )
     missing = [labels[name] for name, report in reports.items() if not report or not report["horizons"]]
@@ -100,16 +102,20 @@ def compare_embed(reports: dict[str, dict | None], *, asset: str,
         # Same phone-width layout as Bot Performance: grouped by status.
         ordered = sorted(rows, key=lambda r: (
             _ORDER[_status(r[1])], -(r[1]["gain"] if r[1]["gain"] is not None else -9)))
+        on_baseline = any(h.get("gain_basis") == "baseline" and h["gain"] is not None
+                          for _, h, _ in rows)
         table = grouped(f"{'Model':<11} {'Day':>5} {'Res':>4} {'Right':>5} {'Edge':>5}",
-                        [(_status(h), line) for _, h, line in ordered])
+                        [(_status(h), line) for _, h, line in ordered],
+                        labels=BASELINE_GROUP_LABELS if on_baseline else None)
         judged = [(name, h) for name, h, _ in rows
                   if h["results"] >= TOO_FEW and h["gain"] is not None]
         lead = ""
         if judged:
             name, h = max(judged, key=lambda r: r[1]["gain"])
+            opponent = "the baseline model" if on_baseline else "the market"
             lead = (f"Best here: **{name}** ({_pts(h['gain'])} points, day "
                     f"{h['days']}/{MIN_DAYS})." if h["gain"] > LEVEL_WITHIN
-                    else "None of these is beating the market here yet.")
+                    else f"None of these is beating {opponent} here yet.")
         embed.add_field(name=f"📏 {horizon}-min",
                         value=table + lead, inline=False)
     if missing:

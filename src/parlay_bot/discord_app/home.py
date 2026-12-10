@@ -1153,15 +1153,15 @@ def _best_sections(reports: dict) -> tuple[str | None, str | None]:
         if top == "error":
             leaders.append(f"**{horizon_label(h, 'compact')}** · couldn't load right now")
         elif top is None:
-            leaders.append(f"**{horizon_label(h, 'compact')}** · no test model is ahead of the market yet")
+            leaders.append(f"**{horizon_label(h, 'compact')}** · no test model is ahead yet")
         else:
             proof = ("✅ passed every test" if top.status == "PASSED"
                      else f"{top.results:,} results over {top.days} day"
                           f"{'s' if top.days != 1 else ''}, not proven yet")
             leaders.append(f"**{horizon_label(h, 'compact')}** · **{top.name}** {trial_board._pts(top.gain)} edge · {proof}")
-    footnote = ("-# Edge vs market (error pts) = less error than the market price at "
-                "issuance (on perp markets: less error than the quoted book after "
-                "costs where no market probability exists). "
+    footnote = ("-# Edge (error pts) = less error than the comparison the trial "
+                "table labels — the market price at issuance where a market "
+                "reference exists, otherwise the baseline model. "
                 "Proven = 21 days, 150 results and a win after fees.")
     lab_text = None
     if lab_busy:
@@ -1497,12 +1497,16 @@ def _trials_sections(reports: dict, *, full: bool = False) -> dict:
     # numbers can be read together.
     missing = ("\n-# Right % couldn't load this time (not zero); it fills in on "
                "its own." if board.get("partial") else "")
+    on_baseline = any(r.gain is not None and r.gain_basis == "baseline" for r in rows)
+    edge_words = ("Edge vs the baseline model (error pts) = less error than the "
+                  "baseline model" if on_baseline else
+                  "Edge vs market (error pts) = less error than the market price "
+                  "at issuance")
     how_to_read = (f"-# Scored on {where} (the hourly check rotates exchanges). Day = days of "
                    f"results, Res = graded results, Right = its up/down calls that came true "
-                   f"(last {trial_board.HIT_DAYS} days), Edge vs market (error pts) = less "
-                   "error than the market price at issuance (+ is better; \"few\" under 20 "
-                   "results; on evidence from before the rework the edge is vs the "
-                   "baseline model and the table says so). To become champion here: "
+                   f"(last {trial_board.HIT_DAYS} days), {edge_words} "
+                   "(+ is better; \"few\" under 20 "
+                   "results; the table's group headings name the comparison). To become champion here: "
                    f"{trial_board.MIN_DAYS} days, {trial_board.MIN_RESULTS} results and a win "
                    "after fees.\n-# Lab: vol = volatility; RSI/MACD includes Bollinger. "
                    "Slow/steady/fast/rapid = learning speed, not accuracy.\n"

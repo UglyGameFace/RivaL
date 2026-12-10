@@ -4,7 +4,8 @@ The Performance page used to show five hand-picked trial rows, each its own
 sentence, read with five separate 7-day queries. The authoritative trial
 state already exists: the hourly promotion check stores, per exchange and
 timeframe, every test model's days, independent results and paired gain
-over the market (``rival_family_promotion``), and early stop records
+over the market where a market reference exists, else over the baseline
+model (``rival_family_promotion``), and early stop records
 which models were cut (``rival_family_early_stop``). This reads both (two
 small point reads) and folds the exchanges into one row per model.
 
@@ -81,8 +82,9 @@ class TrialRow:
     days: int
     results: int
     gain: float | None          # result-weighted Brier gain over the market price
-                                # at issuance (over the baseline model for
-                                # evidence written before the Step 4.5 rework)
+                                # at issuance where a market reference exists,
+                                # else over the baseline model (gain_basis
+                                # says which; the two are never blended)
     ahead: int                  # exchanges where it is ahead
     exchanges: int              # exchanges it is scored on
     stopped: int                # exchanges where early stop cut it
@@ -145,13 +147,15 @@ def fold(evidence_rows, stops, *, retired=frozenset()) -> list[TrialRow]:
             families.setdefault(str(family), []).append((str(venue), str(contract), info))
     rows: dict[str, TrialRow] = {}
     for family, scopes in families.items():
-        # Step 4.5: the headline gain is vs the market price at issuance.
-        # Evidence written before the rework has no "market_gain" key at
-        # all; only those scopes fall back to forward_gain (vs the
-        # baseline model), and the row is labeled with that basis — the
-        # two bases are never blended into one number. A post-rework
-        # scope whose market_gain is None has no market reference and
-        # contributes no gain at all.
+        # Headline gain basis (owner-approved Option A, 2026-12-09):
+        # the market price at issuance is preferred wherever a scope
+        # actually has a market gain. Perp trial slots never do — the
+        # writer stores "market_gain": None for them — so a scope with
+        # no market gain falls back to forward_gain (vs the baseline
+        # model) and the row is labeled with that basis. Each scope
+        # contributes to exactly one pool and the row reads the market
+        # pool whenever any scope contributed to it, so the two bases
+        # are never blended into one number.
         market_weighted = market_weight = 0.0
         market_ahead = 0
         base_weighted = base_weight = 0.0
@@ -159,12 +163,11 @@ def fold(evidence_rows, stops, *, retired=frozenset()) -> list[TrialRow]:
         fees_sum = fees_weight = 0.0
         for _venue, _contract, info in scopes:
             n = int(info.get("targets") or 0)
-            if "market_gain" in info:
-                gain = _finite(info.get("market_gain"))
-                if gain is not None and n:
-                    market_weighted += gain * n
-                    market_weight += n
-                    market_ahead += gain > LEVEL_WITHIN
+            gain = _finite(info.get("market_gain"))
+            if gain is not None and n:
+                market_weighted += gain * n
+                market_weight += n
+                market_ahead += gain > LEVEL_WITHIN
             else:
                 gain = _finite(info.get("forward_gain"))
                 if gain is not None and n:
@@ -243,8 +246,8 @@ GROUP_LABELS = {
     "behind": "▼ Behind the market",
     "cut": "✂ Cut for losing",
 }
-# Evidence written before the Step 4.5 rework carries no market gain;
-# rows folded from it are labeled against the baseline model instead, so
+# Rows whose gain rests on scopes with no market reference (perp slots
+# never have one) are labeled against the baseline model instead, so
 # a table never silently mixes the two comparisons.
 BASELINE_GROUP_LABELS = {
     "PASSED": "✅ Passed every test",
@@ -258,7 +261,7 @@ BASELINE_GROUP_LABELS = {
 
 def labels_for(rows: list[TrialRow]) -> dict[str, str]:
     """The group labels matching the rows' gain basis: market wording
-    unless any gain-bearing row still rests on pre-rework evidence."""
+    unless any gain-bearing row rests on the baseline-model basis."""
     if any(r.gain is not None and r.gain_basis == "baseline" for r in rows):
         return BASELINE_GROUP_LABELS
     return GROUP_LABELS
@@ -333,8 +336,8 @@ def proving_table(rows: list[TrialRow]) -> str:
     """The proving tier: each live challenger's prospective record as
     progress toward the qualification floors — graded results out of
     MIN_RESULTS, days out of MIN_DAYS, and the paired edge over the
-    market price at issuance (over the baseline model for evidence
-    written before the Step 4.5 rework, labeled as such). A qualified
+    market price at issuance (over the baseline model where no market
+    reference exists, labeled as such). A qualified
     row is not proving and never appears here; under TOO_FEW results
     the edge reads "few", never a number. Empty when no live challenger
     is left proving."""

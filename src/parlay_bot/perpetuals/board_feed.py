@@ -487,10 +487,14 @@ class _LateWindowFold:
 
     Mirrors late_window_evaluation.collect_observations' per-window
     filter order and exclusion counting over the same window stream
-    the fair-value fold consumes. Retains only small per-window
-    metadata for the Calls feed's graded join, plus full window dicts
-    for the handful of recent unsettled windows an open call can be
-    extracted from.
+    the fair-value fold consumes. The Calls-feed set retains only
+    what live_grading._late_window_recent_calls can read back: full
+    window dicts for the handful of recent unsettled windows an open
+    call can be extracted from, and small per-window metadata for a
+    window whose observation the graded join looks up (a call
+    window, or a later duplicate of one, so the join's last-wins
+    result is unchanged). Every other window is never read by the
+    feed, so it is not retained.
     """
 
     def __init__(self, now: datetime) -> None:
@@ -498,6 +502,7 @@ class _LateWindowFold:
         self.observations: list[dict] = []
         self.exclusions: dict = {}
         self.windows_for_calls: list[dict] = []
+        self._call_keys: set[str] = set()
         self._open_cutoff = now - live_grading.OPEN_CALL_LOOKBACK
         self._offset = timedelta(
             seconds=late_window_evaluation.CHECKPOINT_OFFSET)
@@ -505,14 +510,38 @@ class _LateWindowFold:
     def add(self, window: dict) -> None:
         if window.get("venue") != late_window_evaluation.VENUE:
             return
-        # Calls-feed bookkeeping (metadata for every PM window; the
-        # full dict only where an open call could be extracted).
         opened = window["window_open"]
+        # collect_observations, transcribed filter order.
+        exc = self.exclusions
+        opened_check = opened
+        if opened_check.tzinfo is None:
+            opened_check = opened_check.replace(tzinfo=UTC)
+        obs = None
+        if (opened_check + self._offset
+                < late_window_evaluation.REGISTRATION_EPOCH):
+            exc["pre_epoch"] = exc.get("pre_epoch", 0) + 1
+        elif window.get("settlement") is None:
+            exc["settlement_unavailable"] = (
+                exc.get("settlement_unavailable", 0) + 1)
+        elif window.get("strike") is None:
+            exc["strike_unavailable"] = (
+                exc.get("strike_unavailable", 0) + 1)
+        else:
+            obs = fair_value_evaluation._observe(
+                window, late_window_evaluation.CHECKPOINT_OFFSET,
+                observation_exclusions=_Counter(exc))
+            if obs is not None:
+                self.observations.append(obs)
+        # Calls-feed bookkeeping (see the class docstring: only the
+        # entries the feed's reader can reach are retained).
         if (window.get("settlement") is None
                 and opened >= self._open_cutoff
                 and opened + self._offset <= self._now):
             self.windows_for_calls.append(window)
-        else:
+        elif (obs is not None and obs.get("call_side") is not None) \
+                or window["contract_id"] in self._call_keys:
+            if obs is not None and obs.get("call_side") is not None:
+                self._call_keys.add(window["contract_id"])
             self.windows_for_calls.append({
                 "venue": window["venue"],
                 "contract_id": window["contract_id"],
@@ -524,27 +553,6 @@ class _LateWindowFold:
                 "snapshots": [],
                 "index_ticks": [],
             })
-        # collect_observations, transcribed filter order.
-        exc = self.exclusions
-        opened_check = opened
-        if opened_check.tzinfo is None:
-            opened_check = opened_check.replace(tzinfo=UTC)
-        if (opened_check + self._offset
-                < late_window_evaluation.REGISTRATION_EPOCH):
-            exc["pre_epoch"] = exc.get("pre_epoch", 0) + 1
-            return
-        if window.get("settlement") is None:
-            exc["settlement_unavailable"] = (
-                exc.get("settlement_unavailable", 0) + 1)
-            return
-        if window.get("strike") is None:
-            exc["strike_unavailable"] = exc.get("strike_unavailable", 0) + 1
-            return
-        obs = fair_value_evaluation._observe(
-            window, late_window_evaluation.CHECKPOINT_OFFSET,
-            observation_exclusions=_Counter(exc))
-        if obs is not None:
-            self.observations.append(obs)
 
 
 class _Counter:

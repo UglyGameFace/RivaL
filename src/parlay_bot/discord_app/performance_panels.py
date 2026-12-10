@@ -1,4 +1,4 @@
-"""Compact, market-scoped Performance views with explicit XMarket lifecycle."""
+"""Compact, market-scoped Performance views."""
 from __future__ import annotations
 
 import math
@@ -243,15 +243,7 @@ def build(coin, horizon, reports, *, section, now, venues=()):
                 f"{int(part.get('decided') or 0):,} decided")
         main_text += f"\n{main_after_cost_line(reports)}"
         field("Baseline (unqualified) · last 7 days", main_text, "exchange", "shadow")
-        field("XMarket activity · all timeframes", xmarket_summary(reports.get("xmarket"), horizon=horizon),
-              "xmarket")
         rows = (reports.get("trials") or {}).get("rows", []) if isinstance(reports.get("trials"), dict) else []
-        status = reports.get("xmarket")
-        scope = next((s for s in status.get("scopes", []) if s["horizon_minutes"] == horizon), None) \
-            if isinstance(status, dict) else None
-        if scope and scope["issued_24h"] and not any(r.family == "xmarket_v1" for r in rows):
-            field("XMarket comparison pending", "Forecasts are recorded. The hourly comparison "
-                  "has not supplied a scored XMarket row for this scope yet.", "xmarket", "trials")
         if trials["table"]:
             field(trials["name"], trials["table"] + trials["missing"], "trials")
             if trials.get("proving"):
@@ -272,8 +264,14 @@ def build(coin, horizon, reports, *, section, now, venues=()):
         board = reports.get("trials")
         if isinstance(board, dict) and not board.get("unavailable"):
             live_families = {r.family for r in board.get("rows") or []}
+            # xmarket_v1's stopped record leaves the Models view with
+            # the rest of the XMarket display (owner-approved removal,
+            # 2026-12-09): its trial ended 2026-11-30 and the row read
+            # as a live trial. Display only — the record stays in the
+            # evidence, untouched.
             stopped_rows = [r for r in board.get("all_rows") or []
-                            if r.family not in live_families]
+                            if r.family not in live_families
+                            and r.family != "xmarket_v1"]
             if stopped_rows:
                 from parlay_bot.discord_app import trial_board
 

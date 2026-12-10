@@ -1,8 +1,7 @@
-"""Default mobile overview, scoped tabs and a visible XMarket lifecycle."""
+"""Default mobile overview and scoped tabs."""
 from __future__ import annotations
 
 import time
-from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -35,9 +34,10 @@ def _text(embeds):
     return "\n".join(str(e.to_dict()) for e in embeds)
 
 
-def test_mobile_overview_is_compact_and_xmarket_lives_on_models_only():
-    # Menu untangle Phase 1: the XMarket block has ONE home — the
-    # Models view. The Overview no longer repeats it.
+def test_mobile_overview_is_compact_and_xmarket_lives_nowhere():
+    # The XMarket block's Models home was removed (owner-approved,
+    # 2026-12-09): the lane ended in November and the block read as
+    # live. No Performance section renders it now.
     embeds = _build()
     assert len(embeds) == 1 and len(embeds[0]) < 2200
     text = _text(embeds)
@@ -47,10 +47,7 @@ def test_mobile_overview_is_compact_and_xmarket_lives_on_models_only():
     assert "```" not in text and "Model Lab" not in text
     assert "Getting more accurate?" not in text
     models = _text(_build("models"))
-    assert "5m** — no qualifying fit" in models
-    assert "15m** — shadowing · 26 issued / 12 graded" in models
-    assert "60m** — shadowing · 10 issued / 0 graded" in models
-    assert "Qualified imports are on **15m/60m**" in models
+    assert "XMarket" not in models
     health = _text(_build("health"))
     assert "XMarket" not in health
 
@@ -118,10 +115,13 @@ def test_selector_holds_exactly_five_sections_and_legacy_keys_resolve():
     assert _text(_build("exchanges")) == _text(_build("accuracy"))
 
 
-def test_models_show_a_new_xmarket_before_hourly_comparison_catches_up():
+def test_models_carry_no_xmarket_display():
+    # Owner-approved removal (2026-12-09): the XMarket lane ended in
+    # November and its Models fields read as live ("waiting for first
+    # shadow" weeks after issuance stopped). Display only — the
+    # xmarket report is still read for the Health section.
     text = _text(_build("models", horizon=15))
-    assert "XMarket comparison pending" in text
-    assert "Forecasts are recorded" in text and "26 issued / 12 graded" in text
+    assert "XMarket" not in text
 
 
 def test_a_stale_details_key_lands_on_models_within_limits():
@@ -153,13 +153,12 @@ def test_overview_withholds_accuracy_when_graded_counts_contradict_scored_counts
     assert "Right **" not in text
 
 
-def test_failed_or_stale_xmarket_reads_cannot_turn_into_no_models():
-    # The XMarket block's one home is the Models view, so the failure
-    # and stale states surface there.
+def test_failed_xmarket_reads_cannot_turn_into_no_models():
+    # Models no longer renders XMarket at all, so a failed xmarket
+    # read cannot leak into it or blank the view.
     failed = _text(_build("models", xmarket=RuntimeError("private data must not leak")))
-    assert "lifecycle unavailable" in failed and "private data must not leak" not in failed
-    stale = _text(_build("models", _stale={"xmarket":timedelta(minutes=7)}))
-    assert "OLD COPY" in stale and "not live" in stale
+    assert "XMarket" not in failed and "private data must not leak" not in failed
+    assert "Test models here" in failed
 
 
 @pytest.mark.asyncio

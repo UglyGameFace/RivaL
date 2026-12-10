@@ -16,7 +16,7 @@ def _report():
         "source_sha256": {"home.py": "a" * 64}, "read_only": True,
         "sends_discord_messages": False, "proves_edge": False,
         "panels": {key: {"embeds": 1, "characters": 1700,
-                         "all_timeframes_visible": True, "ledger_counts_match": True}
+                         "xmarket_absent": True}
                    for key in ("models",)},
         "scopes": [{"asset": a, "horizon_minutes": h, "usable_imports": 1,
                     "issued_24h": 26, "settled_24h": 8, "private_document": "never print"}
@@ -38,15 +38,13 @@ def test_console_result_is_allowlisted_and_cannot_claim_a_deployment_from_stale_
                              report["source_sha256"])
 
 
-@pytest.mark.parametrize("problem", ["missing_scope", "no_xmarket", "count_mismatch", "write"])
+@pytest.mark.parametrize("problem", ["missing_scope", "xmarket_present", "write"])
 def test_incomplete_render_or_mutating_probe_cannot_pass(problem):
     report = copy.deepcopy(_report())
     if problem == "missing_scope":
         report["scopes"].pop()
-    elif problem == "no_xmarket":
-        report["panels"]["models"]["all_timeframes_visible"] = False
-    elif problem == "count_mismatch":
-        report["panels"]["models"]["ledger_counts_match"] = False
+    elif problem == "xmarket_present":
+        report["panels"]["models"]["xmarket_absent"] = False
     else:
         report["read_only"] = False
     with pytest.raises(ValueError):
@@ -119,4 +117,4 @@ def test_probe_renders_actual_views_through_read_only_connections(learning_store
     accepted = probe.checked_report(probe.MARKER + json.dumps(report), report["source_sha256"])
     assert len(accepted["scopes"]) == 12
     assert sorted(lifecycle_assets) == ["BTC", "ETH", "SOL", "XRP"]
-    assert all(p["ledger_counts_match"] for p in accepted["panels"].values())
+    assert all(p["xmarket_absent"] for p in accepted["panels"].values())

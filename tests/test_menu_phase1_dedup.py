@@ -2,7 +2,7 @@
 
 Renders every Bot Performance surface from one fixture and proves the
 duplicated blocks of the old menu appear exactly once across all of
-them: the XMarket block (Models), the live trial table + proving tier
+them: the live trial table + proving tier
 (Models), the contest table (Polymarket), the workbench takeaway
 (Models description). Full evidence keeps only what the section views
 do not carry — the stopped trial record and the full workbench detail.
@@ -46,15 +46,32 @@ def _surfaces():
     return out
 
 
-def test_xmarket_block_renders_on_models_only():
+def test_xmarket_block_renders_nowhere():
+    # Owner-approved removal (2026-12-09): the XMarket display left
+    # every Performance surface; the lane ended in November.
     surfaces = _surfaces()
     for section, text in surfaces.items():
-        if section == "models":
-            assert "Qualified imports are on **15m/60m**" in text
-        else:
-            assert "Qualified imports are on" not in text, section
-            assert "XMarket activity" not in text, section
-            assert "XMarket lifecycle" not in text, section
+        assert "Qualified imports are on" not in text, section
+        assert "XMarket activity" not in text, section
+        assert "XMarket lifecycle" not in text, section
+
+
+def test_stopped_record_omits_the_xmarket_row():
+    # The xmarket_v1 stopped row leaves Models with the rest of the
+    # XMarket display; other stopped rows stay listed.
+    reports = _fixture()
+    dead = TrialRow(name="XMarket", days=10, results=522, gain=-.002,
+                    ahead=0, exchanges=1, stopped=0, passed=False,
+                    after_fees_bps=None, family="xmarket_v1",
+                    calls=0, right=0)
+    trials = dict(reports["trials"])
+    trials["all_rows"] = [*trials["all_rows"], dead]
+    reports["trials"] = trials
+    embeds = build("BTC", 5, reports, section="models", now=NOW,
+                   venues=("hyperliquid",))
+    text = "\n".join(str(e.to_dict()) for e in embeds)
+    assert "Stopped trial record" in text and "Stopped one" in text
+    assert "XMarket" not in text
 
 
 def test_trial_table_and_proving_render_on_models_only():

@@ -1544,13 +1544,13 @@ def _trials_sections(reports: dict, *, full: bool = False) -> dict:
                   "Edge vs market (error pts) = less error than the market price "
                   "at issuance")
     # Right % is counted on the judged exchanges only (the same scope
-    # as Day/Res/Edge): a model whose recent calls settled on other
+    # as Day/Res/Edge): a model whose recent calls were graded on other
     # exchanges shows "—" there despite a long result record, and the
     # note says so instead of leaving the dash unexplained (M6).
     right_note = ""
     if any(r.results >= trial_board.TOO_FEW and not r.calls for r in rows):
-        right_note = ("\n-# Right % counts calls settled on the judged exchanges "
-                      "above; a model whose calls settled on other exchanges "
+        right_note = ("\n-# Right % counts calls graded on the judged exchanges "
+                      "above; a model whose calls were graded on other exchanges "
                       "shows — for Right %.")
     how_to_read = (f"-# Scored on {where} (the hourly check rotates exchanges). Day = days of "
                    f"results, Res = graded results, Right = its up/down calls that came true "

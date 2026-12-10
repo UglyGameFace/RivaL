@@ -1,7 +1,7 @@
 """M6 labelling: when a trial row has a long result record but no calls
-on the judged exchanges, its Right % renders "—" — the Models view's
-Comparison scope note must say why, instead of leaving the dash to
-read as missing data. The note appears only when such a row exists."""
+graded on the judged exchanges, its Right % renders "—" — the Models
+view's Comparison scope note must say why, instead of leaving the dash
+to read as missing data. The note appears only when such a row exists."""
 from __future__ import annotations
 
 from parlay_bot.discord_app.home import _trials_sections

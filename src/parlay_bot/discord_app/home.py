@@ -1048,6 +1048,12 @@ def workbench_text(record: object, *, full: bool = False) -> str:
         f"{killed} killed · {pending} not measurable yet · "
         f"{blocked} data-blocked."
     )
+    # The standings are a snapshot: their newest grade date rides on
+    # the summary so a weeks-old record never reads as current (M5).
+    stamps = [str(c.get("evaluated_at"))[:10] for c in candidates
+              if c.get("evaluated_at")]
+    if stamps:
+        summary += f" Latest graded {max(stamps)}."
     if full:
         def _names(verdict: str | None = None,
                    status: str | None = None) -> list[str]:
@@ -1078,6 +1084,33 @@ def workbench_text(record: object, *, full: bool = False) -> str:
         # which lists every candidate without a length limit.
         limbo = [c for c in candidates
                  if c.get("status") in ("NOT_MEASURABLE", "DATA-BLOCKED")]
+        # The killed record is built before the limbo lines so the
+        # limbo budget below can reserve room for it: appended last
+        # with no reservation, the tail trim silently dropped every
+        # killed candidate whenever the blocked pile was long (M5).
+        killed_line = None
+        if killed:
+            killed_line = "Killed: " + "; ".join(_names(verdict="KILL")) + "."
+            if len(killed_line) > 600:
+                # At scale the per-name line crowds out everything
+                # else: fall back to a dated count that fits, pointing
+                # at the full record.
+                killed_stamps = [str(c.get("evaluated_at"))[:10]
+                                 for c in candidates
+                                 if c.get("verdict") == "KILL"
+                                 and c.get("evaluated_at")]
+                latest = f" · latest graded {max(killed_stamps)}" \
+                    if killed_stamps else ""
+                killed_line = (
+                    f"Killed: {killed} candidates{latest} — every killed "
+                    "candidate, with its full record, is on the evidence "
+                    "board's Grading page.")
+
+        def _pointer(unshown: int) -> str:
+            return (f"+{unshown} more blocked — every candidate "
+                    "with its blocker and progress is on the evidence "
+                    "board's Grading page.")
+
         shown = 0
         for cand in limbo:
             line = (f"• {cand.get('display') or cand.get('candidate_id')}"
@@ -1089,17 +1122,20 @@ def workbench_text(record: object, *, full: bool = False) -> str:
             stats = _candidate_stats(cand, compact=True)
             if stats:
                 line += f" ({stats})"
-            if len("\n".join(parts + [line])) > 1000 and shown:
+            total = len("\n".join(parts + [line]))
+            if killed_line:
+                total += len(killed_line) + 1
+            unshown = len(limbo) - shown - 1
+            if unshown > 0:
+                total += len(_pointer(unshown)) + 1
+            if total > 1024 and shown:
                 break
             parts.append(line)
             shown += 1
         if shown < len(limbo):
-            parts.append(
-                f"+{len(limbo) - shown} more blocked — every candidate "
-                "with its blocker and progress is on the evidence "
-                "board's Grading page.")
-        if killed:
-            parts.append("Killed: " + "; ".join(_names(verdict="KILL")) + ".")
+            parts.append(_pointer(len(limbo) - shown))
+        if killed_line:
+            parts.append(killed_line)
         # Fit the field by dropping whole lines from the tail, never
         # by cutting a line (and its blocker) mid-sentence.
         while len(parts) > 1 and len("\n".join(parts)) > 1024:
@@ -1122,6 +1158,11 @@ def workbench_text(record: object, *, full: bool = False) -> str:
             short = _blocker_short(cand)
             if short:
                 line += f" — {short}"
+        # Every standings row carries its grade date (M5): a row from
+        # weeks ago must not read as current.
+        stats = _candidate_stats(cand, compact=True)
+        if stats:
+            line += f" ({stats})"
         lines.append(line)
     if len(active) > 6:
         lines.append(f"+{len(active) - 6} more — the full workbench is on the Models view.")

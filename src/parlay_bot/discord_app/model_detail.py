@@ -344,17 +344,19 @@ def model_report(store, asset: str, name: str, now: datetime | None = None) -> d
         fees: dict[str, list[float]] = {}
         best_scope = None
         for venue, contract, quote, _family, info, selected in scopes:
-            # Step 4.5: headline gain is vs the market price at issuance;
-            # pre-rework evidence (no "market_gain" key) falls back to
-            # forward_gain vs the baseline model, labeled by basis and
-            # never blended with the market aggregate.
-            if "market_gain" in info:
-                gain, n = _finite(info.get("market_gain")), int(info["targets"])
-                if gain is not None and n:
-                    weighted += gain * n
-                    weight += n
+            # Headline gain basis (owner-approved Option A, 2026-12-09):
+            # vs the market price at issuance where the scope has a
+            # market gain; perp scopes never do (market_gain is None),
+            # so they fall back to forward_gain vs the baseline model,
+            # labeled by basis and never blended with the market
+            # aggregate.
+            n = int(info["targets"])
+            gain = _finite(info.get("market_gain"))
+            if gain is not None and n:
+                weighted += gain * n
+                weight += n
             else:
-                gain, n = _finite(info.get("forward_gain")), int(info["targets"])
+                gain = _finite(info.get("forward_gain"))
                 if gain is not None and n:
                     base_weighted += gain * n
                     base_weight += n
@@ -494,9 +496,9 @@ def _timeframes(report: dict) -> str:
     return ("```\n" + "\n".join(lines) + "\n```\n"
             f"-# Right = its calls that came true, Base = the baseline model on the same "
             f"candles (last {report['ledger_days']} days, all exchanges summed). "
-            "Res/Day = the best single exchange's trial record. Edge vs market "
+            "Res/Day = the best single exchange's trial record. Edge "
             "(Brier pts) = less error than the market price at issuance "
-            "(than the baseline model on evidence from before the rework). "
+            "(than the baseline model where no market reference exists). "
             "? = couldn't read right now, try Refresh.")
 
 

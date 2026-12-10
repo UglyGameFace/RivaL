@@ -395,7 +395,7 @@ def test_bot_performance_names_the_best_model_per_timeframe_and_the_lab(monkeypa
     lines = text.splitlines()
     assert lines[0] == "**5m** · **Trend learn** +7.1 edge · 140 results over 3 days, not proven yet"
     # Step 4.5: the comparison headline is the market, not the main model.
-    assert lines[1] == "**15m** · no test model is ahead of the market yet"
+    assert lines[1] == "**15m** · no test model is ahead yet"
     assert lines[2] == "**60m** · couldn't load right now"
     assert lines[3].startswith("🧬 Model Lab: 9 designs testing, 3 closed so far")
     assert "Leading so far (all coins): **Design unavailable** on 5-min (early" in lines[3]

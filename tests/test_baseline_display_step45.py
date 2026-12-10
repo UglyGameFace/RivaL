@@ -1,12 +1,15 @@
-"""Step 4.5 display proving tests (D1–D11 + board D10).
+"""Step 4.5 display proving tests (D1–D11 + board D10), as amended by
+the owner-approved Option A display basis (2026-12-09).
 
 - No user-facing headline says "Edge vs main" anywhere in discord_app.
 - "main model" survives only in the explicit allow-list: the Q&A
   synonym map's input phrase, and model_detail's module docstring /
   historical design descriptions (design history, not headlines).
-- trial_board folds market_gain as the headline, falls back to
-  forward_gain only for pre-rework evidence, labels the basis, and
-  never blends the two.
+- trial_board folds market_gain as the headline wherever a scope has
+  a real market gain; a scope with no market gain (perp slots never
+  have one) falls back to forward_gain vs the baseline model, the
+  row is labeled with that basis, and the two bases are never
+  blended. Display basis only — promotion gates are untouched.
 - The board receipt publishes baseline_comparator as the same object
   as the deprecated incumbent alias.
 """
@@ -57,7 +60,7 @@ def test_fold_prefers_market_gain_and_labels_basis():
     assert "Ahead of the market" in text
 
 
-def test_fold_falls_back_for_pre_rework_evidence_only():
+def test_fold_falls_back_when_scope_has_no_market_gain():
     info = {"targets": 200, "days": 21, "forward_gain": 0.02,
             "qualified": False,
             "cost_proof": {"severe": {"paired_gain_bps": 10.0, "windows": 100}}}
@@ -67,11 +70,21 @@ def test_fold_falls_back_for_pre_rework_evidence_only():
     assert row.gain_basis == "baseline"
     text = trial_board.table(rows)
     assert "Ahead of the baseline model" in text
-    # A post-rework scope with no market reference contributes NO gain
-    # (never a silent forward_gain substitution).
+    # Owner-approved Option A (2026-12-09): a post-rework perp scope
+    # stores market_gain=None because it has no market reference; it
+    # falls back to forward_gain, labeled with the baseline basis.
     info2 = dict(info, market_gain=None)
     rows2 = trial_board.fold([("okx", "BTC", {"flow_v3": info2})], [])
-    assert rows2[0].gain is None
+    assert rows2[0].gain == 0.02
+    assert rows2[0].gain_basis == "baseline"
+    assert rows2[0].status == "ahead"
+    # Two no-market scopes fold into one result-weighted baseline gain.
+    info3 = dict(info, targets=100, forward_gain=-0.01, market_gain=None)
+    rows3 = trial_board.fold(
+        [("okx", "BTC", {"flow_v3": info2}),
+         ("bitget", "BTC", {"flow_v3": info3})], [])
+    assert rows3[0].gain_basis == "baseline"
+    assert abs(rows3[0].gain - (0.02 * 200 - 0.01 * 100) / 300) < 1e-12
 
 
 def test_fold_never_blends_bases_across_scopes():
@@ -85,6 +98,14 @@ def test_fold_never_blends_bases_across_scopes():
     row = rows[0]
     assert row.gain_basis == "market"
     assert row.gain == 0.03  # the market aggregate only; 0.09 never enters
+    # Same rule when the no-market scope is post-rework (key present,
+    # value None): its forward_gain still never enters a market row.
+    perp = dict(legacy, market_gain=None)
+    rows2 = trial_board.fold(
+        [("okx", "BTC", {"flow_v3": market}),
+         ("bitget", "BTC", {"flow_v3": perp})], [])
+    assert rows2[0].gain_basis == "market"
+    assert rows2[0].gain == 0.03
 
 
 def test_leader_line_market_wording():

@@ -206,7 +206,12 @@ def build(coin, horizon, reports, *, section, now, venues=()):
             rows = board.get("rows") or []
             ahead = sum(r.status in ("ahead", "PASSED") for r in rows)
             passed = sum(r.passed for r in rows)
-            text = (f"{len(rows)} test models scored · {ahead} ahead of the market · {passed} passed.\n"
+            # The comparison the rows' edges actually rest on: market
+            # wording only when a gain-bearing row uses the market basis.
+            basis = ("the baseline model" if any(
+                r.gain is not None and r.gain_basis == "baseline" for r in rows)
+                else "the market")
+            text = (f"{len(rows)} test models scored · {ahead} ahead of {basis} · {passed} passed.\n"
                     "Open Models for the comparisons and import status.")
             hidden = int(board.get("cut_here") or 0) + int(board.get("stopped_here") or 0)
             if hidden:

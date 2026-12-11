@@ -59,6 +59,45 @@ _statement_timeout_ms: contextvars.ContextVar[int | None] = contextvars.ContextV
     "rival_statement_timeout_ms", default=None,
 )
 
+# Parallel-query opt-out, for the one measured case where a parallel plan
+# is itself the fault: the Polymarket odds-lag learner's batch read. The
+# shared database runs with dynamic_shared_memory_type=posix, so every
+# parallel worker's dynamic shared-memory segment lives in /dev/shm on the
+# database host, and the learner's recurring parallel plans were exhausting
+# it — the DiskFull (SQLSTATE 53100) saturation episodes recorded against
+# owner polymarket_lag.learn (diagnosis 2026-12-05; ~40 episodes Dec 9-11).
+# A checkout made while this scope is active runs
+# ``SET LOCAL max_parallel_workers_per_gather = 0`` (see
+# PostgresDatabase.connect), so the borrower's transaction can plan no
+# Gather node and allocates no DSM segment. SET LOCAL dies with the
+# transaction at checkin, exactly like the statement timeout, so the
+# setting can never leak to the pool's next borrower. Nothing else opts
+# in: every other path keeps the planner's default parallelism.
+_parallel_disabled: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "rival_parallel_disabled", default=False,
+)
+
+
+def current_parallel_disabled() -> bool:
+    """True while the calling context has opted out of parallel queries."""
+    return _parallel_disabled.get()
+
+
+@contextmanager
+def no_parallel_queries() -> Iterator[None]:
+    """Forbid parallel query plans for the enclosed block's checkouts.
+
+    Scoped to one block, like ``statement_timeout``: it follows the
+    calling thread (and ``asyncio.to_thread`` calls it makes) for the
+    block only, then restores the previous value. Only the odds-lag
+    learner's learn/forecast path uses this — see polymarket_lag.
+    """
+    token = _parallel_disabled.set(True)
+    try:
+        yield
+    finally:
+        _parallel_disabled.reset(token)
+
 
 def mark_interactive(timeout_ms: int = INTERACTIVE_STATEMENT_TIMEOUT_MS) -> None:
     """Limit queries for the rest of the current task (and threads it starts)."""

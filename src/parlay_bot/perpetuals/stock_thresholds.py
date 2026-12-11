@@ -309,14 +309,6 @@ def latest_series_day_before(events: list, day: date) -> date | None:
     return max(days) if days else None
 
 
-def previous_trading_day(day: date) -> date:
-    """The most recent trading day strictly before ``day``."""
-    probe = day - timedelta(days=1)
-    while not is_trading_day(probe):
-        probe -= timedelta(days=1)
-    return probe
-
-
 def settlement_pin(venue: str, underlying: str, family: str) -> str:
     """The per-market settlement pin stored once at discovery."""
     if venue == "kalshi":
@@ -1157,10 +1149,13 @@ CREATE INDEX IF NOT EXISTS idx_stock_book_snapshots_at
         the surviving path still collects). Neither found it while a
         path was degraded: the path-down WARNING already logged covers
         it; absence is unproven. Neither found it with both paths
-        healthy, and the series published on the previous trading day:
-        an ERROR -- a daily market vanished, the 2026-12-11 shape.
-        Neither found it and the series did not publish on the previous
-        trading day either: a family that is not daily-active; quiet.
+        healthy, and the series published at least once inside the
+        lookback window: an ERROR -- a daily market vanished, the
+        2026-12-11 shape. The window condition (not "published
+        yesterday") is deliberate: a venue outage that continues past
+        one day must keep alarming every morning, not go quiet after
+        the first miss. Neither found it and the series has not
+        published at all in the window: not a going concern; quiet.
         """
         if via_slug and via_series:
             return
@@ -1174,12 +1169,12 @@ CREATE INDEX IF NOT EXISTS idx_stock_book_snapshots_at
         if degraded:
             return
         prior = latest_series_day_before(series_events, day)
-        if prior is not None and prior == previous_trading_day(day):
+        if prior is not None:
             _LOG.error(
                 "ALERT stock polymarket discovery missing family=%s "
-                "underlying=%s day=%s: series published on %s (the "
-                "previous trading day) but neither the slug path nor "
-                "the series listing has an event for today",
+                "underlying=%s day=%s: series last published on %s "
+                "but neither the slug path nor the series listing "
+                "has an event for today",
                 family, underlying, day, prior)
 
     async def _clob_book(self, client: httpx.AsyncClient,

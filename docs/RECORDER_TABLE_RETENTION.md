@@ -94,6 +94,61 @@ there would shift gate inputs. `SCORE_THRESHOLD` is unchanged.
   deletion; acting on this clock ships as its own verified change,
   exactly like the clocks above.
 
+## Shared book recording restored (2026-12-11) — growth registration
+
+The convergence book collector was switched off on 2026-12-10 when
+the convergence test closed. That stop also froze every other test
+that reads `rival_convergence_book_snapshots` — the late-window
+grader, the refined-core grader, and the fair-value Polymarket arm
+all take their window universe from that table alone (board_feed's
+streamed loader; fair_value_evaluation.load_windows) — leaving
+late-window accrual stuck at 723 calls / 14 of 21 days with its
+verdict read due. On 2026-12-11 the recording was restored
+(recording only; the convergence evaluator, its jobs, and its
+closed registration were not restarted).
+
+- **Footprint of the resumed growth:** the collector's historical
+  rate was ~20,000 rows/day (~298 MB over its first 21.6 days,
+  ~14 MB/day). The first production week after restoration is to be
+  measured and the figure appended here.
+- **Disposal clock (resumed rows only):** rows recorded from the
+  2026-12-11 restoration forward are deletable wholesale only after
+  the late-window, refined-core, AND fair-value Polymarket verdicts
+  are all final — the same events as clock 1 above — by their own
+  verified change; never thinning, never pre-verdict deletion. The
+  PRE-STOP stock's disposal is unchanged by this registration: it
+  remains the owner's open decision, exactly as it stood.
+
+## Tail book table (added 2026-12-11)
+
+**`rival_late_window_book_tail`** — footprint and disposal
+declaration, per correction 5's structural rule. Built for the
+execution simulator's post-decision evidence: the convergence
+collector's snapshots stop at a median of +805s into the 900s window
+(the shared reader's 90-seconds-left admission gate drops the
+contract at +810s), so the simulator's latency (5s/30s) and
+sell-early wallets had zero fill evidence in 111 of 111 recorded
+core-call windows. This table records the same Polymarket 15-minute
+Up books from +600s through window close, with the convergence
+collector's fail-closed validation. It is a separate table on
+purpose: the frozen fair-value / late-window graders select their
+decision snapshot from `rival_convergence_book_snapshots` (closest
+to +840s within ±45s), and tail rows there would move that
+selection mid-accrual. No grader reads this table; the execution
+simulator's CLI is its only reader.
+
+- **Footprint:** estimated at build time at ~3,840 rows/day
+  (4 assets × 96 windows/day × ~10 snapshots from +600s at a 30s
+  cadence), roughly 1 MB/day. The first production week is to be
+  measured and the figure appended here.
+- **Disposal clock:** wholesale deletion only after BOTH the
+  late-window verdict AND the late-window refined-core verdict are
+  final (the same events as clock 1 above; deadlines 2027-01-31 and
+  2027-03-09) — never thinning, never pre-verdict deletion. This
+  table is deliberately NOT in `retention.py`'s aged deletion rules;
+  acting on this clock ships as its own verified change, exactly
+  like the clocks above.
+
 ## What this policy is not
 
 - It is not a retention rule in `retention.py`, and no code deletes

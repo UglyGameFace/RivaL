@@ -58,21 +58,21 @@ def render_report(report: dict) -> str:
     lines = [
         "# Execution simulator — late-window refined core",
         "",
-        "**One brain, many wallets.** The brain is the late-window "
+        ("**One brain, many wallets.** The brain is the late-window "
         "refined core's recorded call stream; every wallet below "
         "consumes the identical calls and differs only in execution "
         "(stake %, latency, exit style, slippage stress). Each wallet "
         "is its own paper account — own $50.00 start (configurable), "
         "own ledger, own ruin state — and results are never pooled "
-        "across wallets.",
+        "across wallets."),
         "",
-        "These are simulated replays of recorded calls. Not live "
+        ("These are simulated replays of recorded calls. Not live "
         "trading, no orders were placed, no balances were touched, "
         "and nothing here is a qualification verdict on the frozen "
         "test. Fill prices are the recorded executable averages "
         "(themselves depth-walked over a 10-share clip); no level "
         "depth is stored, so runs are labelled TOP-OF-BOOK-ONLY and "
-        "fills larger than 10 shares extrapolate that average.",
+        "fills larger than 10 shares extrapolate that average."),
         "",
     ]
     for set_key in ("post", "pre"):
@@ -82,13 +82,13 @@ def render_report(report: dict) -> str:
         lines += [
             f"## Call set: {SET_LABELS[set_key]}",
             "",
-            f"{block['calls']} core calls over {block['distinct_days']} "
-            f"distinct days ({block['first_day']} to {block['last_day']}).",
+            (f"{block['calls']} core calls over {block['distinct_days']} "
+            f"distinct days ({block['first_day']} to {block['last_day']})."),
             "",
             "### Wallet league table",
             "",
-            "| Wallet | Stake | Latency | Exit | Final | Net | $/day | "
-            "Win rate | Trades | Max DD | Fees | Slippage | State |",
+            ("| Wallet | Stake | Latency | Exit | Final | Net | $/day | "
+            "Win rate | Trades | Max DD | Fees | Slippage | State |"),
             "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
         ]
         for name, w in block["wallets"].items():
@@ -107,11 +107,11 @@ def render_report(report: dict) -> str:
                 f"{_money(w['total_slippage_usd'])} | {state} |")
         lines += [
             "",
-            "### Flat-stake table (secondary; equity starts at $0, "
-            "hold to settlement)",
+            ("### Flat-stake table (secondary; equity starts at $0, "
+            "hold to settlement)"),
             "",
-            "| Stake | Latency | Net profit | $/day | Trades | "
-            "Win rate | Max DD | Fees | Slippage |",
+            ("| Stake | Latency | Net profit | $/day | Trades | "
+            "Win rate | Max DD | Fees | Slippage |"),
             "|---|---|---|---|---|---|---|---|---|",
         ]
         for cell in block["flat_stakes"]:

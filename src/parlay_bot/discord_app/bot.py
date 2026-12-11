@@ -3460,25 +3460,27 @@ class RivalDiscordClient(discord.Client):
                 self._book_tail_pm_windows.pop(slug, None)
                 continue
             if closes <= clock:
-                # Past close only the reference resolution remains: the
-                # closed contract's book is frozen and its snapshots
-                # would fail freshness (and the recorder rejects any
-                # source time after close regardless).
-                if not tail.due(f"reference:{slug}", clock,
-                                cooldown_seconds=cooldown):
+                # Past close the reference resolution runs; book
+                # fetches continue for 30 more seconds below, because
+                # a book fetched just after close can still carry a
+                # source time inside the window (the recorder rejects
+                # any source time after close regardless).
+                if tail.due(f"reference:{slug}", clock,
+                            cooldown_seconds=cooldown):
+                    try:
+                        resolved = await _resolve_closed_pm_reference(
+                            references, self.auto_hunt.polymarket, tracked,
+                            now=clock)
+                    except Exception as exc:  # noqa: BLE001 - isolate each contract
+                        _LOG.info(
+                            "Book tail: PM reference unavailable slug=%s error=%s",
+                            slug, type(exc).__name__)
+                        resolved = False
+                    if resolved:
+                        self._book_tail_pm_windows.pop(slug, None)
+                        continue
+                if clock - closes > timedelta(seconds=30):
                     continue
-                try:
-                    resolved = await _resolve_closed_pm_reference(
-                        references, self.auto_hunt.polymarket, tracked,
-                        now=clock)
-                except Exception as exc:  # noqa: BLE001 - isolate each contract
-                    _LOG.info(
-                        "Book tail: PM reference unavailable slug=%s error=%s",
-                        slug, type(exc).__name__)
-                    resolved = False
-                if resolved:
-                    self._book_tail_pm_windows.pop(slug, None)
-                continue
             if not tail.due(slug, clock, cooldown_seconds=cooldown):
                 continue
             try:

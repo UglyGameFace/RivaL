@@ -174,6 +174,12 @@ def main(argv: list[str] | None = None) -> int:
         else:
             store = SQLiteHotStore(settings.rival_db_path)
         windows = load_windows(store)
+        # Tail book recording (2026-12-11) lives in its own table so
+        # the frozen graders' checkpoint selection is untouched; this
+        # analysis CLI is its only reader and unions it in here.
+        from parlay_bot.perpetuals.book_tail import attach_tail_windows
+
+        tail_stats = attach_tail_windows(store, windows)
         sets = {}
         for mode in ("post", "pre"):
             calls, exclusions = build_sim_calls(
@@ -190,6 +196,7 @@ def main(argv: list[str] | None = None) -> int:
         "brain": "late-window-refined-core",
         "wallet_start_balance": args.start_balance,
         "build_exclusions": build_exclusions,
+        "tail_attach": tail_stats if args.input_json is None else None,
         "recording_gaps": (
             "Stored snapshots carry executable bid/ask averages "
             "walked over a fixed 10-share clip; no level-by-level "

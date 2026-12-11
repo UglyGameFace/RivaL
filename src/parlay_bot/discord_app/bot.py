@@ -336,6 +336,9 @@ class RivalDiscordClient(discord.Client):
         # contract, kept past its close so the loop can resolve the
         # price-to-beat Gamma publishes only after the window ends.
         self._convergence_pm_windows: dict[str, object] = {}
+        # Book-tail collector: the same tracking, for snapshots from
+        # +600s through each 15m window's close (see _book_tail_loop).
+        self._book_tail_pm_windows: dict[str, object] = {}
         self.liquidity_last_bucket: str | None = None
         self.tree = app_commands.CommandTree(self)
         self.tree.on_error = self._on_app_command_error
@@ -881,6 +884,7 @@ class RivalDiscordClient(discord.Client):
         self.polymarket_board.formula = self.formula_test
         self._formula_task: asyncio.Task[None] | None = None
         self._convergence_task: asyncio.Task[None] | None = None
+        self._book_tail_task: asyncio.Task[None] | None = None
 
         self._register_commands()
 
@@ -1214,6 +1218,7 @@ class RivalDiscordClient(discord.Client):
                 ("Polymarket oracle", self._polybolt_task),
                 ("Kalshi learning", self._kalshi_research_task),
                 ("Convergence quotes", self._convergence_task),
+                ("Book tail", self._book_tail_task),
                 ("Settlement index recorder", self._settlement_index_task),
                 ("Kalshi BRTI index", self._kalshi_brti_task),
                 ("N1 forward collection", self._n1_collection_task),
@@ -1871,6 +1876,10 @@ class RivalDiscordClient(discord.Client):
         if self.settings.rival_convergence_quotes_enabled and self._convergence_task is None:
             self._convergence_task = self._spawn_worker(
                 self._convergence_quote_loop(), name="rival-convergence-quote-collection",
+            )
+        if self.settings.rival_book_tail_enabled and self._book_tail_task is None:
+            self._book_tail_task = self._spawn_worker(
+                self._book_tail_loop(), name="rival-book-tail-collection",
             )
         if self.settings.rival_polybolt_recorder_enabled and self._settlement_index_task is None:
             self._settlement_index_task = self._spawn_worker(
@@ -3386,6 +3395,110 @@ class RivalDiscordClient(discord.Client):
                 except Exception as exc:  # noqa: BLE001 - isolate each contract
                     _LOG.info("Convergence quotes: Kalshi book unavailable ticker=%s error=%s",
                               ticker, type(exc).__name__)
+
+    async def _book_tail_loop(self) -> None:
+        """Tail book snapshots for Polymarket 15m windows, through close.
+
+        The shared reader's admission gate drops a contract 90 seconds
+        before close (an alert-path protection), so the convergence
+        collector's snapshots end near +805s and the execution
+        simulator has no post-decision evidence. This loop tracks the
+        same open 15m contracts and, from +600s on, fetches the Up book
+        directly from the CLOB with the convergence loop's own identity
+        validation, storing into rival_late_window_book_tail -- a table
+        no grader reads, so the frozen tests' checkpoint selection is
+        untouched. Collection only; a failure here can never touch the
+        bot's other work.
+        """
+        await self.wait_until_ready()
+        from parlay_bot.perpetuals.book_tail import (
+            TAIL_START_OFFSET_SECONDS,
+            BookTailQuotes,
+        )
+        from parlay_bot.perpetuals.convergence_quotes import ConvergenceQuotes
+
+        tail = BookTailQuotes(self.store)
+        await asyncio.to_thread(tail.initialize)
+        references = ConvergenceQuotes(self.store)
+        while not self.is_closed():
+            started = time.monotonic()
+            try:
+                await self._capture_book_tail(
+                    tail, references,
+                    tail_start_seconds=TAIL_START_OFFSET_SECONDS)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - research collection only
+                _LOG.exception("RivaL book tail cycle failed")
+            await asyncio.sleep(max(
+                1, self.settings.rival_book_tail_seconds
+                - (time.monotonic() - started)))
+
+    async def _capture_book_tail(self, tail, references, *,
+                                 tail_start_seconds: int) -> None:
+        from parlay_bot.discord_app.polymarket_watch import CLOB as _CLOB
+
+        cooldown = self.settings.rival_book_tail_seconds
+        clock = datetime.now(UTC)
+        try:
+            notices = await asyncio.wait_for(
+                self.auto_hunt.polymarket.active(), timeout=16)
+        except Exception as exc:  # noqa: BLE001 - isolate the PM source
+            _LOG.info("Book tail: PM listing unavailable error=%s",
+                      type(exc).__name__)
+            notices = []
+        for notice in notices:
+            if notice.horizon == 15:
+                self._book_tail_pm_windows[notice.slug] = notice
+        http = self.auto_hunt.polymarket._http()
+        for slug, tracked in list(self._book_tail_pm_windows.items()):
+            opened = tracked.issued
+            closes = tracked.expires
+            if clock < opened + timedelta(seconds=tail_start_seconds):
+                continue
+            if clock - closes > timedelta(minutes=10):
+                self._book_tail_pm_windows.pop(slug, None)
+                continue
+            if closes <= clock:
+                # Past close only the reference resolution remains: the
+                # closed contract's book is frozen and its snapshots
+                # would fail freshness (and the recorder rejects any
+                # source time after close regardless).
+                if not tail.due(f"reference:{slug}", clock,
+                                cooldown_seconds=cooldown):
+                    continue
+                try:
+                    resolved = await _resolve_closed_pm_reference(
+                        references, self.auto_hunt.polymarket, tracked,
+                        now=clock)
+                except Exception as exc:  # noqa: BLE001 - isolate each contract
+                    _LOG.info(
+                        "Book tail: PM reference unavailable slug=%s error=%s",
+                        slug, type(exc).__name__)
+                    resolved = False
+                if resolved:
+                    self._book_tail_pm_windows.pop(slug, None)
+                continue
+            if not tail.due(slug, clock, cooldown_seconds=cooldown):
+                continue
+            try:
+                res = await http.get(f"{_CLOB}/book",
+                                     params={"token_id": tracked.up_token_id})
+                res.raise_for_status()
+                book = res.json()
+                if (not isinstance(book, dict)
+                        or book.get("asset_id") != tracked.up_token_id
+                        or book.get("market") != tracked.condition_id):
+                    continue
+                await asyncio.to_thread(
+                    tail.record_polymarket,
+                    asset=tracked.asset, slug=slug,
+                    window_open=opened, window_close=closes,
+                    fee_rate=tracked.fee_rate, book=book,
+                    received_at=datetime.now(UTC))
+            except Exception as exc:  # noqa: BLE001 - isolate each contract
+                _LOG.info("Book tail: PM book unavailable asset=%s error=%s",
+                          tracked.asset, type(exc).__name__)
 
     async def _poly_research_loop(self) -> None:
         """Study genuine listed contracts silently, without consuming AI quota.

@@ -73,6 +73,13 @@ class Settings(BaseSettings):
     # PM-lag convergence re-measurement. Collection only; no model input.
     rival_convergence_quotes_enabled: bool = Field(default=True)
     rival_convergence_quotes_seconds: int = Field(default=30, ge=20, le=120)
+    # Tail book recording for Polymarket 15m windows (+600s through
+    # close) into rival_late_window_book_tail, for the execution
+    # simulator's post-decision evidence. Off by default: the loop is
+    # enabled only by the stored env of the deploy that proved it live
+    # (2026-12-11). Collection only; no grader reads the table.
+    rival_book_tail_enabled: bool = Field(default=False)
+    rival_book_tail_seconds: int = Field(default=30, ge=20, le=120)
     # Settlement-index recording for the fair-value pre-test (design
     # 2026-11-19): persist the settlement series themselves -- the
     # Chainlink TWAP ticks the PolyBolt client already receives, and

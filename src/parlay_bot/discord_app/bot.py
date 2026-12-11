@@ -786,6 +786,16 @@ class RivalDiscordClient(discord.Client):
         # windows into its own tables and updates itself from the
         # baseline's venue grades. No live behavior or gate effect.
         self.stock_learner = StockLearner(self.store)
+        # Call-source switch machinery (2026-12-10): per-scope
+        # source resolution + automatic fallback for a future
+        # learner promotion. Disarmed unless the
+        # rival_stock_call_source setting names a learner scope;
+        # with the default empty setting it is never consulted by
+        # the loop and touches nothing.
+        from parlay_bot.perpetuals.stock_source import StockCallSource
+
+        self.stock_source = StockCallSource(
+            self.store, self.settings.rival_stock_call_source)
         self._stock_collection_task: asyncio.Task[None] | None = None
         # Polymarket US Up/Down lane, slice 1 (2026-12-01): shadow
         # collection only -- crypto/oil/gas Up/Down markets and
@@ -2915,6 +2925,25 @@ class RivalDiscordClient(discord.Client):
                             _LOG.info(
                                 "RivaL stock learner update receipt=%s",
                                 lreceipt)
+                # Call-source fallback watch: only entered when a
+                # scope is armed to the learner (the setting is
+                # non-empty). With the default empty setting this
+                # block never runs and the switch stays disarmed.
+                if self.settings.rival_stock_call_source:
+                    try:
+                        flipped = await asyncio.to_thread(
+                            self.stock_source.evaluate_fallback, now=now)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001 - switch guard
+                        _LOG.exception(
+                            "RivaL stock call-source fallback check"
+                            " failed")
+                    else:
+                        if flipped:
+                            _LOG.error(
+                                "RivaL stock call source flipped back"
+                                " to baseline: %s", flipped)
                 await asyncio.sleep(
                     self.settings.rival_stock_collection_seconds)
 

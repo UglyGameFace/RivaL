@@ -182,6 +182,18 @@ class Settings(BaseSettings):
     # or gate effect. The learner can also disable itself (kill
     # switch in its own state table) independent of this flag.
     rival_stock_learner_enabled: bool = Field(default=True)
+    # Call-source switch for the stock lane (2026-12-10): per
+    # venue:family scopes whose serving call source is the learner
+    # instead of the baseline, written "venue:family=learner,..."
+    # (anything unlisted, unparsable, or not exactly "learner"
+    # resolves to the baseline). Empty -- the default -- means the
+    # baseline serves everywhere: exactly the pre-switch behavior,
+    # and the switch machinery (stock_source) stays fully disarmed.
+    # When a scope is armed, an automatic fallback flips it back to
+    # the baseline if the learner's live score collapses past the
+    # learner's own kill-switch line. Promotion itself is a future,
+    # separate decision; this setting is the machinery, not the flip.
+    rival_stock_call_source: str = Field(default="")
     # Shared, read-only websocket feeds; offload only verified quote samples
     # into forward shadow research. Never persist a database row per tick.
     rival_stream_enabled: bool = Field(default=True)

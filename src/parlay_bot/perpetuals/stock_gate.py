@@ -107,6 +107,75 @@ class StockGate:
                            for (venue, family), scope
                            in sorted(scopes.items())}}
 
+    def _learner_rows(self) -> list[dict]:
+        """One row per learner shadow call, joined to its market.
+
+        The learner stores its own Brier scores at learning time;
+        its per-call edge uses the identical definition as the
+        baseline's grades (``edge_vs_market = brier_market -
+        brier_model``, here ``brier_market - brier_learner``).
+        """
+        from parlay_bot.perpetuals.stock_learner import StockLearner
+
+        self.initialize()
+        StockLearner(self.store).initialize()
+        with self.store.connect() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT lc.direction, lc.probability_yes, "
+                "lc.outcome_value, lc.brier_learner, lc.brier_market, "
+                "lc.venue, lc.family, m.close_at "
+                "FROM rival_stock_learner_calls lc "
+                "JOIN rival_stock_markets m "
+                "ON m.market_key = lc.market_key "
+                "ORDER BY lc.call_id")]
+
+    def learner_summary(self) -> dict:
+        """The baseline gate's exact floors and legs, applied to the
+        learner's shadow calls (``stock-learner-v1``).
+
+        Same scope shape, same ``_verdict`` math, same verdicts --
+        a future promotion decision reads the baseline's
+        ``summary()`` and this from one shape. Differences are in
+        the evidence, not the math: a learner call is settled when
+        its learning pass recorded a decisive outcome (0.0/1.0; 0.5
+        is a push), and the learner stores no fee data, so its
+        after-cost leg reports ``unknown`` and neither blocks nor
+        passes -- the same treatment Kalshi's baseline scope gets.
+        Evaluation only: it grades no calls, changes no evidence,
+        and promotes nothing.
+        """
+        scopes: dict[tuple[str, str], dict] = {}
+        for row in self._learner_rows():
+            scope = scopes.setdefault((row["venue"], row["family"]), {
+                "venue": row["venue"], "family": row["family"],
+                "issued": 0, "_days": set(), "_edges": [], "_after": [],
+                "_probs": [], "_wins": 0, "settled": 0, "pushes": 0})
+            scope["issued"] += 1
+            outcome = row["outcome_value"]
+            if outcome is None:
+                continue
+            outcome = float(outcome)
+            if outcome == 0.5:
+                scope["pushes"] += 1
+                continue
+            if outcome not in (0.0, 1.0):
+                continue
+            if row["brier_learner"] is None or row["brier_market"] is None:
+                continue
+            scope["settled"] += 1
+            close = datetime.fromisoformat(str(row["close_at"]))
+            scope["_days"].add(close.astimezone(ET).date().isoformat())
+            scope["_edges"].append(
+                float(row["brier_market"]) - float(row["brier_learner"]))
+            prob_yes = float(row["probability_yes"])
+            scope["_probs"].append(
+                prob_yes if row["direction"] == "yes" else 1.0 - prob_yes)
+            won = (row["direction"] == "yes") == (outcome == 1.0)
+            scope["_wins"] += 1 if won else 0
+        return {"scopes": {f"{venue}:{family}": self._verdict(scope)
+                           for (venue, family), scope
+                           in sorted(scopes.items())}}
+
     @staticmethod
     def _verdict(scope: dict) -> dict:
         settled = scope["settled"]
@@ -177,11 +246,28 @@ def render_lines(summary: dict) -> list[str]:
     return lines
 
 
+def render_learner_lines(summary: dict) -> list[str]:
+    """One line per learner scope, same shape as ``render_lines``."""
+    lines = []
+    for key, scope in summary.get("scopes", {}).items():
+        edge = scope["mean_edge_vs_market"]
+        lines.append(
+            f"{key} (learner): {scope['verdict']} -- settled "
+            f"{scope['settled']}/{MIN_SETTLED} over "
+            f"{scope['trading_days']}/{MIN_TRADING_DAYS} trading days, "
+            f"coverage {scope['coverage']:.2f}, edge vs market "
+            f"{'n/a' if edge is None else format(edge, '+.4f')}, "
+            f"after cost {scope['after_cost_status']} "
+            f"(evaluation only; no promotion effect)")
+    return lines
+
+
 __all__ = [
     "MAX_CALIBRATION_GAP",
     "MIN_COVERAGE",
     "MIN_SETTLED",
     "MIN_TRADING_DAYS",
     "StockGate",
+    "render_learner_lines",
     "render_lines",
 ]

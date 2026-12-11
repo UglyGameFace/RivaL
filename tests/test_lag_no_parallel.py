@@ -28,7 +28,6 @@ from parlay_bot.storage.query_scope import (
 from tests.test_model_league import notice, setup
 from tests.test_polymarket_lag import _lagging_market
 
-
 # --- The scope itself ---------------------------------------------------------
 
 def test_scope_is_off_by_default_and_restores():

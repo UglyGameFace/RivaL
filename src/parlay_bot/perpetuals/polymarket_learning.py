@@ -7,12 +7,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import threading
 from datetime import UTC, datetime, timedelta
 
 from parlay_bot.perpetuals.learning import _sigmoid
 from parlay_bot.perpetuals.model_checkpoints import canonical
+
+_LOG = logging.getLogger(__name__)
 
 MODEL = "polymarket-terminal-book-logistic-v1"
 MIN_LABELS = 100
@@ -95,6 +98,79 @@ def polymarket_scheduled_fee_rate(*, asset, horizon, issued_at) -> float:
     if asset == "BTC" and horizon in (5, 15):
         return 0.05
     return 0.01
+
+
+# --- Mid-window checkpoint recording (EVT tail test data path) -----------
+# The observations table holds exactly ONE book snapshot per contract --
+# the first notice, which lands a median of ~41 s after window open. The
+# EVT tail feasibility probe (2026-12-11) measured that no cheap tail side
+# exists that early, so a tail test can only ever be designed against a
+# LATER checkpoint. This records, for BTC 60-minute contracts only, the
+# first notice at or after CHECKPOINT_SECONDS into the window into a
+# sibling table with the same shape as rival_polymarket_observations,
+# plus the checkpoint identity and the market's own fee evidence, so a
+# grader can select either checkpoint and read fees from recorded
+# evidence (the threshold_markets pattern) instead of a constant.
+CHECKPOINT_ASSET = "BTC"
+CHECKPOINT_HORIZON = 60
+CHECKPOINT_SECONDS = 1800
+# The research loop's cadence is ~90 s, so the first post-target notice
+# normally lands within a couple of minutes of the target. The tolerance
+# bounds how late a notice may be and still count as the +1800 s
+# checkpoint; the row stores the ACTUAL offset, so a grader may tighten.
+CHECKPOINT_TOLERANCE_SECONDS = 600
+
+
+def checkpoint_offset_seconds(notice) -> float:
+    """Seconds from window open to the notice's source quote time."""
+    return (notice.quote_at - notice.issued).total_seconds()
+
+
+def checkpoint_status(notice) -> str:
+    """Classify a notice against the checkpoint rule, without any I/O.
+
+    One of: out_of_scope, not_due, window_passed, due.
+    """
+    if notice.asset != CHECKPOINT_ASSET or int(notice.horizon) != CHECKPOINT_HORIZON:
+        return "out_of_scope"
+    offset = checkpoint_offset_seconds(notice)
+    if offset < CHECKPOINT_SECONDS:
+        return "not_due"
+    if offset >= CHECKPOINT_SECONDS + CHECKPOINT_TOLERANCE_SECONDS:
+        return "window_passed"
+    return "due"
+
+
+def _checkpoint_fee_evidence(notice):
+    """(fee_rate, fee_schedule_json, fee_evidence_json) or None.
+
+    Fail-closed: the notice must carry the market's own fee evidence --
+    a parsed fee_rate AND the reader's fee-evidence receipt stating the
+    market's feeSchedule. A positively fee-free market (feesEnabled
+    false, rate 0.0) is complete evidence with no schedule; anything
+    else missing stays unrecorded rather than silently fee-less.
+    """
+    rate = getattr(notice, "fee_rate", None)
+    evidence = getattr(notice, "fee_evidence", None)
+    if rate is None or not isinstance(evidence, dict):
+        return None
+    try:
+        rate = float(rate)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(rate) or not 0 <= rate <= 1:
+        return None
+    schedule = evidence.get("fee_schedule")
+    if schedule is None and evidence.get("fees_enabled") is not False:
+        return None
+    if not evidence.get("receipt_sha256"):
+        return None
+    try:
+        schedule_json = canonical(schedule) if schedule is not None else None
+        evidence_json = canonical(evidence)
+    except (TypeError, ValueError):
+        return None
+    return rate, schedule_json, evidence_json
 
 
 def after_fee_call_net(*, probability_up, direction, features, market_baseline,
@@ -184,7 +260,21 @@ class PolymarketOutcomeLearner:
                 CREATE TABLE IF NOT EXISTS rival_polymarket_pooled_quotes (
                     slug TEXT PRIMARY KEY, up_ask DOUBLE PRECISION NOT NULL,
                     down_ask DOUBLE PRECISION NOT NULL
-                );""")
+                );
+                CREATE TABLE IF NOT EXISTS rival_polymarket_checkpoints (
+                    slug TEXT NOT NULL,checkpoint_seconds INTEGER NOT NULL,
+                    offset_seconds DOUBLE PRECISION NOT NULL,
+                    condition_id TEXT NOT NULL,asset TEXT NOT NULL,
+                    horizon INTEGER NOT NULL,resolution_source TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,observed_at TEXT NOT NULL,
+                    features_json TEXT NOT NULL,evidence_sha256 TEXT NOT NULL,
+                    evidence_json TEXT NOT NULL DEFAULT '{}',
+                    fee_rate DOUBLE PRECISION NOT NULL,fee_schedule_json TEXT,
+                    fee_evidence_json TEXT NOT NULL,
+                    PRIMARY KEY(slug,checkpoint_seconds)
+                );
+                CREATE INDEX IF NOT EXISTS idx_rival_poly_checkpoints_scope
+                    ON rival_polymarket_checkpoints(asset,horizon,checkpoint_seconds,observed_at);""")
                 _ensure_forward_fee_columns(conn, self.store)
             self._initialized = True
 
@@ -262,6 +352,56 @@ class PolymarketOutcomeLearner:
             logging.getLogger(__name__).warning("Pooled Polymarket forecast unavailable",
                                                 exc_info=True)
 
+    def observe_checkpoint(self, notice, *, now: datetime | None = None) -> str:
+        """Record the BTC 60m +1800s checkpoint snapshot for one notice.
+
+        Returns a fixed status string: out_of_scope, not_due,
+        window_passed, missing_fee_evidence, invalid_book, recorded, or
+        already_recorded. Idempotent: the (slug, checkpoint) primary key
+        plus DO NOTHING keeps the FIRST qualifying notice; retries and
+        restarts never duplicate or overwrite it. Fail-closed: a notice
+        without the market's own fee evidence, or with an unusable book,
+        records nothing.
+        """
+        status = checkpoint_status(notice)
+        if status != "due":
+            return status
+        fee = _checkpoint_fee_evidence(notice)
+        if fee is None:
+            return "missing_fee_evidence"
+        fee_rate, schedule_json, fee_evidence_json = fee
+        try:
+            features = book_features(notice)
+        except ValueError:
+            return "invalid_book"
+        self.initialize()
+        observed = now or datetime.now(UTC)
+        offset = checkpoint_offset_seconds(notice)
+        encoded = canonical(features)
+        raw_evidence = canonical({
+            "slug": notice.slug, "condition_id": notice.condition_id,
+            "up_token_id": notice.up_token_id, "down_token_id": notice.down_token_id,
+            "source_quote_at": notice.quote_at.isoformat(),
+            "resolution_source": notice.resolution_source, "rules": notice.rules,
+            "opens_at": notice.issued.isoformat(), "expires_at": notice.expires.isoformat(),
+            "features": features, "checkpoint_seconds": CHECKPOINT_SECONDS,
+            "offset_seconds": offset, "fee_rate": fee_rate,
+        })
+        evidence = hashlib.sha256(raw_evidence.encode()).hexdigest()
+        with self._lock, self.store.connect() as conn:
+            result = conn.execute(
+                "INSERT INTO rival_polymarket_checkpoints "
+                "(slug,checkpoint_seconds,offset_seconds,condition_id,asset,horizon,"
+                "resolution_source,expires_at,observed_at,features_json,evidence_sha256,"
+                "evidence_json,fee_rate,fee_schedule_json,fee_evidence_json) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+                (notice.slug, CHECKPOINT_SECONDS, offset, notice.condition_id,
+                 notice.asset, notice.horizon, notice.resolution_source,
+                 notice.expires.isoformat(), observed.isoformat(), encoded, evidence,
+                 raw_evidence, fee_rate, schedule_json, fee_evidence_json),
+            )
+        return "recorded" if result.rowcount == 1 else "already_recorded"
+
     def observe(self, notice):
         """Persist one original observation, update state, issue fresh research.
 
@@ -273,6 +413,11 @@ class PolymarketOutcomeLearner:
         if not (notice.issued <= notice.quote_at <= now < notice.expires and
                 now-notice.quote_at <= timedelta(seconds=25)):
             return None
+        try:
+            self.observe_checkpoint(notice, now=now)
+        except Exception:  # noqa: BLE001 - checkpoint recording never blocks learning
+            _LOG.warning("Polymarket checkpoint recording unavailable slug=%s",
+                         notice.slug, exc_info=True)
         self._issue_pooled(notice, now)
         features = book_features(notice)
         encoded = canonical(features)

@@ -31,7 +31,6 @@ from parlay_bot.perpetuals.stock_thresholds import (
     StockThresholdsRecorder,
     gamma_event_end_day,
     latest_series_day_before,
-    previous_trading_day,
     series_event_for_day,
 )
 from parlay_bot.storage.hot import SQLiteHotStore
@@ -85,14 +84,31 @@ def test_closes_above_series_table_matches_the_ladder_universe():
 # -- pure helpers -------------------------------------------------------------
 
 
-def test_previous_trading_day_walks_weekends_and_holidays():
-    assert previous_trading_day(date(2026, 12, 11)) == date(2026, 12, 10)
-    assert previous_trading_day(date(2026, 12, 14)) == date(2026, 12, 11)
-    assert previous_trading_day(date(2026, 12, 7)) == date(2026, 12, 4)
-    # Christmas 2026 (Fri) is a holiday: Mon 28th looks back to Thu 24th,
-    # itself an early close but still a trading day.
-    assert previous_trading_day(date(2026, 12, 28)) == date(2026, 12, 24)
-    assert previous_trading_day(date(2026, 12, 26)) == date(2026, 12, 24)
+@requires_fix
+def test_missing_alert_keeps_firing_while_the_venue_stays_dark(caplog):
+    """A continuing outage must not go quiet after the first miss:
+    evaluated for Mon 2026-12-14 against the SPX listing whose last
+    event is Thu 2026-12-10, the alert fires again (the series is a
+    going concern inside the lookback window, just dark)."""
+    spx = _fix("gamma_events_series_10383_window_dec1-11.json")
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        StockThresholdsRecorder._discovery_alert(
+            family="dud", underlying="SPX", day=date(2026, 12, 14),
+            via_slug=False, via_series=False, series_events=spx,
+            degraded=False)
+    errors = [r.getMessage() for r in caplog.records
+              if r.levelno == logging.ERROR]
+    assert any("discovery missing" in m and "underlying=SPX" in m
+               and "2026-12-10" in m for m in errors)
+
+
+def test_missing_alert_quiet_when_the_series_is_not_a_going_concern(caplog):
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        StockThresholdsRecorder._discovery_alert(
+            family="dud", underlying="SPX", day=date(2026, 12, 11),
+            via_slug=False, via_series=False, series_events=[],
+            degraded=False)
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
 @requires_fix
@@ -157,7 +173,7 @@ async def test_dec11_missing_spx_spy_is_loud_and_nvda_still_collects(
     assert any("discovery missing" in m and "underlying=SPY" in m
                and "family=closes_above" in m for m in errors)
     # No other underlying is accused: their series listings are empty
-    # in this replay, so there is no previous-day expectation.
+    # in this replay, so there is no publication inside the window.
     assert not any("underlying=NVDA" in m for m in errors)
     # Receipts tell the same story without a sound from NVDA.
     assert receipt["spx-up-or-down-on-december-11-2026"] == {

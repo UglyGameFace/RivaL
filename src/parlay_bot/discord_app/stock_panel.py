@@ -657,12 +657,32 @@ def read_stock_learner(store) -> dict:
                 "no" if ours > theirs else "even")
     paused = any(str(s.get("scope")) == "GLOBAL" and s.get("disabled")
                  for s in states)
+    # Per-site progress toward the same trust bar the normal calls
+    # are judged by, from the gate's own learner evaluation (one
+    # shared source for both). A read failure or a store whose
+    # learner calls have no market rows yet leaves this empty and
+    # the box falls back to the pooled lines.
+    gate_scopes: list[dict] = []
+    try:
+        from parlay_bot.perpetuals.stock_gate import StockGate
+
+        summary = StockGate(store).learner_summary()
+        for key in sorted(summary.get("scopes", {})):
+            scope = summary["scopes"][key]
+            gate_scopes.append({
+                "venue": scope["venue"],
+                "scored": scope["settled"],
+                "days": scope["trading_days"],
+            })
+    except Exception:  # noqa: BLE001 - the box must still render
+        gate_scopes = []
     return {
         "issued": len(calls),
         "scored": len(graded),
         "days": len(days),
         "verdict": verdict,
         "paused": bool(paused),
+        "gate_scopes": gate_scopes,
     }
 
 
@@ -687,11 +707,23 @@ def build_learner_embed(learner: dict) -> discord.Embed:
     lines = [
         ("It makes practice calls on the same stocks, next to our "
          "normal calls, and learns a little from every final score."),
-        (f"Scored calls so far: {learner['scored']} of {MIN_SETTLED} "
-         "needed to be trusted."),
-        (f"Market days so far: {learner['days']} of "
-         f"{MIN_TRADING_DAYS} needed."),
     ]
+    gate_scopes = learner.get("gate_scopes") or []
+    if gate_scopes:
+        # The trust bar is per site, so progress is shown per site
+        # -- the same numbers the promotion decision will read.
+        for scope in gate_scopes:
+            lines.append(
+                f"{scope['venue'].capitalize()}: {scope['scored']} of "
+                f"{MIN_SETTLED} scored calls · day {scope['days']} of "
+                f"{MIN_TRADING_DAYS}.")
+    else:
+        lines.append(
+            f"Scored calls so far: {learner['scored']} of {MIN_SETTLED} "
+            "needed to be trusted.")
+        lines.append(
+            f"Market days so far: {learner['days']} of "
+            f"{MIN_TRADING_DAYS} needed.")
     waiting = learner["issued"] - learner["scored"]
     if waiting:
         lines.append(f"{_plural(waiting, 'practice call')} waiting "

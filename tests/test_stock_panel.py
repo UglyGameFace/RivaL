@@ -373,6 +373,37 @@ def test_learner_box_losing_and_empty_states(tmp_path):
     assert "has not made any practice calls yet" in text
 
 
+def test_learner_box_shows_per_site_progress_with_markets(tmp_path):
+    # When the learner's calls join to real markets, the box shows
+    # progress per site -- the trust bar is per site, and these are
+    # the gate's own numbers, not a pooled shortcut.
+    store = _store(tmp_path)
+    StockThresholdsRecorder(store).initialize()
+    key = _insert_market(store, venue="kalshi", market_id="K-PROG",
+                         underlying="SPX", family="dud")
+    StockLearner(store).initialize()
+    with store.connect() as conn:
+        for i in range(12):
+            conn.execute(
+                "INSERT INTO rival_stock_learner_calls (call_id, "
+                "baseline_call_id, market_key, venue, underlying, "
+                "family, issued_at, issued_window, direction, "
+                "probability_yes, raw_probability_yes, "
+                "market_yes_at_issue, baseline_probability_yes, "
+                "features_json, features_sha256, outcome_value, "
+                "graded_at, brier_learner, brier_market) VALUES "
+                "(?, ?, ?, 'kalshi', 'SPX', 'dud', ?, '10:00', 'yes', "
+                "0.8, 0.8, 0.5, 0.6, '{}', 'x', 1.0, ?, 0.04, 0.25)",
+                (500 + i, 5000 + i, key, STAMP, STAMP))
+    learner = read_stock_learner(store)
+    assert learner["gate_scopes"] == [
+        {"venue": "kalshi", "scored": 12, "days": 1}]
+    text = render_text(build_learner_embed(learner))
+    _assert_clean(text)
+    assert "Kalshi: 12 of 150 scored calls · day 1 of 21." in text
+    assert "Scored calls so far:" not in text
+
+
 def test_main_panel_gets_one_compact_learner_line(tmp_path):
     store = _store(tmp_path)
     keys = _seed(store)

@@ -18,8 +18,8 @@ from datetime import timedelta
 
 import pytest
 
-from parlay_bot.perpetuals.polymarket_lag import OddsLagLearner
 from parlay_bot.perpetuals.model_league import settlement_schema
+from parlay_bot.perpetuals.polymarket_lag import OddsLagLearner
 from parlay_bot.storage.database import PostgresDatabase
 from parlay_bot.storage.query_scope import (
     current_parallel_disabled,

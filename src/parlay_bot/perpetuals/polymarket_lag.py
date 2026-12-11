@@ -45,6 +45,8 @@ import threading
 import time
 from datetime import UTC, datetime
 
+from parlay_bot.storage.query_scope import no_parallel_queries
+
 MODEL = "digital-odds-lag-logistic-v1"
 MIN_LABELS = 50
 LEARNING_RATE = 0.02
@@ -142,6 +144,20 @@ class OddsLagLearner:
     # -- learning ------------------------------------------------------------
 
     def learn(self, *, now: datetime | None = None, force: bool = False) -> int:
+        # No-parallel scope for every borrow this call makes: the batch
+        # read below joins the contest rounds against outcomes and
+        # forecasts, Postgres kept choosing parallel plans for it, and
+        # each plan's DSM segments live in /dev/shm on the database host
+        # (dynamic_shared_memory_type=posix) — the measured source of the
+        # recurring DiskFull (53100) saturation episodes recorded against
+        # this path. The scope makes each checkout run SET LOCAL
+        # max_parallel_workers_per_gather = 0: same rows, same math, no
+        # Gather, no DSM. It covers only this learner's borrows and dies
+        # with each borrow's transaction (see query_scope).
+        with no_parallel_queries():
+            return self._learn(now=now, force=force)
+
+    def _learn(self, *, now: datetime | None = None, force: bool = False) -> int:
         """Teach every learner the contracts resolved since it last learned.
 
         Returns the number of contracts learned. Throttled to once every
@@ -297,6 +313,15 @@ class OddsLagLearner:
 
     def forecast(self, notice, schema: str, *, formula: float, pressure: float | None,
                  now: datetime | None = None) -> tuple[float, str] | None:
+        # Same no-parallel scope as learn(): forecast borrows for its
+        # state read (and learn() borrows again inside it), and every one
+        # of this learner's borrows stays off parallel plans.
+        with no_parallel_queries():
+            return self._forecast(notice, schema, formula=formula,
+                                  pressure=pressure, now=now)
+
+    def _forecast(self, notice, schema: str, *, formula: float, pressure: float | None,
+                  now: datetime | None = None) -> tuple[float, str] | None:
         """(probability_up, weights_sha256) for this checkpoint, or None."""
         self.learn(now=now)
         market = market_up(notice.up_bid, notice.up_ask, notice.down_bid, notice.down_ask)

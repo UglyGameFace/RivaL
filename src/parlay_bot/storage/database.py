@@ -17,7 +17,10 @@ import psycopg
 from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row
 
-from parlay_bot.storage.query_scope import current_statement_timeout_ms
+from parlay_bot.storage.query_scope import (
+    current_parallel_disabled,
+    current_statement_timeout_ms,
+)
 
 _LOG = logging.getLogger(__name__)
 
@@ -435,6 +438,14 @@ class PostgresDatabase(RelationalDatabase):
             if limit_ms is not None:
                 # SET LOCAL lasts only for this borrower's transaction.
                 raw.execute(f"SET LOCAL statement_timeout = {int(limit_ms)}")
+            if current_parallel_disabled():
+                # Same lifetime as the timeout above: this borrower's
+                # transaction plans no Gather node, so it allocates no
+                # parallel-query DSM segment in the database host's
+                # /dev/shm (the DiskFull 53100 mechanism — see
+                # query_scope.no_parallel_queries). Only contexts that
+                # opted in (the odds-lag learner) ever reach this.
+                raw.execute("SET LOCAL max_parallel_workers_per_gather = 0")
         except Exception:
             self._checkin(raw)
             raise

@@ -484,6 +484,9 @@ def read(store, *, asset: str, horizon: int, now: datetime | None = None,
             evidence = json.loads(row["evidence_json"] or "{}")
         except (TypeError, ValueError):
             continue
+        if isinstance(evidence, dict):
+            evidence = {family: info for family, info in evidence.items()
+                        if not _promotion_retired(family)}
         entry = (str(row["venue"]), str(row["contract"]), evidence)
         everywhere.append((entry, str(row["asset"]), int(row["horizon_minutes"])))
         if str(row["asset"]) == asset and int(row["horizon_minutes"]) == horizon:
@@ -621,6 +624,25 @@ def is_retired(family: str, retired=frozenset()) -> bool:
 
         return family in closed_families()
     return False
+
+
+def _promotion_retired(family: str) -> bool:
+    """A member of the retired promotion trial (owner-ordered 2026-12-12).
+
+    read() strips these families from the evidence before folding, so
+    they leave the board at render -- the live table, the stopped
+    record and the counts in one move -- not when their last
+    evaluation ages out of the 48-hour window. Fail-open like
+    issuance_off below: a board must never blank itself over an
+    unreadable flag."""
+    try:
+        from parlay_bot.perpetuals.model_competition import (
+            promotion_family_retired,
+        )
+
+        return promotion_family_retired(family)
+    except Exception:  # noqa: BLE001 - a flag read must never break the page
+        return False
 
 
 def retired_families() -> frozenset[str]:

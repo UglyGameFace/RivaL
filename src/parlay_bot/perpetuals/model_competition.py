@@ -73,6 +73,68 @@ def shadow_family_retired(family) -> bool:
     return str(family) in RETIRED_SHADOW_FAMILIES
 
 
+# Owner-ordered retirement (2026-12-12): the perp promotion trial's
+# families are retired as a set. Their verdicts are already in -- the
+# pooled designs failed the unchanged promotion gate on merit on
+# 2026-11-29, the day-21 reads completed 2026-12-11 with every scope
+# held, and the live record at the order measured 110 scopes, 0 ever
+# promoted, 0 ever selected. A retired family is not re-graded by
+# FamilyPromotion and leaves the Models board at render. This is a
+# retirement, not a pause: the families are named exactly (the lab /
+# pooled / boosted artifact classes by prefix, since their member
+# names are per-artifact), the stored rows are untouched, and
+# re-admitting a family is removing its name or prefix here -- that
+# edit is the reversal, done on purpose, never by the code itself.
+# Families outside this set (the offline pins archive_v1 / gbm_v1 /
+# regime_v2 / volcal_v1, flow, liq, the factory timing challengers,
+# and the separately screened historical-candidate intake) are not
+# part of the trial's dead set and are untouched.
+#
+# Issuance stops by two mechanisms, one per entry shape. The named
+# challenger families (calib / cross / regime / xmarket) are prepared
+# by the bot cycle under their own ISSUE_* switches in forward_audit,
+# and those switches are the stop (xmarket's was already off since
+# 2026-11-30; the rest flipped with this retirement) -- their
+# machinery calls issue() directly and is not the funnel's business.
+# The families that enter predictions with no switch of their own --
+# the base competition pair and the lab / pooled / boosted artifact
+# classes -- are stopped in the funnel itself, in issue() below,
+# under RETIRED_FUNNEL_FAMILIES / RETIRED_PROMOTION_PREFIXES.
+RETIRED_PROMOTION_FAMILIES = frozenset((
+    "calib_incumbent_v1",
+    "cross_all_v1",
+    "cross_v1",
+    "gaussian_nb_v1",
+    "knn21_v1",
+    "regime_live_fast_v1",
+    "regime_live_v1",
+    "regime_v1",
+    "regime_wild_v1",
+    "xmarket_v1",
+))
+RETIRED_PROMOTION_PREFIXES = ("boosted_", "lab_", "pooled_")
+
+
+def promotion_family_retired(family) -> bool:
+    """True when this family belongs to the retired promotion trial."""
+    name = str(family)
+    return (name in RETIRED_PROMOTION_FAMILIES
+            or name.startswith(RETIRED_PROMOTION_PREFIXES))
+
+
+# The funnel-retired subset: families whose issuance issue() itself
+# stops (see the retirement note above). The remaining retired
+# families are stopped at their own ISSUE_* switches in forward_audit.
+RETIRED_FUNNEL_FAMILIES = frozenset(("gaussian_nb_v1", "knn21_v1"))
+
+
+def funnel_family_retired(family) -> bool:
+    """True when issue() must not write this family's shadow rows."""
+    name = str(family)
+    return (name in RETIRED_FUNNEL_FAMILIES
+            or name.startswith(RETIRED_PROMOTION_PREFIXES))
+
+
 # Issuance-context capture (rival_shadow_issuance_context) is OFF since
 # the owner-ordered collection cuts of 2026-12-08: the collection audit
 # measured the table write-only -- no reader exists anywhere in the
@@ -476,6 +538,16 @@ class ShadowModelCompetition:
                 eligible_pooled[name] = item
             except (KeyError, TypeError, ValueError):
                 continue
+        # Funnel-retired families (funnel_family_retired) issue no
+        # new shadow rows on any entry path: the base competition
+        # pair and the booster imports enter ``predictions`` above
+        # without passing the pooled loop's own retired-design guard,
+        # so the filter sits on the assembled dict, before the
+        # early-stop and exclusion lookups. The remaining retired
+        # families are stopped at their own ISSUE_* switches in
+        # forward_audit and are deliberately not filtered here.
+        predictions = {family: value for family, value in predictions.items()
+                       if not funnel_family_retired(family)}
         if not predictions:
             return 0
         # A test model that is clearly losing on this stream has been

@@ -24,7 +24,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from parlay_bot.discord_app.out_the_gate import live_lean
-from parlay_bot.perpetuals import forward_audit
+from parlay_bot.perpetuals import family_governance, forward_audit
 from parlay_bot.perpetuals.family_governance import FamilyPromotion
 from parlay_bot.perpetuals.family_quotes import FamilyQuoteShadow
 from parlay_bot.perpetuals.forward_audit import MODEL as FORWARD_MODEL
@@ -311,7 +311,7 @@ def test_regime_calls_reuses_incumbent_probability():
 def test_regime_prefix_accepted_everywhere_it_must_be():
     assert "regime_" in CHALLENGER_PREFIXES
     assert FAMILY.startswith(CHALLENGER_PREFIXES)
-    assert forward_audit.ISSUE_REGIME_V1_CHALLENGERS is True  # trials resumed 2026-11-25
+    assert forward_audit.ISSUE_REGIME_V1_CHALLENGERS is False  # retired 2026-12-12
 
 
 # --- issue() / settle() ------------------------------------------------------
@@ -421,7 +421,7 @@ def test_kill_switch_stops_regime_issuance_in_cycle(tmp_path, monkeypatch):
     forecasts; with the flag off -- its kill-switch state -- the same cycle
     issues nothing new for regime_v1, while the incumbent cycle still runs.
     """
-    assert forward_audit.ISSUE_REGIME_V1_CHALLENGERS is True  # trials resumed 2026-11-25
+    assert forward_audit.ISSUE_REGIME_V1_CHALLENGERS is False  # retired 2026-12-12; forced on below for the control
     now = datetime.now(UTC)
     store = SQLiteHotStore(tmp_path / "regime-cycle.sqlite")
     market = PerpetualMarketStore(store)
@@ -568,7 +568,12 @@ def test_feature_digest_pins_live_model():
 
 # --- evaluate(): artifact + Route B qualification on the subset --------------
 
-def test_evaluate_records_regime_artifact(tmp_path):
+def test_evaluate_records_regime_artifact(tmp_path, monkeypatch):
+    # Machinery test: the gate's mechanics through this family. The
+    # 2026-12-12 retirement is lifted here; it has its own tests
+    # (tests/test_dead_family_retirement.py).
+    monkeypatch.setattr(
+        family_governance, "promotion_family_retired", lambda family: False)
     store = _store(tmp_path, name="regime-eval.sqlite")
     try:
         with store.connect() as conn:
@@ -594,7 +599,10 @@ def test_evaluate_records_regime_artifact(tmp_path):
         store.close()
 
 
-def test_promotion_qualifies_on_regime_subset(learning_store):
+def test_promotion_qualifies_on_regime_subset(learning_store, monkeypatch):
+    # Machinery test, as in test_evaluate_records_regime_artifact.
+    monkeypatch.setattr(
+        family_governance, "promotion_family_retired", lambda family: False)
     """Route B on the issued subset: 168 winning targets, full quote
     coverage, after-cost proofs pass -> promoted_paper, and selected()
     serves it (continuity holds: same weights, same count)."""

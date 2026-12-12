@@ -13,6 +13,8 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 
+import pytest
+
 from parlay_bot.perpetuals import family_governance
 from parlay_bot.perpetuals.family_governance import (
     FamilyPromotion,
@@ -21,6 +23,17 @@ from parlay_bot.perpetuals.family_governance import (
 from tests.test_family_cost_promotion import _seed
 
 NOW = datetime(2026, 11, 2, 16, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def _trial_live_for_machinery_tests(monkeypatch):
+    """These tests pin evaluate()'s streaming equivalence. The
+    owner-ordered promotion-trial retirement (2026-12-12) is lifted
+    here so the evaluation machinery is tested on its own terms; the
+    retirement overlay has its own tests
+    (tests/test_dead_family_retirement.py)."""
+    monkeypatch.setattr(
+        family_governance, "promotion_family_retired", lambda family: False)
 
 
 def _evaluate(store):

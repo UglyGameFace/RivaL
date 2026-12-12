@@ -114,6 +114,11 @@ def test_withdrawn_and_unsettled_rows_never_count_as_graded(tmp_path, monkeypatc
     from parlay_bot.storage.hot import SQLiteHotStore
 
     monkeypatch.setattr(forward_audit, "ISSUE_REGIME_V1_CHALLENGERS", True)
+    # Machinery test: the board's graded-count filter, exercised
+    # through regime_v1 rows. The 2026-12-12 board retirement of that
+    # family is lifted here; it has its own tests
+    # (tests/test_dead_family_retirement.py).
+    monkeypatch.setattr(trial_board, "_promotion_retired", lambda family: False)
     now = datetime.now(UTC)
     store = SQLiteHotStore(tmp_path / "proving.sqlite")
     try:

@@ -233,12 +233,21 @@ async def test_every_model_on_trial_is_one_row_from_the_hourly_check(tmp_path, m
     covers that case); this test covers the table's shape while a trial
     is live. Menu untangle Phase 1: the table's one home is the Models
     view, so this renders that section."""
+    from parlay_bot.discord_app import trial_board
     from parlay_bot.perpetuals import forward_audit
     from parlay_bot.perpetuals.early_stop import EarlyStop
 
+    # The trials switched on below are regime_v1's and cross_v1's,
+    # families retired with the dead promotion trial (2026-12-12):
+    # lift the board's retirement strip alongside their switches so
+    # this test still covers the table's shape while trials are live.
+    # The retirement has its own tests
+    # (tests/test_dead_family_retirement.py).
+    monkeypatch.setattr(trial_board, "_promotion_retired", lambda family: False)
     bot, home = _make_home(tmp_path, section="models")
     _patch_live_reads(monkeypatch)
     monkeypatch.setattr(forward_audit, "ISSUE_REGIME_V1_CHALLENGERS", True)
+    monkeypatch.setattr(forward_audit, "ISSUE_CROSS_V1_CHALLENGERS", True)
     monkeypatch.setattr(home_module, "_trial_board_record", _real_trial_board_record)
     for venue, gain in (("okx", .004), ("bybit", .002)):
         _promotion(bot.store, venue=venue, evidence={

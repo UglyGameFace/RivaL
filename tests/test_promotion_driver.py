@@ -12,7 +12,9 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-from parlay_bot.perpetuals import forward_audit
+import pytest
+
+from parlay_bot.perpetuals import family_governance, forward_audit
 from parlay_bot.perpetuals import promotion_driver as driver
 from parlay_bot.perpetuals.forward_audit import (
     ForwardAccuracyMonitor,
@@ -26,6 +28,17 @@ from parlay_bot.storage.hot import SQLiteHotStore
 from tests.test_family_cost_promotion import _seed
 
 NOW = datetime(2026, 11, 2, 16, 20, tzinfo=UTC)  # a 20-minute boundary
+
+
+@pytest.fixture(autouse=True)
+def _trial_live_for_machinery_tests(monkeypatch):
+    """These tests pin the driver's slot replication against the live
+    evaluate(). The owner-ordered promotion-trial retirement
+    (2026-12-12) is lifted here so the driver is tested on its own
+    terms; the retirement overlay has its own tests
+    (tests/test_dead_family_retirement.py)."""
+    monkeypatch.setattr(
+        family_governance, "promotion_family_retired", lambda family: False)
 STREAM = ("hyperliquid", "BTC", "USDC")
 # The production shape from the 2026-11-23 flip run: the quote-supported
 # streams the bot actually selects are KuCoin's (BTC trades as XBTUSDTM).

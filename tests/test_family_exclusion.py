@@ -9,12 +9,24 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-from parlay_bot.perpetuals import family_exclusion
+import pytest
+
+from parlay_bot.perpetuals import family_exclusion, model_competition
 from parlay_bot.perpetuals.family_exclusion import FamilyExclusion
 from parlay_bot.perpetuals.forward_audit import MODEL, ForwardAccuracyMonitor
 from parlay_bot.perpetuals.market_store import PerpetualMarketStore
 from parlay_bot.perpetuals.model_competition import ShadowModelCompetition
 from tests.test_model_competition import _samples
+
+
+@pytest.fixture(autouse=True)
+def _trial_live_for_machinery_tests(monkeypatch):
+    """These tests exercise the exclusion overlay on the issuance
+    funnel: the funnel's own retirement filter (2026-12-12) is lifted
+    here so exclusion is the only filter under test; the retirement
+    overlay has its own tests (tests/test_dead_family_retirement.py)."""
+    monkeypatch.setattr(
+        model_competition, "funnel_family_retired", lambda family: False)
 
 _ENTRY = {"family": "lab_5m_deadbeef00", "settled": 148267,
           "model_brier": 0.25153, "baseline_brier": 0.25005,

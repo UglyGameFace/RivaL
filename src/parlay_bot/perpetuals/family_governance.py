@@ -18,7 +18,11 @@ from parlay_bot.perpetuals import live_stream
 from parlay_bot.perpetuals.calibration_validation import unique_window_calibration
 from parlay_bot.perpetuals.fusion import utc
 from parlay_bot.perpetuals.governance import score_paired_forward
-from parlay_bot.perpetuals.model_competition import CHALLENGER_PREFIXES, FAMILIES
+from parlay_bot.perpetuals.model_competition import (
+    CHALLENGER_PREFIXES,
+    FAMILIES,
+    promotion_family_retired,
+)
 
 _LOG = logging.getLogger(__name__)
 
@@ -360,7 +364,23 @@ class FamilyPromotion:
             if str(row["family"]).startswith(CHALLENGER_PREFIXES)
             and len(str(row["family"])) <= 64
         })
-        for family in list(FAMILIES) + observed_families:
+        # Owner-ordered retirement (2026-12-12, model_competition.
+        # RETIRED_PROMOTION_FAMILIES): retired families are not
+        # re-graded. When no live family remains for this scope the
+        # evaluation writes NO promotion row -- the trial's record
+        # stays exactly as it was and the promotion driver idles --
+        # and reports the retired status so callers log the skip
+        # instead of a held verdict. A family outside the retired set
+        # is scored exactly as before.
+        candidates = [family for family in
+                      dict.fromkeys(list(FAMILIES) + observed_families)
+                      if not promotion_family_retired(family)]
+        if not candidates:
+            return {"status": "retired", "selected_family": None,
+                    "families": {},
+                    "market": (venue, contract, quote, horizon),
+                    "real_fills_verified": False}
+        for family in candidates:
             # A shared alphabetically sorted LIMIT let earlier artifacts
             # erase XMarket from the evaluation entirely. Read one indexed,
             # source-exact family at a time, and filter its active pin BEFORE

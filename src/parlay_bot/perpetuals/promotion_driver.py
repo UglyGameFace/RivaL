@@ -412,6 +412,16 @@ def _run_slot(store, slot: int, *, shadow: bool,
             _LOG.exception("RivaL source-specific family gate unavailable")
             report["error"] = type(exc).__name__
             return report
+        if result["status"] == "retired":
+            # Owner-ordered retirement (2026-12-12): every family in
+            # this scope is retired, evaluate() wrote nothing, and
+            # the slot is a clean skip -- the driver idles until a
+            # family outside the retired set appears.
+            _LOG.info(
+                "RivaL family promotion retired: slot %s scope=%s "
+                "skipped, no row written", slot, scope)
+            report["status"] = "retired"
+            return report
         _LOG.info(
             "RivaL family promotion gate venue=%s asset=%s horizon=%s "
             "status=%s family=%s",
@@ -439,6 +449,13 @@ def _run_slot(store, slot: int, *, shadow: bool,
     written = read_promotion_row(
         store, venue=venue, contract=contract, quote=currency,
         horizon=horizon)
+    if result is not None and result["status"] == "retired":
+        # Retired scope: evaluate() wrote nothing, so there is no
+        # shadow write to hash or restore -- the pre-run state is
+        # already the post-run state, byte for byte.
+        report["status"] = "retired"
+        report["error"] = error
+        return report
     report["row_sha256"] = promotion_row_sha256(written)
     if result is not None:
         report["status"] = result["status"]
@@ -502,6 +519,8 @@ def run_shadow_canary(store, *, slot: int | None = None,
     report["expected_sha256"] = expected_sha256
     if report["promotion_detected"]:
         report["canary_status"] = "PROMOTION_DETECTED"
+    elif report["status"] == "retired":
+        report["canary_status"] = "RETIRED"
     elif report["error"] is not None:
         report["canary_status"] = "ERROR"
     elif report["deferred"]:

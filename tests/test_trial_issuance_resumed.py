@@ -29,6 +29,17 @@ registered late-window test finishes under its frozen rules. The
 tests below pin the frozen defaults; experiments and families
 already open still advance, score and close, and settlement and
 grading of already-issued forecasts are untouched.
+
+Update 2026-12-12 (dead-family retirement, the owner's direct
+order): the promotion trial's families are retired as a set -- their
+verdicts were in (pooled gate FAIL 2026-11-29; day-21 reads
+2026-12-11 all held; 110 scopes, 0 ever promoted). The issuance
+switches below still default as pinned, but a retired family issues
+no shadow rows at any switch setting: the retirement filter sits in
+the issuance funnel itself (model_competition.RETIRED_PROMOTION_*).
+Test (iii) now pins the retired state: a default cycle issues the
+live logistic and no retired-trial shadow rows. Settlement and
+grading of already-issued forecasts are untouched, as before.
 """
 from __future__ import annotations
 
@@ -74,14 +85,7 @@ def test_issuance_switches_default_to_issuing():
     for name in (
         "ISSUE_ARCHIVE_V1_CHALLENGERS",
         "ISSUE_GBM_V1_CHALLENGERS",
-        "ISSUE_REGIME_V1_CHALLENGERS",
-        "ISSUE_REGIME_WILD_V1_CHALLENGERS",
         "ISSUE_VOLCAL_V1_CHALLENGERS",
-        "ISSUE_REGIME_LIVE_V1_CHALLENGERS",
-        "ISSUE_REGIME_LIVE_FAST_V1_CHALLENGERS",
-        "ISSUE_CROSS_V1_CHALLENGERS",
-        "ISSUE_LAB_CHALLENGERS",
-        "ISSUE_CALIBRATED_CHALLENGERS",
         "ISSUE_POOLED_CHALLENGERS",
         "ISSUE_COMPETITION_CHALLENGERS",
     ):
@@ -92,13 +96,22 @@ def test_retired_families_stay_off():
     # Retired on their own graded records before the 2026-11-19 stop;
     # the resume does not revive them. XMarket joined them on
     # 2026-11-30 (owner's waste-stop directive, cleanup audit A5):
-    # fits frozen at 2026-11-13, 0 of 40 scopes qualified.
+    # fits frozen at 2026-11-13, 0 of 40 scopes qualified. The
+    # 2026-12-12 dead-family retirement added the remaining promotion
+    # trial families' own switches to the off list.
     for name in (
         "ISSUE_FLOW_CHALLENGERS",
         "ISSUE_FLOW_V3_CHALLENGERS",
         "ISSUE_LIQ_V1_CHALLENGERS",
         "ISSUE_REGIME_V2_CHALLENGERS",
         "ISSUE_XMARKET_V1_CHALLENGERS",
+        "ISSUE_REGIME_V1_CHALLENGERS",
+        "ISSUE_REGIME_WILD_V1_CHALLENGERS",
+        "ISSUE_REGIME_LIVE_V1_CHALLENGERS",
+        "ISSUE_REGIME_LIVE_FAST_V1_CHALLENGERS",
+        "ISSUE_CROSS_V1_CHALLENGERS",
+        "ISSUE_LAB_CHALLENGERS",
+        "ISSUE_CALIBRATED_CHALLENGERS",
     ):
         assert getattr(forward_audit, name) is False, name
 
@@ -113,7 +126,7 @@ def _counts(store):
     return shadow, incumbent
 
 
-def test_cycle_at_defaults_issues_incumbent_and_shadow_rows(tmp_path):
+def test_cycle_at_defaults_issues_incumbent_and_no_retired_shadow_rows(tmp_path):
     # Fixed past stamp (as in test_model_lab's cycle test) so the +5/+10
     # minute cycles stay behind the wall clock the cycle validates against.
     now = datetime(2026, 11, 11, 12, tzinfo=UTC)
@@ -121,9 +134,11 @@ def test_cycle_at_defaults_issues_incumbent_and_shadow_rows(tmp_path):
     market = PerpetualMarketStore(store)
     try:
         _seed_shape_candles(market, now=now, shape="trend")
-        # A full lab roster is open, and lab issuance is on at the
-        # defaults: shadow rows prove the resume end to end, not just
-        # the switch values.
+        # A full lab roster is open, but every family that roster
+        # could issue belongs to the retired promotion trial
+        # (2026-12-12) and lab issuance is off at the defaults, so the
+        # cycle proves the retirement end to end: the live logistic
+        # issues, and no retired family lands a shadow row.
         market.model_lab = ModelLab(store, refill_enabled=True)
         market.model_lab.review(now)
         assert market.model_lab.active(5)
@@ -131,9 +146,18 @@ def test_cycle_at_defaults_issues_incumbent_and_shadow_rows(tmp_path):
         monitor.run_once(now=now)
         monitor.run_once(now=now + timedelta(minutes=5))
         monitor.run_once(now=now + timedelta(minutes=10))
-        shadow, incumbent = _counts(store)
+        _, incumbent = _counts(store)
         assert incumbent >= 1  # the live logistic is untouched
-        assert shadow >= 1     # trial families issue again
+        # The retired trial issues nothing: not one shadow row belongs
+        # to a retired family, whatever else the cycle may issue.
+        from parlay_bot.perpetuals.model_competition import (
+            promotion_family_retired,
+        )
+
+        with store.connect() as conn:
+            issued_families = [row["family"] for row in conn.execute(
+                "SELECT DISTINCT family FROM rival_model_shadow_forecasts")]
+        assert not [f for f in issued_families if promotion_family_retired(f)]
     finally:
         store.close()
 

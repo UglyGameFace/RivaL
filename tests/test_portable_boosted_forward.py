@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from parlay_bot.perpetuals import model_competition
 from parlay_bot.perpetuals.family_governance import FamilyPromotion
 from parlay_bot.perpetuals.features import LabeledExample
 from parlay_bot.perpetuals.forward_audit import ForwardAccuracyMonitor
@@ -117,8 +118,18 @@ def test_tampered_or_cross_contract_historical_tree_is_never_eligible():
 
 
 def test_exact_source_boosted_artifact_issues_immutable_future_paper_forecast(
-    learning_store,
+    learning_store, monkeypatch,
 ):
+    # Machinery test: a verified boosted artifact issuing through the
+    # funnel. The 2026-12-12 funnel retirement of the boosted_ class
+    # is lifted here; it has its own tests
+    # (tests/test_dead_family_retirement.py).
+    monkeypatch.setattr(
+        model_competition, "funnel_family_retired", lambda family: False)
+    from parlay_bot.perpetuals import family_governance
+
+    monkeypatch.setattr(
+        family_governance, "promotion_family_retired", lambda family: False)
     hot = learning_store
     market = PerpetualMarketStore(hot)
     ForwardAccuracyMonitor(market).initialize()

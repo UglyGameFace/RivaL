@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from parlay_bot.perpetuals import family_governance
 from parlay_bot.perpetuals.family_governance import (
     MAX_INVALID_RATE,
     QUOTE_RECORDER_START,
@@ -12,6 +13,16 @@ from parlay_bot.perpetuals.family_governance import (
     quote_recorder_start,
     valid_records_ok,
 )
+
+
+@pytest.fixture(autouse=True)
+def _trial_live_for_machinery_tests(monkeypatch):
+    """These tests exercise the promotion gate's mechanics end to end.
+    The owner-ordered promotion-trial retirement (2026-12-12) is lifted
+    here so the gate is tested on its own terms; the retirement overlay
+    has its own tests (tests/test_dead_family_retirement.py)."""
+    monkeypatch.setattr(
+        family_governance, "promotion_family_retired", lambda family: False)
 from parlay_bot.perpetuals.family_quotes import FamilyQuoteShadow
 from parlay_bot.perpetuals.forward_audit import ForwardAccuracyMonitor
 from parlay_bot.perpetuals.live_quotes import (

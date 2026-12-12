@@ -31,7 +31,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from parlay_bot.discord_app.out_the_gate import live_lean
-from parlay_bot.perpetuals import forward_audit, regime_live_model
+from parlay_bot.perpetuals import family_governance, forward_audit, regime_live_model
 from parlay_bot.perpetuals.family_governance import FamilyPromotion
 from parlay_bot.perpetuals.features import LabeledExample
 from parlay_bot.perpetuals.forward_audit import MODEL as FORWARD_MODEL
@@ -465,8 +465,8 @@ def test_kill_switches_independent_in_cycle(tmp_path, monkeypatch):
     """Flag on: the cycle issues live rows for both families. Each flag off
     stops only its own family, while the other family and the incumbent
     keep running."""
-    assert forward_audit.ISSUE_REGIME_LIVE_V1_CHALLENGERS is True  # trials resumed 2026-11-25
-    assert forward_audit.ISSUE_REGIME_LIVE_FAST_V1_CHALLENGERS is True  # trials resumed 2026-11-25
+    assert forward_audit.ISSUE_REGIME_LIVE_V1_CHALLENGERS is False  # retired 2026-12-12; forced on below for the control
+    assert forward_audit.ISSUE_REGIME_LIVE_FAST_V1_CHALLENGERS is False  # retired 2026-12-12; forced on below for the control
     now = datetime.now(UTC)
     store = SQLiteHotStore(tmp_path / "live-cycle.sqlite")
     market = PerpetualMarketStore(store)
@@ -578,8 +578,8 @@ def test_live_call_exception_never_blocks_incumbent(tmp_path, monkeypatch):
 def test_offline_regime_v2_retired():
     """Kill switch off and no longer in the weekly training loop."""
     assert forward_audit.ISSUE_REGIME_V2_CHALLENGERS is False
-    assert forward_audit.ISSUE_REGIME_LIVE_V1_CHALLENGERS is True  # trials resumed 2026-11-25
-    assert forward_audit.ISSUE_REGIME_LIVE_FAST_V1_CHALLENGERS is True  # trials resumed 2026-11-25
+    assert forward_audit.ISSUE_REGIME_LIVE_V1_CHALLENGERS is False  # retired 2026-12-12
+    assert forward_audit.ISSUE_REGIME_LIVE_FAST_V1_CHALLENGERS is False  # retired 2026-12-12
     from parlay_bot.research import weekly_archive
 
     assert not hasattr(weekly_archive, "regime2_training")
@@ -679,7 +679,12 @@ def test_selected_continuity_branch(tmp_path):
 
 # --- evaluate(): artifact + Route B qualification on the subset ----------------
 
-def test_evaluate_records_live_artifact_no_pin_filter(tmp_path):
+def test_evaluate_records_live_artifact_no_pin_filter(tmp_path, monkeypatch):
+    # Machinery test: the gate's mechanics through this family. The
+    # 2026-12-12 retirement is lifted here; it has its own tests
+    # (tests/test_dead_family_retirement.py).
+    monkeypatch.setattr(
+        family_governance, "promotion_family_retired", lambda family: False)
     """Two graded rows under DIFFERENT weights SHAs both count toward the
     family's evidence: there is no D14 pin filter for a live learner,
     whose weights move by design. The artifact's graded count is the
@@ -725,7 +730,10 @@ def test_evaluate_records_live_artifact_no_pin_filter(tmp_path):
         store.close()
 
 
-def test_promotion_qualifies_on_live_subset(learning_store):
+def test_promotion_qualifies_on_live_subset(learning_store, monkeypatch):
+    # Machinery test, as in test_evaluate_records_live_artifact_no_pin_filter.
+    monkeypatch.setattr(
+        family_governance, "promotion_family_retired", lambda family: False)
     """Route B on the issued subset: 168 winning targets, full quote
     coverage, after-cost proofs pass -> promoted_paper, selected()
     serves it, and the receipt preserves the weights SHA."""

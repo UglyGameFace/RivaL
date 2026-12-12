@@ -64,13 +64,26 @@ def _run_acceptance(store, now):
              reference.isoformat(),100.0,now.isoformat(),now.isoformat(),
              .60,.50,100),
         )
-        assert comp.issue(
-            conn, samples=_samples(now), features=(.3,)*10,
-            now=now, venue="hyperliquid", contract="BTC", quote="USDC",
-            asset="BTC", horizon=5, reference_opened_at=reference,
-            target_opened_at=now, issued_at=now,
-            incumbent_up=.60, baseline_up=.50,
-        ) == 2
+        # Acceptance machinery: the base pair issuing through the
+        # funnel is the fixture under test. The pair is funnel-retired
+        # in production (2026-12-12); lift that overlay for this call
+        # only -- the retirement has its own tests
+        # (tests/test_dead_family_retirement.py).
+        from unittest import mock
+
+        from parlay_bot.perpetuals import model_competition
+
+        with mock.patch.object(
+            model_competition, "funnel_family_retired", lambda family: False,
+        ):
+            issued_rows = comp.issue(
+                conn, samples=_samples(now), features=(.3,)*10,
+                now=now, venue="hyperliquid", contract="BTC", quote="USDC",
+                asset="BTC", horizon=5, reference_opened_at=reference,
+                target_opened_at=now, issued_at=now,
+                incumbent_up=.60, baseline_up=.50,
+            )
+        assert issued_rows == 2
     with store.connect() as conn:
         forecasts = conn.execute(
             "SELECT * FROM rival_model_shadow_forecasts ORDER BY family"

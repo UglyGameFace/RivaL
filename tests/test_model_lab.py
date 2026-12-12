@@ -351,6 +351,13 @@ def test_the_forecast_cycle_issues_lab_calls_beside_the_incumbent(tmp_path, monk
     # exercises the on-path, so it opts in explicitly (house pattern).
     monkeypatch.setattr(forward_audit, "ISSUE_LAB_CHALLENGERS", True)
     monkeypatch.setattr(forward_audit, "ISSUE_COMPETITION_CHALLENGERS", True)
+    # The lab classes are also funnel-retired (2026-12-12); lift that
+    # overlay too -- the retirement has its own tests
+    # (tests/test_dead_family_retirement.py).
+    from parlay_bot.perpetuals import model_competition
+
+    monkeypatch.setattr(
+        model_competition, "funnel_family_retired", lambda family: False)
     now = datetime.now(UTC)
     store = SQLiteHotStore(tmp_path / "lab-cycle.sqlite")
     market = PerpetualMarketStore(store)

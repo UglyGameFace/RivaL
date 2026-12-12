@@ -1,8 +1,21 @@
 """The trial table: one honest row per model, readable on a phone."""
 from __future__ import annotations
 
+import pytest
+
 from parlay_bot.discord_app import trial_board
 from parlay_bot.discord_app.trial_board import TrialRow, fold, leader_line, short_name, table
+
+
+@pytest.fixture(autouse=True)
+def _trial_live_for_machinery_tests(monkeypatch):
+    """These tests exercise the board's folding/counting machinery on
+    era fixtures. The owner-ordered promotion-trial retirement
+    (2026-12-12) is lifted here so the machinery is tested on its own
+    terms; the retirement overlay has its own tests
+    (tests/test_dead_family_retirement.py)."""
+    monkeypatch.setattr(
+        trial_board, "_promotion_retired", lambda family: False)
 
 
 def _grouped(text: str) -> list[tuple[str, list[str]]]:
@@ -348,16 +361,21 @@ def test_issuance_off_follows_the_forward_audit_switches(monkeypatch):
     from parlay_bot.discord_app.trial_board import issuance_off
     from parlay_bot.perpetuals import forward_audit
 
-    # Trials resumed 2026-11-25: every switch the 2026-11-19 stop
-    # (PR #704) turned off is on again at the shipped defaults.
+    # At the shipped defaults the funnel's own switches are on; the
+    # families retired on 2026-12-12 are off at their own switches
+    # (cross_all_v1 shares the cross switch, as _FAMILY_ISSUE_FLAGS
+    # has always mapped it).
     assert not issuance_off("gaussian_nb_v1")
     assert not issuance_off("knn21_v1")
     assert not issuance_off("pooled_5m_1273de73aa15")
-    assert not issuance_off("lab_5m_24a17f9781")
-    assert not issuance_off("cross_all_v1")
-    assert not issuance_off("calib_incumbent_v1")
     assert not issuance_off("some_future_family_v1")
-    # Families retired before the stop stay off on their own records.
+    # Families retired before the stop stay off on their own records,
+    # joined on 2026-12-12 by the lab designs, the calibrated
+    # incumbent and both cross families at their own switches.
+    assert issuance_off("lab_5m_24a17f9781")
+    assert issuance_off("calib_incumbent_v1")
+    assert issuance_off("cross_all_v1")
+    assert issuance_off("cross_v1")
     assert issuance_off("flow_v1")
     assert issuance_off("liq_v1")
     assert issuance_off("regime_v2")

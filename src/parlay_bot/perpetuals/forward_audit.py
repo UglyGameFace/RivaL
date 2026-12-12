@@ -153,7 +153,12 @@ ISSUE_GBM_V1_CHALLENGERS = True
 # never serves until Route B promotes it. Kill switch for issuance;
 # serving is gated separately by promotion. Existing rows keep settling
 # either way.
-ISSUE_REGIME_V1_CHALLENGERS = True
+# RETIRED 2026-12-12 on the owner's dead-family retirement order: the
+# switch is off, so no new regime_v1 rows are issued; existing rows
+# keep settling. The family is in
+# model_competition.RETIRED_PROMOTION_FAMILIES; flip back only with a
+# fresh owner decision.
+ISSUE_REGIME_V1_CHALLENGERS = False
 # regime_wild_v1 shadow issuance (audit Step 5, 2026-11-10): the
 # wild-only challenger issues the incumbent's own call as a shadow
 # forecast only when the market-condition stamp recorded at issuance
@@ -162,7 +167,12 @@ ISSUE_REGIME_V1_CHALLENGERS = True
 # it. Kill switch for issuance; serving is gated separately by
 # promotion. Existing rows keep settling either way. The family starts
 # with no track record and proves nothing until 150 targets + 21 days.
-ISSUE_REGIME_WILD_V1_CHALLENGERS = True
+# RETIRED 2026-12-12 on the owner's dead-family retirement order: the
+# switch is off, so no new regime_wild_v1 rows are issued; existing
+# rows keep settling. The family is in
+# model_competition.RETIRED_PROMOTION_FAMILIES; flip back only with a
+# fresh owner decision.
+ISSUE_REGIME_WILD_V1_CHALLENGERS = False
 # regime_v2 shadow issuance (spec rival-regime-v2-spec-20261108, D6):
 # the trending-subset trained logistic issues shadow forecasts only on
 # trending cycles (same frozen gate) AND only when a pinned artifact is
@@ -206,8 +216,13 @@ ISSUE_FACTORY_TIMING_CHALLENGERS = True
 # switch per family (default True); serving is gated separately by
 # promotion. Existing rows keep settling either way. Regime_v1 keeps
 # issuing as the control.
-ISSUE_REGIME_LIVE_V1_CHALLENGERS = True
-ISSUE_REGIME_LIVE_FAST_V1_CHALLENGERS = True
+# RETIRED 2026-12-12 on the owner's dead-family retirement order: both
+# switches are off, so no new regime_live rows are issued; existing
+# rows keep settling. The families are in
+# model_competition.RETIRED_PROMOTION_FAMILIES; flip back only with a
+# fresh owner decision.
+ISSUE_REGIME_LIVE_V1_CHALLENGERS = False
+ISSUE_REGIME_LIVE_FAST_V1_CHALLENGERS = False
 # Cross-exchange shadow issuance (cross_model.py, 2026-11-10): cross_v1 is
 # one learner per coin and horizon that reads every exchange at once;
 # cross_all_v1 shares one learner per horizon across coins. Both issue the
@@ -215,7 +230,12 @@ ISSUE_REGIME_LIVE_FAST_V1_CHALLENGERS = True
 # once a learner has a day of graded lessons, and never serve until Route B
 # promotes them. One kill switch for issuance and learning of both;
 # existing rows keep settling either way.
-ISSUE_CROSS_V1_CHALLENGERS = True
+# RETIRED 2026-12-12 on the owner's dead-family retirement order: the
+# switch is off, so no new cross_v1 / cross_all_v1 rows are issued;
+# existing rows keep settling. The families are in
+# model_competition.RETIRED_PROMOTION_FAMILIES; flip back only with a
+# fresh owner decision.
+ISSUE_CROSS_V1_CHALLENGERS = False
 # The Model Lab (model_lab.py, 2026-11-11): RivaL's own search for better
 # models. Up to SLOTS_PER_HORIZON live-learning designs per timeframe; a
 # closed design is replaced by one the lab has never tried. Test-only like
@@ -224,6 +244,11 @@ ISSUE_CROSS_V1_CHALLENGERS = True
 # (calibrated_challenger.refit_in_background). Tests turn it off to stay
 # deterministic.
 CALIBRATED_REFIT_IN_BACKGROUND = True
+# RETIRED 2026-12-12 on the owner's dead-family retirement order: the
+# lab issuance switch is off (the lab artifact classes are also
+# funnel-retired in model_competition), so no new lab rows are issued;
+# existing rows keep settling. Flip back only with a fresh owner
+# decision.
 _NO_TRADE_SETTLE_SQL = """UPDATE perp_forward_audit
        SET settled_at=?, outcome_up=NULL, realized_close=?,
            model_brier=NULL, baseline_brier=NULL
@@ -236,12 +261,17 @@ _GRADED_SETTLE_SQL = """UPDATE perp_forward_audit
        WHERE venue=? AND contract=? AND quote=?
          AND horizon_minutes=? AND model_version=?
          AND reference_opened_at=? AND settled_at IS NULL"""
-ISSUE_LAB_CHALLENGERS = True
+ISSUE_LAB_CHALLENGERS = False
 # Calibrated incumbent shadow issuance (calibrated_challenger.py): the
 # Platt-refit clone of the incumbent issues beside the live model on its
 # own rows. Kill switch for issuance only; the refit keeps running and
 # existing rows keep settling either way.
-ISSUE_CALIBRATED_CHALLENGERS = True
+# RETIRED 2026-12-12 on the owner's dead-family retirement order: the
+# switch is off, so no new calib_incumbent_v1 rows are issued; existing
+# rows keep settling. The family is in
+# model_competition.RETIRED_PROMOTION_FAMILIES; flip back only with a
+# fresh owner decision.
+ISSUE_CALIBRATED_CHALLENGERS = False
 # Pooled multi-year ("6-year") shadow issuance: _pooled_calls rows enter
 # the same competition ledger as every other challenger family. Kill
 # switch for issuance only; existing rows keep settling either way.

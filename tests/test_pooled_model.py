@@ -222,9 +222,16 @@ def test_registry_serves_newest_passing_model_only(tmp_path):
         store.close()
 
 
-def test_pooled_prediction_enters_shadow_ledger(tmp_path):
+def test_pooled_prediction_enters_shadow_ledger(tmp_path, monkeypatch):
+    from parlay_bot.perpetuals import model_competition
     from parlay_bot.perpetuals.model_competition import ShadowModelCompetition
     from parlay_bot.storage.hot import SQLiteHotStore
+
+    # Machinery test: a fresh pooled design entering the ledger. The
+    # 2026-12-12 funnel retirement of the pooled_ class is lifted here;
+    # it has its own tests (tests/test_dead_family_retirement.py).
+    monkeypatch.setattr(
+        model_competition, "funnel_family_retired", lambda family: False)
 
     store = SQLiteHotStore(tmp_path / "shadow.sqlite")
     try:

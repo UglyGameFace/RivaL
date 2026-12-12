@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from parlay_bot.perpetuals import family_governance
 from parlay_bot.perpetuals.family_governance import FamilyPromotion
 from parlay_bot.perpetuals.family_quotes import FamilyQuoteShadow
@@ -12,6 +14,16 @@ from parlay_bot.perpetuals.proof_progress import proof_progress
 from parlay_bot.perpetuals.xmarket_model import XmarketModelSet, model_sha256
 from tests.test_family_cost_promotion import _seed
 from tests.xmarket_fixtures import valid_doc
+
+
+@pytest.fixture(autouse=True)
+def _trial_live_for_machinery_tests(monkeypatch):
+    """These tests exercise the promotion gate's mechanics end to end.
+    The owner-ordered promotion-trial retirement (2026-12-12) is lifted
+    here so the gate is tested on its own terms; the retirement overlay
+    has its own tests (tests/test_dead_family_retirement.py)."""
+    monkeypatch.setattr(
+        family_governance, "promotion_family_retired", lambda family: False)
 
 
 def _rows(conn, family, targets, sha):

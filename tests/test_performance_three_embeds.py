@@ -158,7 +158,12 @@ def test_sections_carry_every_number_from_the_old_card():
     assert "**5m** · **Trend learn** +7.1 edge · 140 results over 3 days, not proven yet" in text
     assert "**15m** · **6-year** +8.0 edge · 696 results over 8 days, not proven yet" in text
     assert "**60m** · **6-year** +23.4 edge · 171 results over 8 days, not proven yet" in text
-    assert "12 designs testing" in text and "0 closed so far" in text
+    # Lab issuance is off at the shipped defaults (the lab classes
+    # were retired with the dead promotion trial, 2026-12-12), so the
+    # lab line states the freeze instead of implying live testing.
+    assert "paused — issuance is off" in text
+    assert "its 12 open designs are frozen" in text
+    assert "0 closed so far" in text
     assert "Lab 2e87c2" not in text
     # Contest table (Contests).
     assert "Pooled 5ee9" in _all_text({"c": sections["contests"]})

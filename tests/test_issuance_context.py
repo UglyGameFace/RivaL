@@ -13,6 +13,8 @@ import math
 import random
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from parlay_bot.perpetuals import model_competition
 from parlay_bot.perpetuals.forward_audit import MODEL, ForwardAccuracyMonitor
 from parlay_bot.perpetuals.issuance_context import dc_leg_state, issuance_context
@@ -20,6 +22,17 @@ from parlay_bot.perpetuals.market_store import PerpetualMarketStore
 from parlay_bot.perpetuals.model_competition import ShadowModelCompetition
 from parlay_bot.research.volcal_features import dc_leg_series
 from tests.test_model_competition import _samples
+
+
+@pytest.fixture(autouse=True)
+def _trial_live_for_machinery_tests(monkeypatch):
+    """These tests exercise the issuance funnel's context capture
+    through the base competition pair. The owner-ordered funnel
+    retirement (2026-12-12) is lifted here so the funnel is tested on
+    its own terms; the retirement overlay has its own tests
+    (tests/test_dead_family_retirement.py)."""
+    monkeypatch.setattr(
+        model_competition, "funnel_family_retired", lambda family: False)
 
 
 def _candles(closes):

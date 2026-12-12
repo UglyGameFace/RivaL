@@ -73,6 +73,17 @@ from parlay_bot.storage.hot import SQLiteHotStore
 from tests.test_family_cost_promotion import _seed
 from tests.test_promotion_driver import NOW, _scope_row, _seed_candle
 
+# This scenario replays the worker environment for the live promotion
+# path; the owner-ordered promotion-trial retirement (2026-12-12) is
+# lifted so the seeded trial evaluates exactly as it did before the
+# retirement. The overlay itself has its own tests
+# (tests/test_dead_family_retirement.py).
+import parlay_bot.perpetuals.family_governance as _fg
+import parlay_bot.perpetuals.model_competition as _mc
+
+_mc.promotion_family_retired = lambda family: False
+_fg.promotion_family_retired = lambda family: False
+
 with tempfile.TemporaryDirectory() as tmp:
     store = SQLiteHotStore(Path(tmp) / "worker.sqlite")
     try:

@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from parlay_bot.perpetuals import model_competition
 from parlay_bot.perpetuals.features import LabeledExample
 from parlay_bot.perpetuals.forward_audit import MODEL, ForwardAccuracyMonitor
 from parlay_bot.perpetuals.market_store import PerpetualMarketStore
@@ -16,6 +17,19 @@ from parlay_bot.perpetuals.model_competition import (
     shadow_family_retired,
     shadow_predictions,
 )
+
+
+@pytest.fixture(autouse=True)
+def _trial_live_for_machinery_tests(monkeypatch):
+    """These tests exercise the issuance/settlement machinery itself,
+    through the families that machinery natively fits. The owner-ordered
+    promotion-trial retirement (2026-12-12) is lifted here so the
+    machinery is tested on its own terms; the retirement overlay has
+    its own tests (tests/test_dead_family_retirement.py)."""
+    monkeypatch.setattr(
+        model_competition, "promotion_family_retired", lambda family: False)
+    monkeypatch.setattr(
+        model_competition, "funnel_family_retired", lambda family: False)
 
 
 def _samples(*, now, venue="hyperliquid"):

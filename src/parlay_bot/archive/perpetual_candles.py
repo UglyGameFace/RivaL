@@ -140,8 +140,7 @@ class PerpetualColdArchiveService:
             end = (
                 datetime.fromisoformat(str(earliest["m"])) + self.SWEEP_WINDOW
             ).isoformat()
-        if end > bound:
-            end = bound
+        end = min(end, bound)
         found = self._first_unarchived(conn, end, start)
         if found is not None:
             # The window is not verified empty; the rotation re-probes it

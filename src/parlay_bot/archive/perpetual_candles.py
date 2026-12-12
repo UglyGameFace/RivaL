@@ -87,6 +87,12 @@ class PerpetualColdArchiveService:
     # 15 minutes, even when newer candles keep arriving, and drain any
     # discovered older backfill before resuming forward progress.
     EMPTY_SWEEP_PAUSE = timedelta(minutes=15)
+    # One sweep call probes at most this much closed_at history (see
+    # _sweep_step), so a single statement's cost is bounded by one window
+    # of candles instead of the whole archived prefix. The window start
+    # rotates; a full rotation still revisits every candle below the
+    # cutoff, so older backfills remain discoverable.
+    SWEEP_WINDOW = timedelta(days=7)
 
     def _first_unarchived(self, conn, cutoff: str, start: str):
         return conn.execute(
@@ -103,6 +109,46 @@ class PerpetualColdArchiveService:
             """,
             (cutoff, start),
         ).fetchone()
+
+    def _sweep_step(self, conn, bound: str):
+        """Probe one bounded window of the periodic backfill sweep.
+
+        The sweep discovers unarchived candles behind the resume cursor.
+        Probing it from the start of the table costs one anti-join check
+        per already-archived candle: measured live on 2026-12-12 at
+        495,375 receipt probes and ~7 s for a single hourly statement,
+        growing with the archived prefix toward the 60 s background
+        statement limit. The sweep therefore rotates through the table
+        in SWEEP_WINDOW slices of closed_at, one slice per call: batch
+        selection is unchanged, every candle below the cutoff is still
+        revisited once per rotation, and no statement walks more than
+        one window of candles.
+        """
+        pos = getattr(self, "_sweep_pos", "")
+        if pos:
+            start = pos
+            end = (datetime.fromisoformat(pos) + self.SWEEP_WINDOW).isoformat()
+        else:
+            start = ""
+            earliest = conn.execute(
+                "SELECT min(closed_at) AS m FROM perp_market_candles "
+                "WHERE closed_at < ?",
+                (bound,),
+            ).fetchone()
+            if earliest is None or earliest["m"] is None:
+                return None
+            end = (
+                datetime.fromisoformat(str(earliest["m"])) + self.SWEEP_WINDOW
+            ).isoformat()
+        if end > bound:
+            end = bound
+        found = self._first_unarchived(conn, end, start)
+        if found is not None:
+            # The window is not verified empty; the rotation re-probes it
+            # until the discovered backfill has drained.
+            return found
+        self._sweep_pos = "" if end >= bound else end
+        return None
 
     def _next_batch(self, *, cutoff: datetime, max_rows: int) -> CandleArchiveBatch | None:
         if cutoff.tzinfo is None:
@@ -126,7 +172,7 @@ class PerpetualColdArchiveService:
             if first is None and (
                 last_sweep is None or wall - last_sweep >= self.EMPTY_SWEEP_PAUSE
             ):
-                first = self._first_unarchived(conn, bound, "")
+                first = self._sweep_step(conn, bound)
                 self._last_sweep_at = wall
                 self._empty_sweep_at = wall if first is None else None
                 if first is not None and resume and str(first["closed_at"]) < resume:
@@ -136,7 +182,7 @@ class PerpetualColdArchiveService:
             if first is None and getattr(self, "_empty_sweep_at", None) is None:
                 # A prior sweep found work, so an older backfill could have
                 # arrived behind the cursor. Do not defer its first check.
-                first = self._first_unarchived(conn, bound, "")
+                first = self._sweep_step(conn, bound)
                 self._last_sweep_at = wall
                 self._empty_sweep_at = wall if first is None else None
                 if first is not None and resume and str(first["closed_at"]) < resume:

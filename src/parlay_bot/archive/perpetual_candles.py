@@ -149,6 +149,21 @@ class PerpetualColdArchiveService:
         self._sweep_pos = "" if end >= bound else end
         return None
 
+    def _sweep(self, conn, bound: str):
+        """One sweep invocation: a single window while a resume cursor
+        exists (forward progress rides the cursor; the sweep is only the
+        backfill net), but at a fresh start, when no batch has been
+        selected yet this process, forward progress depends on the sweep
+        finding the first unarchived candle — so keep stepping through
+        the rotation, one bounded statement per window, until it is
+        found or the rotation completes."""
+        found = self._sweep_step(conn, bound)
+        if found is not None or getattr(self, "_resume_closed_at", ""):
+            return found
+        while found is None and getattr(self, "_sweep_pos", ""):
+            found = self._sweep_step(conn, bound)
+        return found
+
     def _next_batch(self, *, cutoff: datetime, max_rows: int) -> CandleArchiveBatch | None:
         if cutoff.tzinfo is None:
             raise ValueError("cutoff must be timezone-aware")
@@ -171,7 +186,7 @@ class PerpetualColdArchiveService:
             if first is None and (
                 last_sweep is None or wall - last_sweep >= self.EMPTY_SWEEP_PAUSE
             ):
-                first = self._sweep_step(conn, bound)
+                first = self._sweep(conn, bound)
                 self._last_sweep_at = wall
                 self._empty_sweep_at = wall if first is None else None
                 if first is not None and resume and str(first["closed_at"]) < resume:
@@ -181,7 +196,7 @@ class PerpetualColdArchiveService:
             if first is None and getattr(self, "_empty_sweep_at", None) is None:
                 # A prior sweep found work, so an older backfill could have
                 # arrived behind the cursor. Do not defer its first check.
-                first = self._sweep_step(conn, bound)
+                first = self._sweep(conn, bound)
                 self._last_sweep_at = wall
                 self._empty_sweep_at = wall if first is None else None
                 if first is not None and resume and str(first["closed_at"]) < resume:

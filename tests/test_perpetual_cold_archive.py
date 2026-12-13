@@ -313,3 +313,47 @@ def test_older_backfills_are_drained_even_when_newer_candles_arrive(tmp_path):
     service._mark_archived(next_batch, now)
     assert service._next_batch(cutoff=cutoff, max_rows=10).venue == "gate"
     store.close()
+
+
+def test_sweep_rotates_in_bounded_windows_and_still_finds_backfill(
+    tmp_path, monkeypatch,
+):
+    store, _, service = _setup(tmp_path)
+    now = datetime(2026, 10, 28, 20, tzinfo=UTC)
+    cutoff = now - timedelta(days=14)
+    anchor = now - timedelta(days=60)
+    _insert(store, opened=anchor, venue="gate")
+    _insert(store, opened=now - timedelta(days=50), venue="gate")
+    first = service._next_batch(cutoff=cutoff, max_rows=10)
+    assert first is not None
+    service._mark_archived(first, now)
+    second = service._next_batch(cutoff=cutoff, max_rows=10)
+    assert second is not None
+    service._mark_archived(second, now)
+    # A backfill lands behind the resume cursor, in the second window of
+    # the sweep rotation (the first window covers anchor..anchor+7d).
+    _insert(store, opened=now - timedelta(days=52), venue="okx")
+    probes = []
+    real = service._first_unarchived
+
+    def recorded(conn, bound, start):
+        probes.append((bound, start))
+        return real(conn, bound, start)
+
+    monkeypatch.setattr(service, "_first_unarchived", recorded)
+    service._last_sweep_at = datetime.now(UTC) - timedelta(minutes=16)
+    assert service._next_batch(cutoff=cutoff, max_rows=10) is None
+    service._last_sweep_at = datetime.now(UTC) - timedelta(minutes=16)
+    batch = service._next_batch(cutoff=cutoff, max_rows=10)
+    assert batch is not None and batch.venue == "okx"
+    # Every sweep probe stayed inside one SWEEP_WINDOW: probes against the
+    # full cutoff are the resume-cursor path, not the sweep.
+    sweep_probes = [(b, s) for b, s in probes if b != cutoff.isoformat()]
+    assert sweep_probes
+    assert any(start for _, start in sweep_probes)  # rotation advanced
+    for bound, start in sweep_probes:
+        begin = datetime.fromisoformat(start) if start else anchor
+        assert datetime.fromisoformat(bound) - begin <= (
+            PerpetualColdArchiveService.SWEEP_WINDOW + timedelta(minutes=5)
+        )
+    store.close()

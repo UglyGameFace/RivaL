@@ -56,7 +56,6 @@ from parlay_bot.perpetuals.n1_forward_evaluation import (
     observation_from_record,
     observation_record,
     snapshot_digest,
-    surviving_prefix,
 )
 
 MARKER = "RIVAL_N1_FORWARD_EVALUATION="
@@ -100,16 +99,18 @@ def _stamp_key(stamp) -> str:
     return _as_utc(stamp).isoformat()
 
 
-def _load_checkpoints(path: Path) -> list[dict]:
-    """Read checkpoint records from a JSONL file.
+def _iter_checkpoint_records(path: Path):
+    """Yield checkpoint records from a JSONL file, one at a time.
 
     A trailing line that fails to parse is a partial write from an
-    interrupted run: it is dropped (its snapshot is simply
-    reprocessed on the next run).
+    interrupted run: iteration stops there (its snapshot is simply
+    reprocessed on the next run). Streaming keeps a long checkpoint
+    file's parsed records from ever being resident all at once --
+    the resume, verify and finalize paths below each hold at most
+    one record next to the compact grading state.
     """
     if not path.exists():
-        return []
-    records: list[dict] = []
+        return
     with path.open("rb") as handle:
         for raw in handle:
             try:
@@ -118,24 +119,60 @@ def _load_checkpoints(path: Path) -> list[dict]:
                 break
             if not isinstance(record, dict) or "snapshot_at" not in record:
                 break
-            records.append(record)
-    return records
+            yield record
 
 
-def _finalize(records: list[dict], outcomes: dict, *, now: datetime,
-              recording_start: str | None) -> dict:
-    """The report from checkpoint records alone, one hour at a time."""
+def _load_checkpoints(path: Path) -> list[dict]:
+    """Read all checkpoint records from a JSONL file (see
+    ``_iter_checkpoint_records`` for the partial-tail rule)."""
+    return list(_iter_checkpoint_records(path))
+
+
+def _fold_step(state: dict | None, record: dict) -> dict:
+    """One incremental step of ``fold_builder_state``.
+
+    Folding a single record yields that record's cumulative fields
+    with only its own appended RMSE values; carrying the running
+    list across steps reproduces the whole-list fold exactly.
+    """
+    single = fold_builder_state([record])
+    if state is not None:
+        single["calib_rmse"] = state["calib_rmse"] + single["calib_rmse"]
+    return single
+
+
+_UNSET = object()
+
+
+def _finalize_stream(path: Path, outcomes: dict, *, now: datetime,
+                     recording_start=_UNSET) -> dict:
+    """The report from the checkpoint file alone, one hour at a time.
+
+    Streams the records: the accumulator and the folded builder
+    state are the same values a whole-list finalize computes, but
+    no more than one record is resident at a time. The default
+    ``recording_start`` is the first record's stamp; callers pass it
+    explicitly when the stamp list, not the file, defines it.
+    """
     acc = SampleAccumulator()
-    for record in records:
+    state: dict | None = None
+    first_stamp: str | None = None
+    for record in _iter_checkpoint_records(path):
+        if first_stamp is None:
+            first_stamp = record["snapshot_at"]
         for obs_record in record["observations"]:
             acc.add(observation_from_record(
                 obs_record, outcomes.get(obs_record["condition_id"])))
+        state = _fold_step(state, record)
     builder = ObservationBuilder(outcomes)
-    builder.load_state(fold_builder_state(records))
+    builder.load_state(state if state is not None
+                       else fold_builder_state([]))
     report = grade_sample(
         acc.sample(), now=now,
         exclusions=dict(builder.exclusions),
         calibration=builder.stats())
+    if recording_start is _UNSET:
+        recording_start = first_stamp
     if recording_start is not None:
         report["recording_start"] = recording_start
     return report
@@ -151,12 +188,10 @@ def _emit(report: dict, args) -> int:
 def _run_incremental(conn, settings, args) -> int:
     ph = "%s" if settings.rival_storage_backend == "postgres" else "?"
     path = Path(args.checkpoint)
-    records = _load_checkpoints(path)
     if args.finalize_only:
         outcomes = _outcomes(conn)
-        report = _finalize(
-            records, outcomes, now=datetime.now(UTC),
-            recording_start=records[0]["snapshot_at"] if records else None)
+        report = _finalize_stream(
+            path, outcomes, now=datetime.now(UTC))
         return _emit(report, args)
     outcomes = _outcomes(conn)
     stamps = [r["snapshot_at"] for r in _rows(
@@ -177,29 +212,40 @@ def _run_incremental(conn, settings, args) -> int:
     # rewritten hour (any field the evaluator reads, changed in
     # place) invalidates itself and everything after it. Loading the
     # rows is cheap next to pricing them; only unprocessed or
-    # invalidated hours are ever priced.
-    expected = []
-    for stamp in stamps[:len(records)]:
-        markets = _rows(conn, market_sql, (stamp,))
-        surface = _rows(conn, surface_sql, (stamp,))
-        expected.append((_stamp_key(stamp),
-                         snapshot_digest(markets, surface)))
-    keep = surviving_prefix(records, expected)
-    records = records[:keep]
-    # Rewrite the file to exactly the surviving whole records, then
-    # append new ones as their snapshots complete.
+    # invalidated hours are ever priced. The records stream: each
+    # surviving record is written back and folded into the builder
+    # state, then dropped, so the parsed file is never resident.
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    with tmp.open("w") as handle:
-        for record in records:
-            handle.write(json.dumps(record, sort_keys=True) + "\n")
+    state: dict | None = None
+    keep = 0
+    total_obs = 0
+    stream = _iter_checkpoint_records(path)
+    try:
+        with tmp.open("w") as handle:
+            for record in stream:
+                if keep >= len(stamps):
+                    break
+                stamp = stamps[keep]
+                markets = _rows(conn, market_sql, (stamp,))
+                surface = _rows(conn, surface_sql, (stamp,))
+                if (record["snapshot_at"] != _stamp_key(stamp)
+                        or record.get("digest")
+                        != snapshot_digest(markets, surface)):
+                    break
+                handle.write(json.dumps(record, sort_keys=True) + "\n")
+                state = _fold_step(state, record)
+                total_obs += len(record["observations"])
+                keep += 1
+    finally:
+        stream.close()
     os.replace(tmp, path)
     builder = ObservationBuilder(outcomes)
-    builder.load_state(fold_builder_state(records))
-    total_obs = sum(len(r["observations"]) for r in records)
+    builder.load_state(state if state is not None
+                       else fold_builder_state([]))
     with path.open("a") as handle:
         for i, stamp in enumerate(stamps):
-            if i < len(records):
+            if i < keep:
                 continue
             markets = _rows(conn, market_sql, (stamp,))
             surface = _rows(conn, surface_sql, (stamp,))
@@ -217,7 +263,6 @@ def _run_incremental(conn, settings, args) -> int:
             handle.write(json.dumps(record, sort_keys=True) + "\n")
             handle.flush()
             os.fsync(handle.fileno())
-            records.append(record)
             total_obs += len(observations)
             done = i + 1
             if done % 25 == 0 or done == len(stamps):
@@ -225,8 +270,8 @@ def _run_incremental(conn, settings, args) -> int:
                       f"observations={total_obs}", flush=True)
     # Labels may have moved since processing; re-read for finalize.
     outcomes = _outcomes(conn)
-    report = _finalize(
-        records, outcomes, now=datetime.now(UTC),
+    report = _finalize_stream(
+        path, outcomes, now=datetime.now(UTC),
         recording_start=str(stamps[0]) if stamps else None)
     return _emit(report, args)
 

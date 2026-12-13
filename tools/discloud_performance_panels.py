@@ -13,6 +13,43 @@ from urllib import parse, request
 MARKER = "RIVAL_PERFORMANCE_PANELS="
 FILES = tuple("src/parlay_bot/discord_app/" + name + ".py"
               for name in ("home", "performance_panels", "xmarket_status"))
+WORKBENCH_FIELD = "Replay workbench"
+# The only failure text the runner may ever print verbatim: fixed strings
+# raised by this module's own checks. Remote output, SQL, and payload
+# content are never echoed — anything else prints as its type name only.
+ASSERTION_MESSAGES = (
+    "BTC renderer lifecycle unavailable",
+    "XMarket lifecycle unavailable",
+    "missing or ambiguous panel receipt",
+    "unverified renderer source or probe contract",
+    "XMarket display present in rendered Models view",
+    "unknown scope",
+    "invalid lifecycle counts",
+    "incomplete lifecycle read",
+)
+
+
+def _display_text(embeds) -> str:
+    """The rendered text the XMarket-display absence check scans.
+
+    Every part counts — descriptions and every field name and value —
+    except the Replay workbench field. That field is the grading record:
+    its candidate names are data (one graded candidate is literally named
+    "XMarket fit"), not the XMarket lifecycle display the owner had
+    removed from this view (2026-12-09). The lifecycle display renders as
+    its own field built from the lifecycle read, never inside the
+    workbench record, so excluding that one field cannot hide it — and
+    the 12 recorded lifecycle scopes checked below independently prove
+    the read itself still happens.
+    """
+    parts = []
+    for embed in embeds:
+        parts.append(embed.description or "")
+        for field in embed.fields:
+            if field.name == WORKBENCH_FIELD:
+                continue
+            parts.append(f"{field.name}\n{field.value}")
+    return "\n".join(parts)
 
 
 def host_report():
@@ -57,9 +94,7 @@ def host_report():
                 lifecycle = _cached_page_read(_xmarket_record, market, "BTC", 0,
                                                max_age_seconds=60)
                 btc_lifecycle = lifecycle
-                text = "\n".join(
-                    [e.description or "" for e in embeds]
-                    + [f"{f.name}\n{f.value}" for e in embeds for f in e.fields])
+                text = _display_text(embeds)
                 panels[section] = {
                     "embeds": len(embeds), "characters": sum(map(len, embeds)),
                     "xmarket_absent": "xmarket" not in text.lower(),
@@ -79,7 +114,11 @@ def host_report():
             # BTC before rendering needlessly doubles the acceptance workload.
             output["panels"], btc = asyncio.run(render())
             if not isinstance(btc, dict) or btc.get("status") != "recorded":
-                raise ValueError("BTC renderer lifecycle unavailable")
+                # Name the failed check in the receipt itself: a raise
+                # here never reaches the runner, which would otherwise
+                # report only a missing receipt.
+                output["probe_assertion"] = "BTC renderer lifecycle unavailable"
+                return output
             output["scopes"] = [
                 {"asset": "BTC", **scope} for scope in btc.get("scopes", [])
             ]
@@ -96,7 +135,8 @@ def host_report():
             for asset, result in zip(
                     ("ETH", "SOL", "XRP"), asyncio.run(other_assets())):
                 if not isinstance(result, dict) or result.get("status") != "recorded":
-                    raise ValueError("XMarket lifecycle unavailable")
+                    output["probe_assertion"] = "XMarket lifecycle unavailable"
+                    return output
                 output["scopes"].extend(
                     {"asset": asset, **scope} for scope in result.get("scopes", [])
                 )
@@ -114,6 +154,13 @@ def checked_report(stdout: str, expected: dict) -> dict:
     if (report.get("source_sha256") != expected or report.get("read_only") is not True
             or report.get("sends_discord_messages") is not False
             or report.get("proves_edge") is not False):
+        raise ValueError("unverified renderer source or probe contract")
+    assertion = report.get("probe_assertion")
+    if assertion is not None:
+        # The in-container probe named its own failed check; only this
+        # module's fixed strings are honoured, never remote text.
+        if assertion in ASSERTION_MESSAGES:
+            raise ValueError(assertion)
         raise ValueError("unverified renderer source or probe contract")
     panels = report["panels"]
     for key in ("models",):
@@ -145,7 +192,9 @@ def main() -> int:
         return 1
     root = Path(__file__).resolve().parents[1]
     expected = {p: hashlib.sha256((root / p).read_bytes()).hexdigest() for p in FILES}
-    program = "import json\n" + inspect.getsource(host_report) + (
+    program = ("import json\n" + f"WORKBENCH_FIELD = {WORKBENCH_FIELD!r}\n"
+               + inspect.getsource(_display_text) + "\n"
+               + inspect.getsource(host_report)) + (
         f"\nprint({MARKER!r}+json.dumps(host_report()))\n")
     encoded = base64.b64encode(gzip.compress(program.encode())).decode()
     command = ("python -c \"import base64,gzip,sys;sys.path.insert(0,'src');"
@@ -159,7 +208,12 @@ def main() -> int:
             shell = json.load(response).get("apps", {}).get("shell", {})
         result = checked_report(shell.get("stdout", ""), expected)
     except Exception as exc:  # noqa: BLE001 - never echo API errors, SQL, or credentials
-        print("Performance renderer acceptance unavailable:", type(exc).__name__)
+        if isinstance(exc, ValueError) and str(exc) in ASSERTION_MESSAGES:
+            # One of this module's own fixed assertion strings: naming it
+            # makes the failure diagnosable from the log alone.
+            print("Performance renderer acceptance failed:", str(exc))
+        else:
+            print("Performance renderer acceptance unavailable:", type(exc).__name__)
         return 1
     print("Deployed performance panel receipt:", json.dumps(result, sort_keys=True))
     print("Rendered deployed files in a read-only probe; no Discord message was sent.")

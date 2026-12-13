@@ -51,6 +51,71 @@ def test_incomplete_render_or_mutating_probe_cannot_pass(problem):
         probe.checked_report(probe.MARKER + json.dumps(report), report["source_sha256"])
 
 
+def _embed(description, fields):
+    return SimpleNamespace(description=description, fields=[
+        SimpleNamespace(name=name, value=value) for name, value in fields])
+
+
+def test_display_text_excludes_only_the_workbench_field():
+    # A graded candidate named "XMarket fit" is grading-record data, not
+    # the removed lifecycle display: it must not trip the absence check.
+    text = probe._display_text([_embed("Models", [
+        ("Replay workbench", "Passed: XMarket fit · BTC 60m."),
+        ("Comparison scope", "No scored trial comparisons yet.")])])
+    assert "xmarket" not in text.lower()
+    # The same word anywhere else in the render still counts as present.
+    text = probe._display_text([_embed("Models", [
+        ("Replay workbench", "Passed: some other candidate."),
+        ("XMarket lifecycle", "imported; waiting for first shadow")])])
+    assert "xmarket" in text.lower()
+    text = probe._display_text([_embed("XMarket lifecycle", [])])
+    assert "xmarket" in text.lower()
+
+
+def test_checked_report_names_the_in_container_assertion():
+    report = _report()
+    report["probe_assertion"] = "BTC renderer lifecycle unavailable"
+    with pytest.raises(ValueError, match="BTC renderer lifecycle unavailable"):
+        probe.checked_report(probe.MARKER + json.dumps(report), report["source_sha256"])
+    report["probe_assertion"] = "remote text is never honoured"
+    with pytest.raises(ValueError, match="unverified renderer source"):
+        probe.checked_report(probe.MARKER + json.dumps(report), report["source_sha256"])
+
+
+def _fake_console(monkeypatch, stdout):
+    import io
+
+    payload = json.dumps({"apps": {"shell": {"stdout": stdout}}}).encode()
+    monkeypatch.setattr(probe.request, "urlopen",
+                        lambda req, timeout: io.BytesIO(payload))
+    monkeypatch.setenv("DISCLOUD_TOKEN", "private-token")
+    monkeypatch.setenv("DISCLOUD_APP_ID", "private-app")
+
+
+def test_main_prints_the_named_assertion_and_nothing_remote(monkeypatch, capsys):
+    import hashlib
+    from pathlib import Path
+
+    root = Path(probe.__file__).resolve().parents[1]
+    expected = {p: hashlib.sha256((root / p).read_bytes()).hexdigest()
+                for p in probe.FILES}
+    report = {"source_sha256": expected, "read_only": True,
+              "sends_discord_messages": False, "proves_edge": False,
+              "probe_assertion": "XMarket lifecycle unavailable"}
+    _fake_console(monkeypatch, probe.MARKER + json.dumps(report))
+    assert probe.main() == 1
+    text = capsys.readouterr().out
+    assert "XMarket lifecycle unavailable" in text
+    assert "private-token" not in text
+
+
+def test_main_never_prints_unlisted_error_text(monkeypatch, capsys):
+    _fake_console(monkeypatch, probe.MARKER + "{broken remote payload")
+    assert probe.main() == 1
+    text = capsys.readouterr().out
+    assert "JSONDecodeError" in text and "broken remote payload" not in text
+
+
 def test_api_failures_never_echo_secrets_or_remote_stderr(monkeypatch, capsys):
     monkeypatch.setenv("DISCLOUD_TOKEN", "private-token")
     monkeypatch.setenv("DISCLOUD_APP_ID", "private-app")

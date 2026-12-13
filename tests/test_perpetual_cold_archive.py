@@ -357,3 +357,26 @@ def test_sweep_rotates_in_bounded_windows_and_still_finds_backfill(
             PerpetualColdArchiveService.SWEEP_WINDOW + timedelta(minutes=5)
         )
     store.close()
+
+
+def test_fresh_service_finds_first_unarchived_beyond_the_first_window(tmp_path):
+    store, drive, _service = _setup(tmp_path)
+    now = datetime(2026, 10, 28, 20, tzinfo=UTC)
+    cutoff = now - timedelta(days=14)
+    _insert(store, opened=now - timedelta(days=60), venue="gate")
+    _insert(store, opened=now - timedelta(days=45), venue="okx")
+    with store.connect() as conn:
+        conn.execute("""INSERT INTO perp_candle_archive_receipts
+            (venue,contract,quote,interval_minutes,opened_at,batch_id,archived_at)
+            SELECT venue,contract,quote,interval_minutes,opened_at,'b','x'
+            FROM perp_market_candles WHERE venue='gate'""")
+    # A fresh process has no resume cursor: the first call must walk the
+    # sweep rotation (window 1 holds only the archived candle) and still
+    # return the first unarchived candle in the same call.
+    restarted = PerpetualColdArchiveService(
+        store=store, drive=drive,
+        writer=ParquetArchiveWriter(tmp_path / "archive"),
+    )
+    batch = restarted._next_batch(cutoff=cutoff, max_rows=10)
+    assert batch is not None and batch.venue == "okx"
+    store.close()

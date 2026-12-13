@@ -47,11 +47,20 @@ Fill rules (fail-closed, counted, never invented):
 - Fees: Polymarket taker fee at the fill snapshot's own recorded
   fee_rate (``polymarket_fee``: rate * p * (1 - p) per share).
   Missing rate -> ``fee_unverified``.
-- Sell-early exit: the last snapshot strictly after the fill and at
-  or before 60s before window close; proceeds at that snapshot's
-  executable bid for the side, less the taker fee on the exit leg.
-  No such snapshot -> ``no_exit_evidence`` (the call is skipped for
-  that wallet: its exit style cannot be executed on the evidence).
+- Sell-early exit: the first snapshot at least
+  ``SELL_EARLY_MIN_HOLD_SECONDS`` (30s) after the fill and at or
+  before window close; proceeds at that snapshot's executable bid
+  for the side, less the taker fee on the exit leg. No such
+  snapshot -> ``no_exit_evidence`` (the call is skipped for that
+  wallet: its exit style cannot be executed on the evidence).
+  Spec history: until 2026-12-12 the exit was the LAST snapshot at
+  or before 60s before window close. For this brain that rule was
+  unsatisfiable by construction -- the decision time is itself 60s
+  before close (offset 840s of a 900s window), so every fill lands
+  after the exit bound and the candidate set was always empty. The
+  30s-minimum-hold / first-snapshot rule keeps the meaning (an
+  early exit that cuts exposure well before settlement) while
+  making the exit executable on recorded evidence.
 """
 from __future__ import annotations
 
@@ -74,6 +83,11 @@ DEFAULT_START_BALANCE = 50.0
 # meaningful trade and is declared ruined (simulation ends for it).
 RUIN_FLOOR_USD = 1.00
 MIN_STAKE_USD = 0.01
+# Sell-early exit: the position is held at least this long after
+# the fill before the early exit may execute (see the module
+# docstring's spec history for why the bound is anchored on the
+# fill, not on window close).
+SELL_EARLY_MIN_HOLD_SECONDS = 30
 
 # The default wallet league. Every wallet is funded the same paper
 # start (the desk-lane convention: $50.00) and stakes a percent of
@@ -228,18 +242,21 @@ def _settle(call: dict, fill: dict, fill_at: datetime, *,
         return {"proceeds": shares * (1.0 if won else 0.0),
                 "exit_fees": 0.0, "exit_price": 1.0 if won else 0.0,
                 "won": won}
-    # sell_early: last snapshot strictly after the fill, at or before
-    # 60s before window close.
+    # sell_early: first snapshot at least SELL_EARLY_MIN_HOLD_SECONDS
+    # after the fill, at or before window close. (Spec changed
+    # 2026-12-12: the previous bound -- at or before close-60s --
+    # sat at/before every possible fill for a decision at offset
+    # 840s, so no sell-early trade could ever exist.)
     close = _as_dt(call["window_close"])
-    target = close - timedelta(seconds=60)
+    earliest = fill_at + timedelta(seconds=SELL_EARLY_MIN_HOLD_SECONDS)
     candidates = []
     for snap in call["snapshots"]:
         at = _as_dt(snap["source_at"])
-        if fill_at < at <= target:
+        if earliest <= at <= close:
             candidates.append((at, snap))
     if not candidates:
         return None
-    _, snap = max(candidates, key=lambda pair: pair[0])
+    _, snap = min(candidates, key=lambda pair: pair[0])
     price = side_bid(snap, side)
     fee_rate = snap.get("fee_rate")
     fee = polymarket_fee(price, float(fee_rate)) if fee_rate is not None else 0.0

@@ -109,7 +109,8 @@ def test_latency_fill_uses_later_snapshot_price():
 
 
 def test_sell_early_exclusion_and_success():
-    # No snapshot after the fill at/before close-60s: excluded.
+    # No snapshot at least 30s after the fill: excluded (the exit
+    # style cannot be executed on the evidence, never invented).
     snaps = [_snap(840, 0.78, 0.80)]
     result = simulate_flat([_call(snapshots=snaps)], stake_usd=10.0,
                            latency_seconds=0, exit_style="sell_early",
@@ -117,10 +118,8 @@ def test_sell_early_exclusion_and_success():
     assert result["trades"] == 0
     assert result["exclusions"] == {"no_exit_evidence": 1}
     # Success path on an earlier-deciding brain (decision_offset
-    # 600): fill at the 600s snapshot, exit at the 700s bid, which is
-    # at or before close-60s (840). For the late-window brain itself
-    # (decision at 840 = close-60s) this window is structurally
-    # empty -- the exclusion count above is that measurement.
+    # 600): fill at the 600s snapshot, exit at the first snapshot at
+    # least 30s later -- the 700s bid.
     snaps = [_snap(600, 0.78, 0.80), _snap(700, 0.85, 0.87)]
     result = simulate_flat([_call(snapshots=snaps)], stake_usd=10.0,
                            latency_seconds=0, exit_style="sell_early",
@@ -129,6 +128,47 @@ def test_sell_early_exclusion_and_success():
     trade = result["ledger"][0]
     assert trade["exit_price"] == 0.85
     assert trade["net_usd"] > 0  # sold at 0.85 after buying at 0.80
+
+
+def test_sell_early_late_window_decision_now_trades():
+    # The case that was empty BY CONSTRUCTION under the pre-2026-12-12
+    # spec: the late-window brain decides at offset 840s (close-60s)
+    # and the AGGRESSIVE wallet fills 5s later, so every fill landed
+    # after the old exit bound (close-60s) and no sell-early trade
+    # could ever exist. Under the current spec (first snapshot at
+    # least 30s after the fill, no later than close) it trades.
+    snaps = [
+        _snap(840, 0.78, 0.80),   # decision snapshot
+        _snap(846, 0.82, 0.84),   # fill: first snapshot >= decision+5s
+        _snap(860, 0.98, 0.99),   # 14s after the fill: too early, skip
+        _snap(876, 0.88, 0.90),   # exactly 30s after the fill: EXIT
+        _snap(890, 0.40, 0.42),   # later and worse: must NOT be picked
+    ]
+    result = simulate_wallet([_call(snapshots=snaps)], _spec("AGGRESSIVE"),
+                             start_balance=50.0, span_days=1)
+    assert result["trades"] == 1
+    assert result["exclusions"] == {}
+    trade = result["ledger"][0]
+    assert trade["fill_price"] == 0.84
+    assert trade["exit_price"] == 0.88  # bid of the 876s snapshot
+    assert trade["net_usd"] > 0  # sold at 0.88 after buying at 0.84
+
+
+def test_sell_early_minimum_hold_and_close_bound():
+    # Only a too-early snapshot (14s after the fill) exists: excluded.
+    snaps = [_snap(840, 0.78, 0.80), _snap(846, 0.82, 0.84),
+             _snap(860, 0.98, 0.99)]
+    result = simulate_wallet([_call(snapshots=snaps)], _spec("AGGRESSIVE"),
+                             start_balance=50.0, span_days=1)
+    assert result["trades"] == 0
+    assert result["exclusions"] == {"no_exit_evidence": 1}
+    # An exit exactly at window close is allowed (at or before close).
+    snaps = [_snap(840, 0.78, 0.80), _snap(846, 0.82, 0.84),
+             _snap(900, 0.88, 0.90)]
+    result = simulate_wallet([_call(snapshots=snaps)], _spec("AGGRESSIVE"),
+                             start_balance=50.0, span_days=1)
+    assert result["trades"] == 1
+    assert result["ledger"][0]["exit_price"] == 0.88
 
 
 def test_bankroll_ruin_stops_only_the_ruined_wallet():

@@ -99,6 +99,33 @@ def _stamp_key(stamp) -> str:
     return _as_utc(stamp).isoformat()
 
 
+_CACHE_RELEASE_BYTES = 4 * 1024 * 1024
+_FADV_DONTNEED = getattr(os, "POSIX_FADV_DONTNEED", None)
+
+
+def _release_page_cache(handle, upto: int = 0) -> None:
+    """Best-effort: hand a file's cached pages back to the kernel.
+
+    The Worker container's memory wire counts page cache, and the
+    checkpoint file is large (86 MB at 444 hours): merely verifying
+    it -- one full read plus a write-back -- otherwise inflates the
+    container reading by twice the file's size and trips the wire
+    before pricing even starts (measured 2026-12-14: the container
+    read ~270 MB with the only resident process at 63 MB RSS, and
+    two relaunches died inside a minute banking nothing). Releasing
+    the cache behind the read/write position keeps the reading at
+    the process's real footprint. The hint never changes the data;
+    any platform or filesystem without it simply skips the call.
+    """
+    fadvise = getattr(os, "posix_fadvise", None)
+    if fadvise is None or _FADV_DONTNEED is None:
+        return
+    try:
+        fadvise(handle.fileno(), 0, upto, _FADV_DONTNEED)
+    except (OSError, ValueError):
+        pass
+
+
 def _iter_checkpoint_records(path: Path):
     """Yield checkpoint records from a JSONL file, one at a time.
 
@@ -112,14 +139,23 @@ def _iter_checkpoint_records(path: Path):
     if not path.exists():
         return
     with path.open("rb") as handle:
-        for raw in handle:
-            try:
-                record = json.loads(raw)
-            except ValueError:
-                break
-            if not isinstance(record, dict) or "snapshot_at" not in record:
-                break
-            yield record
+        consumed = 0
+        next_release = _CACHE_RELEASE_BYTES
+        try:
+            for raw in handle:
+                consumed += len(raw)
+                try:
+                    record = json.loads(raw)
+                except ValueError:
+                    break
+                if not isinstance(record, dict) or "snapshot_at" not in record:
+                    break
+                yield record
+                if consumed >= next_release:
+                    _release_page_cache(handle, consumed)
+                    next_release += _CACHE_RELEASE_BYTES
+        finally:
+            _release_page_cache(handle)
 
 
 def _load_checkpoints(path: Path) -> list[dict]:
@@ -237,6 +273,8 @@ def _run_incremental(conn, settings, args) -> int:
                 state = _fold_step(state, record)
                 total_obs += len(record["observations"])
                 keep += 1
+            handle.flush()
+            _release_page_cache(handle)
     finally:
         stream.close()
     os.replace(tmp, path)
@@ -263,6 +301,7 @@ def _run_incremental(conn, settings, args) -> int:
             handle.write(json.dumps(record, sort_keys=True) + "\n")
             handle.flush()
             os.fsync(handle.fileno())
+            _release_page_cache(handle)
             total_obs += len(observations)
             done = i + 1
             if done % 25 == 0 or done == len(stamps):

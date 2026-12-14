@@ -259,6 +259,8 @@ def _run_incremental(conn, settings, args) -> int:
     stream = _iter_checkpoint_records(path)
     try:
         with tmp.open("w") as handle:
+            written = 0
+            next_release = _CACHE_RELEASE_BYTES
             for record in stream:
                 if keep >= len(stamps):
                     break
@@ -269,7 +271,13 @@ def _run_incremental(conn, settings, args) -> int:
                         or record.get("digest")
                         != snapshot_digest(markets, surface)):
                     break
-                handle.write(json.dumps(record, sort_keys=True) + "\n")
+                line = json.dumps(record, sort_keys=True) + "\n"
+                handle.write(line)
+                written += len(line)
+                if written >= next_release:
+                    handle.flush()
+                    _release_page_cache(handle, written)
+                    next_release += _CACHE_RELEASE_BYTES
                 state = _fold_step(state, record)
                 total_obs += len(record["observations"])
                 keep += 1

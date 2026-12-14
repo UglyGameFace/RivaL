@@ -17,15 +17,21 @@ inside the production container, 2026-12-01):
   mostly duplicate the daily close).
 - Polymarket (Gamma): the nine Daily Up/Down series (SPX, SPY and the
   seven single names) plus the Closes Above strike ladders, each
-  discovered by TWO independent paths -- the date-name slug builder and
+  discovered by THREE independent paths -- the date-name slug builder,
   the venue's own series listing (by series id, matched on the event's
-  endDate) -- reconciled every cycle. Dual-path discovery exists
-  because of 2026-12-11: Polymarket never published the SPX/SPY daily
-  events that day (or for 2026-12-14), and the old slug-only discovery
-  recorded the absence as a normal zero, silently. A market found by
-  either path is collected; the paths disagreeing, or a series that
-  published on the previous trading day having no event today, is an
-  ALERT log line, never a quiet receipt.
+  endDate), and a scan of the venue-wide daily-close listing matched
+  by underlying identity + settlement-source text -- reconciled every
+  cycle. Multi-path discovery exists because of 2026-12-11: Polymarket
+  never published the SPX/SPY daily events that day (or for
+  2026-12-14), and the old slug-only discovery recorded the absence as
+  a normal zero, silently. The third path exists because of
+  2026-12-15: the venue moved the SPY closes-above ladder to a new
+  series/slug ("USA500 ETF", series 13301) with the same Pyth
+  Equity.US.SPY settlement -- identity matching finds a relocated
+  market with no code change. A market found by any path is collected;
+  the paths disagreeing, or a series that published inside the
+  lookback window having no event today, is an ALERT log line, never
+  a quiet receipt.
 - Yahoo Finance chart API: underlying levels for SPY, QQQ, ^GSPC, ^NDX,
   ^VIX, ES=F, NQ=F and the seven single names. Yahoo is an unofficial
   endpoint: it sits behind a replaceable-source wrapper and a non-200
@@ -240,6 +246,13 @@ class PolyClosesAboveSpec:
 # discovery path for the ladders, mirroring POLY_DUD_SERIES for DUD.
 POLY_CLOSES_ABOVE_SERIES: tuple[PolyClosesAboveSpec, ...] = (
     PolyClosesAboveSpec("SPY", 11525, "spy-daily-close-uo"),
+    # Relocation measured live 2026-12-14: the venue retired the SPY
+    # ladder's old series after 2026-12-10 and resumed it 2026-12-15
+    # under a new series/slug ("USA500 ETF closes above"), same Pyth
+    # Equity.US.SPY settlement source. Both ids stay in the table:
+    # either one finding today's event collects it, and the missing
+    # alert's expectation is the union of their publications.
+    PolyClosesAboveSpec("SPY", 13301, "usa500-etf-daily-closes-above"),
     PolyClosesAboveSpec("NVDA", 10953, "nvda-multi-strikes-weekly"),
     PolyClosesAboveSpec("AAPL", 10946, "aapl-multi-strikes-weekly"),
     PolyClosesAboveSpec("MSFT", 10947, "msft-multi-strikes-weekly"),
@@ -271,11 +284,21 @@ def poly_dud_slug(underlying: str, day: date) -> str:
             f"-{day.day}-{day.year}")
 
 
+# Extra Closes Above slug prefixes for an underlying whose ladder the
+# venue renamed (measured live 2026-12-14: SPY's ladder resumed as
+# "usa500-etf-closes-above-on-..." under series 13301).
+CLOSES_ABOVE_SLUG_ALIASES: dict[str, tuple[str, ...]] = {
+    "SPY": ("usa500-etf-closes-above",),
+}
+
+
 def poly_closes_above_slugs(underlying: str, day: date) -> tuple[str, ...]:
-    """Candidate Closes Above event slugs for ``day`` (both live shapes)."""
+    """Candidate Closes Above event slugs for ``day`` (all live shapes)."""
     when = f"{_MONTHS[day.month - 1]}-{day.day}-{day.year}"
     ticker = underlying.lower()
-    return (f"{ticker}-closes-above-on-{when}", f"{ticker}-close-above-on-{when}")
+    prefixes = [f"{ticker}-closes-above", f"{ticker}-close-above"]
+    prefixes.extend(CLOSES_ABOVE_SLUG_ALIASES.get(underlying, ()))
+    return tuple(f"{prefix}-on-{when}" for prefix in prefixes)
 
 
 def gamma_event_end_day(event) -> date | None:
@@ -307,6 +330,62 @@ def latest_series_day_before(events: list, day: date) -> date | None:
     days = [end for event in events
             if (end := gamma_event_end_day(event)) is not None and end < day]
     return max(days) if days else None
+
+
+def listing_event_for_family(events: list, *, underlying: str,
+                             family: str, day: date) -> dict | None:
+    """Today's event for one family inside the venue-wide daily listing.
+
+    The third discovery path: identity + settlement source, never the
+    slug or series id. A candidate must end on ``day`` and its markets
+    must name the underlying's own settlement feed -- the Pyth
+    Equity.US.<underlying> URL for SPY and the single names (which is
+    identity and pin in one string), or, for SPX Up/Down, a WSJ source
+    together with an S&P 500 / spx- identity in the event's own title
+    or slug (the bare WSJ URL is shared with DJIA/RUT/NYA, so the
+    source alone cannot identify SPX; a slug merely *containing*
+    "spx" is not enough either -- SpaceX trades as SPCX). The
+    "opens up or down" open-print product is a different shape and is
+    never matched as the daily close. Whatever this returns still
+    flows through ``poly_market_row``, whose pin check rejects a
+    same-named market settled from a different source.
+    """
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        if gamma_event_end_day(event) != day:
+            continue
+        slug = (_text(event.get("slug")) or "").lower()
+        title = (_text(event.get("title")) or "").lower()
+        sources = [(_text(market.get("resolutionSource")) or "")
+                   for market in event.get("markets") or []
+                   if isinstance(market, dict)]
+        if family == "dud":
+            if "opens up or down" in title or "opens-up-or-down" in slug:
+                continue
+            if "up or down" not in title and "up-or-down" not in slug:
+                continue
+            if underlying == "SPX":
+                if not (slug.startswith("spx-up-or-down")
+                        or "s&p 500" in title):
+                    continue
+                if not any("wsj.com" in source for source in sources):
+                    continue
+            elif not any(f"Equity.US.{underlying}" in source
+                         and "pyth" in source.lower()
+                         for source in sources):
+                continue
+            return event
+        if family == "closes_above":
+            if not ("closes above" in title or "closes-above" in slug
+                    or "close-above" in slug):
+                continue
+            if not any(f"Equity.US.{underlying}" in source
+                       and "pyth" in source.lower()
+                       for source in sources):
+                continue
+            return event
+    return None
 
 
 def settlement_pin(venue: str, underlying: str, family: str) -> str:
@@ -1138,33 +1217,59 @@ CREATE INDEX IF NOT EXISTS idx_stock_book_snapshots_at
             return []
         return [event for event in payload if isinstance(event, dict)]
 
+    async def _fetch_gamma_daily_listing(self, client: httpx.AsyncClient,
+                                         *, day: date) -> list:
+        """The venue-wide daily-close listing for ``day``.
+
+        The third discovery path's raw material: every event the venue
+        tagged daily-close ending today, scanned by
+        ``listing_event_for_family`` for identity + settlement-source
+        matches. One read per cycle covers all 17 families. Raises on
+        a non-200 like every other venue fetch.
+        """
+        response = await client.get(GAMMA_BASE + "/events", params={
+            "tag_slug": "daily-close",
+            "end_date_min": f"{day.isoformat()}T00:00:00Z",
+            "end_date_max": f"{day.isoformat()}T23:59:59Z",
+            "limit": 100,
+        })
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, list):
+            return []
+        return [event for event in payload if isinstance(event, dict)]
+
     @staticmethod
     def _discovery_alert(*, family: str, underlying: str, day: date,
                          via_slug: bool, via_series: bool,
+                         via_listing: bool = False,
                          series_events: list, degraded: bool) -> None:
-        """Reconcile the two discovery paths, loudly.
+        """Reconcile the three discovery paths, loudly.
 
-        Both paths found the event: silent. Exactly one found it: a
-        WARNING (one path is stale or the venue renamed something --
-        the surviving path still collects). Neither found it while a
-        path was degraded: the path-down WARNING already logged covers
-        it; absence is unproven. Neither found it with both paths
-        healthy, and the series published at least once inside the
-        lookback window: an ERROR -- a daily market vanished, the
-        2026-12-11 shape. The window condition (not "published
-        yesterday") is deliberate: a venue outage that continues past
-        one day must keep alarming every morning, not go quiet after
-        the first miss. Neither found it and the series has not
-        published at all in the window: not a going concern; quiet.
+        All paths found the event: silent. Some but not all found it:
+        a WARNING (one path is stale or the venue renamed something --
+        the surviving paths still collect). None found it while a path
+        was degraded: the path-down WARNING already logged covers it;
+        absence is unproven. None found it with every path healthy,
+        and the series published at least once inside the lookback
+        window: an ERROR -- a daily market vanished, the 2026-12-11
+        shape. The window condition (not "published yesterday") is
+        deliberate: a venue outage that continues past one day must
+        keep alarming every morning, not go quiet after the first
+        miss. None found it and the series has not published at all in
+        the window: not a going concern; quiet.
         """
-        if via_slug and via_series:
+        found = (via_slug, via_series, via_listing)
+        if all(found):
             return
-        if via_slug != via_series:
+        if any(found):
             _LOG.warning(
                 "ALERT stock polymarket discovery path disagreement "
                 "family=%s underlying=%s day=%s via_slug=%s "
-                "via_series=%s; collecting from the surviving path",
-                family, underlying, day, via_slug, via_series)
+                "via_series=%s via_listing=%s; collecting from the "
+                "surviving path",
+                family, underlying, day, via_slug, via_series,
+                via_listing)
             return
         if degraded:
             return
@@ -1173,8 +1278,8 @@ CREATE INDEX IF NOT EXISTS idx_stock_book_snapshots_at
             _LOG.error(
                 "ALERT stock polymarket discovery missing family=%s "
                 "underlying=%s day=%s: series last published on %s "
-                "but neither the slug path nor the series listing "
-                "has an event for today",
+                "but no discovery path (slug, series listing, daily "
+                "listing) has an event for today",
                 family, underlying, day, prior)
 
     async def _clob_book(self, client: httpx.AsyncClient,
@@ -1248,19 +1353,33 @@ CREATE INDEX IF NOT EXISTS idx_stock_book_snapshots_at
 
     async def capture_polymarket(self, client: httpx.AsyncClient, *,
                                  now: datetime) -> dict:
-        """Today's (ET) Up/Down + Closes Above events, dual-path.
+        """Today's (ET) Up/Down + Closes Above events, three paths.
 
-        Every family is discovered twice: by its constructed date-name
-        slug and by the venue's own series listing (series id + endDate
-        match). The paths are reconciled per underlying in
-        ``_discovery_alert``; the union of what they find is collected,
-        deduplicated by event slug and then by market id.
+        Every family is discovered three ways: by its constructed
+        date-name slug, by the venue's own series listing (series id +
+        endDate match), and by scanning the venue-wide daily-close
+        listing for an identity + settlement-source match. The paths
+        are reconciled per underlying in ``_discovery_alert``; the
+        union of what they find is collected, deduplicated by event
+        slug and then by market id.
         """
         receipt: dict = {}
         day = now.astimezone(ET).date()
         rows: list[dict] = []
         book_entries: list[dict] = []
         seen_events: set[str] = set()
+        listing_events: list = []
+        listing_degraded = False
+        try:
+            listing_events = await self._fetch_gamma_daily_listing(
+                client, day=day)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - other paths survive
+            listing_degraded = True
+            _LOG.warning(
+                "ALERT stock polymarket discovery listing path failed "
+                "day=%s error=%s", day, type(exc).__name__)
 
         def _fresh(event: dict) -> bool:
             slug = _text(event.get("slug")) or ""
@@ -1274,7 +1393,7 @@ CREATE INDEX IF NOT EXISTS idx_stock_book_snapshots_at
             slug = poly_dud_slug(spec.underlying, day)
             slug_event = None
             series_events: list = []
-            degraded = False
+            degraded = listing_degraded
             try:
                 slug_event = await self._fetch_gamma_event(client, slug)
             except asyncio.CancelledError:
@@ -1297,14 +1416,18 @@ CREATE INDEX IF NOT EXISTS idx_stock_book_snapshots_at
                     "family=dud underlying=%s day=%s error=%s",
                     spec.underlying, day, type(exc).__name__)
             series_event = series_event_for_day(series_events, day)
+            listing_event = listing_event_for_family(
+                listing_events, underlying=spec.underlying,
+                family="dud", day=day)
             self._discovery_alert(
                 family="dud", underlying=spec.underlying, day=day,
                 via_slug=slug_event is not None,
                 via_series=series_event is not None,
+                via_listing=listing_event is not None,
                 series_events=series_events, degraded=degraded)
             found = 0
             events_found = 0
-            for event in (slug_event, series_event):
+            for event in (slug_event, series_event, listing_event):
                 if event is None or not _fresh(event):
                     continue
                 events_found += 1
@@ -1323,11 +1446,13 @@ CREATE INDEX IF NOT EXISTS idx_stock_book_snapshots_at
                 receipt[slug] = {
                     "events": events_found, "rows": found,
                     "via_slug": slug_event is not None,
-                    "via_series": series_event is not None}
-        for spec in POLY_CLOSES_ABOVE_SERIES:
-            underlying = spec.underlying
+                    "via_series": series_event is not None,
+                    "via_listing": listing_event is not None}
+        for underlying in CLOSES_ABOVE_UNDERLYINGS:
+            specs = [spec for spec in POLY_CLOSES_ABOVE_SERIES
+                     if spec.underlying == underlying]
             slug_events: list[dict] = []
-            degraded = False
+            degraded = listing_degraded
             for slug in poly_closes_above_slugs(underlying, day):
                 try:
                     event = await self._fetch_gamma_event(client, slug)
@@ -1344,27 +1469,39 @@ CREATE INDEX IF NOT EXISTS idx_stock_book_snapshots_at
                     continue
                 if event is not None:
                     slug_events.append(event)
-            series_events = []
-            try:
-                series_events = await self._fetch_gamma_series_events(
-                    client, spec.series_id, day=day)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - slug path survives
-                degraded = True
-                _LOG.warning(
-                    "ALERT stock polymarket discovery series path "
-                    "failed family=closes_above underlying=%s day=%s "
-                    "error=%s", underlying, day, type(exc).__name__)
-            series_event = series_event_for_day(series_events, day)
+            series_events: list = []
+            series_event = None
+            for spec in specs:
+                try:
+                    events = await self._fetch_gamma_series_events(
+                        client, spec.series_id, day=day)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - paths survive
+                    degraded = True
+                    _LOG.warning(
+                        "ALERT stock polymarket discovery series path "
+                        "failed family=closes_above underlying=%s "
+                        "day=%s error=%s",
+                        underlying, day, type(exc).__name__)
+                    continue
+                series_events.extend(events)
+                if series_event is None:
+                    series_event = series_event_for_day(events, day)
+            listing_event = listing_event_for_family(
+                listing_events, underlying=underlying,
+                family="closes_above", day=day)
             self._discovery_alert(
                 family="closes_above", underlying=underlying, day=day,
                 via_slug=bool(slug_events),
                 via_series=series_event is not None,
+                via_listing=listing_event is not None,
                 series_events=series_events, degraded=degraded)
             candidates = list(slug_events)
             if series_event is not None:
                 candidates.append(series_event)
+            if listing_event is not None:
+                candidates.append(listing_event)
             for event in candidates:
                 if not _fresh(event):
                     continue

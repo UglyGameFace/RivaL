@@ -30,6 +30,25 @@ ASSETS = ("BTC", "ETH", "SOL", "XRP")
 SYMBOLS = {asset.lower()+"usd": asset for asset in ASSETS}
 MAX_AGE = timedelta(seconds=8)
 MAX_SAMPLE_AGE = timedelta(minutes=3)
+# Boundary-tick strike fallback (2026-12-15, faults #1/#2 of the full
+# audit): Gamma's price-to-beat is definitionally the Chainlink
+# TWAP-60s at the window boundary, and it measured exactly equal to
+# this stream's tick nearest the boundary (p90 |err| 0.64 bp on
+# healthy BTC/ETH 5m windows, max 2.95 bp on the failed-read
+# population — FIX-REPORT.md in the audit folder). Windows open on
+# 300-second boundaries for every supported horizon (15m and 60m
+# opens are 300-multiples too), so the accept path snapshots the
+# accepted tick nearest each 300s boundary per asset, and a read
+# whose notice never completes may take its strike from that tick —
+# but only within the fail-closed offset bound below: a tick farther
+# than this from the boundary is not the boundary value, and the
+# read stays missing_features instead of inventing a strike.
+BOUNDARY_INTERVAL_SECONDS = 300
+BOUNDARY_TICK_MAX_OFFSET_SECONDS = 10
+# Snapshots are a settled fact about a window open, not stream state:
+# they survive reconnects (reset() does not clear them) and are
+# pruned by age so the map stays bounded.
+BOUNDARY_TICK_RETENTION_SECONDS = 2 * 3600
 
 
 class _TransientAuthUnavailable(Exception):
@@ -61,6 +80,14 @@ class PolyBoltTWAP:
         self._creds = (api_key, secret, passphrase)
         self._ticks: dict[str, deque[TWAPTick]] = {
             asset: deque(maxlen=220) for asset in ASSETS
+        }
+        # Per-asset boundary snapshots: 300s-boundary epoch -> the
+        # accepted tick nearest that boundary (see the constants
+        # above). Separate from the deques on purpose: the deque
+        # cannot be relied on to still hold the boundary tick when a
+        # fire's capture budget ends (~240 s into the window).
+        self._boundary_ticks: dict[str, dict[int, TWAPTick]] = {
+            asset: {} for asset in ASSETS
         }
         self._sequence: int | None = None
         self._authenticated = False
@@ -219,6 +246,7 @@ class PolyBoltTWAP:
                 if stream and stamp <= stream[-1].observed_at:
                     continue
                 stream.append(tick)
+                self._note_boundary_tick(tick)
                 updated += 1
                 if self.tick_sink is not None:
                     try:
@@ -241,6 +269,50 @@ class PolyBoltTWAP:
                     "asset=%s count=%d (no keys/prices logged)", asset, updated,
                 )
         return updated
+
+    def _note_boundary_tick(self, tick: TWAPTick) -> None:
+        """Keep the accepted tick nearest each 300s window boundary.
+
+        Only ticks inside the fail-closed offset bound compete; a
+        later tick replaces the snapshot only when it sits closer to
+        the boundary. Entries older than the retention window (behind
+        the newest boundary this tick competes for) are pruned."""
+        ts = tick.observed_at.timestamp()
+        boundary = round(ts / BOUNDARY_INTERVAL_SECONDS) \
+            * BOUNDARY_INTERVAL_SECONDS
+        offset = abs(ts - boundary)
+        if offset > BOUNDARY_TICK_MAX_OFFSET_SECONDS:
+            return
+        snaps = self._boundary_ticks[tick.asset]
+        current = snaps.get(boundary)
+        if current is None or offset < abs(
+                current.observed_at.timestamp() - boundary):
+            snaps[boundary] = tick
+        cutoff = boundary - BOUNDARY_TICK_RETENTION_SECONDS
+        for old in [b for b in snaps if b < cutoff]:
+            del snaps[old]
+
+    def boundary_tick(
+        self, asset: str, boundary_at: datetime, *,
+        max_offset_seconds: float = BOUNDARY_TICK_MAX_OFFSET_SECONDS,
+    ) -> TWAPTick | None:
+        """The snapshotted stream tick nearest a window's open, or
+        None — the fail-closed answer — when no accepted tick landed
+        within ``max_offset_seconds`` of the boundary. The tick is
+        the stream's own Chainlink TWAP-60s observation, receipt hash
+        included; nothing is interpolated or carried across windows."""
+        if asset not in ASSETS:
+            return None
+        if boundary_at.tzinfo is None or boundary_at.utcoffset() is None:
+            return None
+        tick = self._boundary_ticks.get(asset, {}).get(
+            int(boundary_at.timestamp()))
+        if tick is None:
+            return None
+        if abs((tick.observed_at - boundary_at).total_seconds()) \
+                > max_offset_seconds:
+            return None
+        return tick
 
     def reference(self, notice, *, now: datetime | None = None) -> OracleReference | None:
         """Time-aligned original-price input only when 60s data is substantial."""

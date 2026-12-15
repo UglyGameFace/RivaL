@@ -303,6 +303,33 @@ def test_reference_failure_transience_matches_the_measured_split():
     assert reference_failure_is_transient(notice_found=False, reason=None)
 
 
+def test_record_for_fire_stamps_strike_source_in_evidence(tmp_path):
+    import json as _json
+
+    store, _ = _store(tmp_path)
+    market, ref = current_inputs(datetime.now(UTC))
+    measurement = TriggerLearnerMeasurement(store)
+    # A completed read on the notice's own Gamma strike.
+    assert measurement.record_for_fire(
+        fire=_fire(market), notice=market, reference=ref,
+        strike_source="gamma") == "no_weights"
+    # A completed read rescued by the boundary-tick fallback.
+    assert measurement.record_for_fire(
+        fire=_fire(market, slug="boundary-slug"), notice=market,
+        reference=ref, strike_source="boundary_tick") == "no_weights"
+    # No strike ever in play: the field is present and null.
+    assert measurement.record_for_fire(
+        fire=_fire(market, slug="bare-slug")) == "missing_features"
+    with store.connect() as conn:
+        rows = {row["slug"]: _json.loads(row["evidence_json"])
+                for row in conn.execute(
+                    "SELECT slug,evidence_json "
+                    "FROM rival_poly_trigger_learner_reads").fetchall()}
+    assert rows[market.slug]["strike_source"] == "gamma"
+    assert rows["boundary-slug"]["strike_source"] == "boundary_tick"
+    assert rows["bare-slug"]["strike_source"] is None
+
+
 def test_record_for_fire_carries_reference_attempts_in_evidence(tmp_path):
     import json as _json
 

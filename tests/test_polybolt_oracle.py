@@ -278,6 +278,121 @@ def test_reference_diagnostic_names_every_rejection_bar():
         now=now) == (None, "window_remaining")
 
 
+BOUNDARY = 1_796_184_000  # a 300s-aligned window open
+
+
+def _batch(seq, points):
+    return {
+        "v": 1, "channel": CHANNEL, "seq": seq, "snapshot": True,
+        "payload": {"symbol": "btcusd", "source": "chainlink",
+                    "data": [{
+                        "timestamp": int(ts.timestamp() * 1000),
+                        "full_accuracy_value": str(price),
+                    } for ts, price in points]},
+    }
+
+
+def _boundary_feed():
+    boundary = datetime.fromtimestamp(BOUNDARY, UTC)
+    feed = stream()
+    feed.accept({"op": "authed"}, received_at=boundary)
+    feed.accept({"op": "subscribed", "channel": CHANNEL},
+                received_at=boundary)
+    return feed, boundary
+
+
+def test_boundary_tick_supplies_strike_when_gamma_notice_incomplete():
+    feed, boundary = _boundary_feed()
+    now = boundary + timedelta(seconds=150)
+    # Ticks straddling the open: -4s (65000) and +6s are the in-bound
+    # candidates; the nearer one is the boundary value.
+    early = [(boundary + timedelta(seconds=s), 65000 + (s + 4) // 2)
+             for s in (-4, 6, 16, 26)]
+    assert feed.accept(
+        _batch(1, early),
+        received_at=boundary + timedelta(seconds=30)) == 4
+    later = [(boundary + timedelta(seconds=s), 65020 + (s - 36) // 2)
+             for s in range(36, 147, 10)]
+    assert feed.accept(_batch(2, later), received_at=now) == len(later)
+
+    tick = feed.boundary_tick("BTC", boundary)
+    assert tick is not None
+    assert tick.price == 65000
+    assert tick.observed_at == boundary - timedelta(seconds=4)
+
+    # A notice Gamma has not completed fails the diagnostic on the
+    # strike gate alone...
+    market = replace(
+        validated_market(now), issued=boundary,
+        expires=boundary + timedelta(seconds=300),
+        quote_at=now - timedelta(seconds=2), price_to_beat=None)
+    assert feed.reference_diagnostic(market, now=now) == \
+        (None, "notice_incomplete")
+    # ...and with the boundary tick as the strike, the same
+    # diagnostic validates every other bar and issues the reference.
+    rescued = replace(market, price_to_beat=tick.price)
+    reference, reason = feed.reference_diagnostic(rescued, now=now)
+    assert reason is None and reference is not None
+    from parlay_bot.perpetuals.polymarket_oracle import oracle_features
+    features = oracle_features(rescued, reference, now=now)
+    assert len(features) == 13
+    # The reference's latest price sits above the boundary strike.
+    assert features[10] > 0
+
+
+def test_boundary_tick_keeps_the_nearest_tick():
+    feed, boundary = _boundary_feed()
+    points = [(boundary + timedelta(seconds=s), 65000 + i)
+              for i, s in enumerate((-9, 2, 8))]
+    assert feed.accept(
+        _batch(1, points),
+        received_at=boundary + timedelta(seconds=30)) == 3
+    tick = feed.boundary_tick("BTC", boundary)
+    assert tick is not None
+    # The +2s tick replaced the -9s one; the +8s tick did not
+    # replace the +2s one.
+    assert tick.observed_at == boundary + timedelta(seconds=2)
+    assert tick.price == 65001
+
+
+def test_boundary_tick_fails_closed_outside_the_bound():
+    feed, boundary = _boundary_feed()
+    points = [(boundary + timedelta(seconds=s), 65000)
+              for s in (-11, 25)]
+    assert feed.accept(
+        _batch(1, points),
+        received_at=boundary + timedelta(seconds=40)) == 2
+    # Neither tick is within 10 seconds of the open: no strike.
+    assert feed.boundary_tick("BTC", boundary) is None
+    # Exactly at the bound is inside it.
+    feed, boundary = _boundary_feed()
+    assert feed.accept(
+        _batch(1, [(boundary + timedelta(seconds=10), 65001)]),
+        received_at=boundary + timedelta(seconds=40)) == 1
+    tick = feed.boundary_tick("BTC", boundary)
+    assert tick is not None and tick.price == 65001
+    # Unknown assets and naive clocks never resolve a tick.
+    assert feed.boundary_tick("DOGE", boundary) is None
+    assert feed.boundary_tick("BTC", datetime(2026, 1, 1)) is None
+
+
+def test_boundary_snapshot_survives_stream_reset():
+    feed, boundary = _boundary_feed()
+    points = [(boundary + timedelta(seconds=3), 65000)]
+    assert feed.accept(
+        _batch(1, points),
+        received_at=boundary + timedelta(seconds=30)) == 1
+    feed.reset()
+    # The snapshot is a settled fact about the window open, not
+    # stream state: a reconnect does not erase it, even though the
+    # tick deque (and with it the live reference path) restarts.
+    tick = feed.boundary_tick("BTC", boundary)
+    assert tick is not None and tick.price == 65000
+    assert feed.reference(validated_market(
+        boundary + timedelta(seconds=30)),
+        now=boundary + timedelta(seconds=30)) is None
+
+
 def test_reference_diagnostic_tick_count_span_and_volatility_bars():
     now = datetime(2026, 10, 30, 12, 2, 30, tzinfo=UTC)
     market = validated_market(now)

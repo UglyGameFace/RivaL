@@ -290,7 +290,8 @@ class TriggerLearnerMeasurement:
 
     def record_for_fire(self, *, fire: dict, notice=None,
                         reference=None, reference_reason: str | None = None,
-                        reference_attempts: int | None = None
+                        reference_attempts: int | None = None,
+                        strike_source: str | None = None
                         ) -> str:
         """Evaluate the learner for one trigger fire and store the read.
 
@@ -308,6 +309,15 @@ class TriggerLearnerMeasurement:
         made before this record (the bounded-retry count); it is
         carried in the evidence so a read's capture history is
         auditable, never silently single-shot again.
+        ``strike_source`` names where the strike carried into the
+        reference validation came from: ``gamma`` when the notice
+        carried the venue's own published price-to-beat,
+        ``boundary_tick`` when the caller substituted the stream's
+        boundary tick for a notice Gamma had not completed (the
+        2026-12-15 fallback), and None when no strike was ever in
+        play (no notice, or a capture that failed before any strike
+        was validated). Carried in the evidence like the attempt
+        count, so every rescued read is auditable as one.
         Returns the recorded learner state; never raises — a
         measurement failure is itself recorded (best effort) and
         reported as the state, because issuance must never depend on
@@ -357,6 +367,7 @@ class TriggerLearnerMeasurement:
             "reference_reason": reference_reason if reference is None
             else None,
             "reference_attempts": reference_attempts,
+            "strike_source": strike_source,
             "probability_up": read["probability_up"],
             "learner_direction": read["direction"],
             "weights_sha256": read["weights_sha256"],

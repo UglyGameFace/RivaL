@@ -1246,23 +1246,32 @@ CREATE INDEX IF NOT EXISTS idx_stock_book_snapshots_at
                          series_events: list, degraded: bool) -> None:
         """Reconcile the three discovery paths, loudly.
 
-        All paths found the event: silent. Some but not all found it:
-        a WARNING (one path is stale or the venue renamed something --
-        the surviving paths still collect). None found it while a path
-        was degraded: the path-down WARNING already logged covers it;
-        absence is unproven. None found it with every path healthy,
-        and the series published at least once inside the lookback
-        window: an ERROR -- a daily market vanished, the 2026-12-11
-        shape. The window condition (not "published yesterday") is
-        deliberate: a venue outage that continues past one day must
-        keep alarming every morning, not go quiet after the first
-        miss. None found it and the series has not published at all in
-        the window: not a going concern; quiet.
+        All paths found the event: silent. A disagreement that puts
+        collection at risk is a WARNING: the slug and series paths
+        disagreeing (one is stale or the venue renamed something --
+        the survivor still collects), or the listing path alone
+        finding an event both named paths missed (a relocation the
+        identity scan rescued). The listing path differing ALONE is
+        silent: its coverage is the venue's daily-close tag, which
+        structurally excludes some families (the non-SPY strike
+        ladders are weekly multi-strike events, never tagged
+        daily-close -- measured on the 2026-12-10 listing), so a
+        listing-only miss against two agreeing paths is expected
+        shape, not a signal. None found it while a path was degraded:
+        the path-down WARNING already logged covers it; absence is
+        unproven. None found it with every path healthy, and the
+        series published at least once inside the lookback window: an
+        ERROR -- a daily market vanished, the 2026-12-11 shape. The
+        window condition (not "published yesterday") is deliberate: a
+        venue outage that continues past one day must keep alarming
+        every morning, not go quiet after the first miss. None found
+        it and the series has not published at all in the window: not
+        a going concern; quiet.
         """
-        found = (via_slug, via_series, via_listing)
-        if all(found):
+        if via_slug and via_series and via_listing:
             return
-        if any(found):
+        if via_slug != via_series or (
+                via_listing and not via_slug and not via_series):
             _LOG.warning(
                 "ALERT stock polymarket discovery path disagreement "
                 "family=%s underlying=%s day=%s via_slug=%s "
@@ -1270,6 +1279,8 @@ CREATE INDEX IF NOT EXISTS idx_stock_book_snapshots_at
                 "surviving path",
                 family, underlying, day, via_slug, via_series,
                 via_listing)
+            return
+        if via_slug or via_series:
             return
         if degraded:
             return

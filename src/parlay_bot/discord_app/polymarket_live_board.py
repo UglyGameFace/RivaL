@@ -730,8 +730,7 @@ class LivePolymarketBoardService:
             try:
                 elapsed = max(
                     0.0,
-                    (datetime.fromisoformat(
-                        str(issued).replace("Z", "+00:00"))
+                    (datetime.fromisoformat(str(issued))
                      - datetime.fromtimestamp(
                          window_start, UTC)).total_seconds())
             except (ValueError, TypeError):

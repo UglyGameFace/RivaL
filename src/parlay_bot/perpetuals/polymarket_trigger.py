@@ -87,6 +87,13 @@ DESK_HISTORY_NOTE = (
 
 # ---- PRE-REGISTERED TRIGGER CONSTANTS (Desk, frozen 2026-12-01) ----
 POLL_TARGET_S = 3.0
+# WS-path evaluation coalescing (2026-12-15, loop-saturation fix):
+# at most one evaluation per scope per interval. 0.25s is 12x faster
+# than the designed 3.0s REST cadence, so a trigger is delayed by at
+# most a quarter second — immaterial against the 120s minimum-elapsed
+# and 10s book-age tolerances — while capping the per-scope rate the
+# live WS firehose was driving at ~69 evaluations/second.
+WS_EVAL_MIN_INTERVAL_S = 0.25
 MIN_ELAPSED_S = 120
 MIN_REMAINING_S = 45
 TRIGGER_MIN_DISPLACEMENT = 0.0005   # 0.05%
@@ -590,7 +597,14 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
     Slice S3 data paths: with ``feed_factory=None`` the watcher is the
     pure REST poller (rows stamped ``rest-poll``). With a factory, the
     watcher runs the websocket path (``polymarket_trigger_ws``):
-    evaluations on stream events with a 1s housekeeping backstop,
+    evaluations on stream events with a 1s housekeeping backstop —
+    coalesced since 2026-12-15: an evaluation runs only when the feed
+    version has changed since the last evaluation and at most once
+    per ``WS_EVAL_MIN_INTERVAL_S`` per scope; data arriving inside
+    the interval is evaluated with the latest state once the interval
+    passes (never dropped), and a pending evaluation is flushed at
+    window end. The per-poll log line fires only when the base
+    outcome classification changes or a variant fires,
     rows stamped ``ws``; a stream down > 15s (or no spot ticker 15s
     into the window) falls back to REST polls FOR THE REST OF THE
     WINDOW, stamped ``rest-fallback``. While the WS path runs, a REST
@@ -635,10 +649,17 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
     feed_label = "rest-poll"
     feed_stats = {}
 
+    last_poll_log_class = None
+
     async def evaluate_poll(poll, now, label):
         """One shared evaluation of every pending variant on one poll,
         whatever path produced it. Records calls/rejections under each
-        variant's identity, stamped with the producing feed label."""
+        variant's identity, stamped with the producing feed label.
+        The per-poll log line is emitted only when the base outcome
+        classification changes (fires and skeptic rejections log
+        separately, always) — at WS event rates the unconditional
+        line was ~650 log lines/second of event-loop work."""
+        nonlocal last_poll_log_class
         displacement = poll["displacement"]
         direction = poll["direction"]
         mid = poll["mid"]
@@ -650,8 +671,14 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                                 or mid < tally["min_travelled_mid"]):
             tally["min_travelled_mid"] = mid
         _base_ok, base_reason = evaluate_trigger(poll, BASE_VARIANT)
-        log(f"poll {tally['polls']} t={poll['elapsed_s']}s "
-            f"disp {displacement:+.4%} mid {mid} -> {base_reason}")
+        # The classification is the reason's head — the tail carries
+        # the live numbers (elapsed, displacement, mid) that change
+        # every poll without the outcome class changing.
+        reason_class = base_reason.split(":", 1)[0]
+        if reason_class != last_poll_log_class:
+            last_poll_log_class = reason_class
+            log(f"poll {tally['polls']} t={poll['elapsed_s']}s "
+                f"disp {displacement:+.4%} mid {mid} -> {base_reason}")
         recheck_mid = ...
         skeptic_rejection = ...
         other_ask = ...
@@ -867,8 +894,37 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
         consec_failures = 0
         evaluations = 0
         evals_with_new_data = 0
-        prev_versions = feed.versions()
+        last_eval_versions = None
+        last_eval_mono = None
+        pending_eval = False
         fallback_reason = None
+
+        async def flush_pending_eval():
+            """Run one deferred evaluation at window end so coalescing
+            never drops the window's final poll: the tally and the
+            end-of-window record see the latest feed state."""
+            nonlocal evaluations, evals_with_new_data
+            nonlocal last_eval_versions, last_eval_mono, pending_eval
+            if not pending_eval or reference is None:
+                return
+            flush_now = int(now_fn())
+            try:
+                poll = build_poll_from_feed(
+                    feed, up_token_id=up_token_id,
+                    down_token_id=down_token_id, reference=reference,
+                    now_epoch=flush_now, now_mono=mono_fn())
+            except FeedNotReady:
+                return
+            poll["elapsed_s"] = flush_now - window_start
+            poll["remaining_s"] = window_end - flush_now
+            evaluations += 1
+            evals_with_new_data += int(
+                feed.versions() != last_eval_versions)
+            tally["polls"] += 1
+            await evaluate_poll(poll, flush_now, "ws")
+            last_eval_versions = feed.versions()
+            last_eval_mono = mono_fn()
+            pending_eval = False
         try:
             while True:
                 # Yield every iteration: when wait_for_change returns
@@ -877,6 +933,7 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                 await asyncio.sleep(0)
                 now = int(now_fn())
                 if now >= window_end:
+                    await flush_pending_eval()
                     break
                 now_mono = mono_fn()
                 health = feed.health(now_mono)
@@ -897,11 +954,10 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                     1.0, max(0.05, window_end - now_fn())))
                 now = int(now_fn())
                 if now >= window_end:
+                    await flush_pending_eval()
                     break
                 now_mono = mono_fn()
                 versions = feed.versions()
-                new_data = versions != prev_versions
-                prev_versions = versions
                 if reference is None:
                     try:
                         candles = await fetch_spot()
@@ -925,6 +981,22 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                                         for model, state in
                                         states.items()}}
                         continue
+                # Coalescing (2026-12-15): never evaluate the same
+                # feed state twice, and at most once per
+                # WS_EVAL_MIN_INTERVAL_S. New data inside the interval
+                # marks a pending evaluation instead of evaluating
+                # now; the next wake (event or 1s housekeeping) runs
+                # it with the latest state, and flush_pending_eval
+                # covers the window-end case — deferred, never dropped.
+                if last_eval_versions is not None \
+                        and versions == last_eval_versions \
+                        and not pending_eval:
+                    continue
+                if last_eval_mono is not None \
+                        and now_mono - last_eval_mono \
+                        < WS_EVAL_MIN_INTERVAL_S:
+                    pending_eval = True
+                    continue
                 try:
                     poll = build_poll_from_feed(
                         feed, up_token_id=up_token_id,
@@ -935,9 +1007,13 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                 poll["elapsed_s"] = now - window_start
                 poll["remaining_s"] = window_end - now
                 evaluations += 1
-                evals_with_new_data += int(new_data)
+                evals_with_new_data += int(
+                    versions != last_eval_versions)
                 tally["polls"] += 1
                 await evaluate_poll(poll, now, "ws")
+                last_eval_versions = versions
+                last_eval_mono = now_mono
+                pending_eval = False
         finally:
             feed_stats = {
                 "evaluations": evaluations,

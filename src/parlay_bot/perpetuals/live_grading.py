@@ -32,7 +32,6 @@ from datetime import UTC, datetime, timedelta
 from parlay_bot.perpetuals import (
     convergence_evaluation,
     fair_value_evaluation,
-    late_window_evaluation,
 )
 from parlay_bot.perpetuals.forward_audit import MODEL as LIVE_MODEL
 
@@ -307,222 +306,12 @@ def _live_model_block(store, now: datetime) -> dict:
     }
 
 
-RECENT_CALLS_MAX = 25
+# Retained for board_feed's late-window fold, which the frozen
+# evaluator tools still stream through (evaluate_late_window_stream):
+# the fold keeps only windows an open call could be read back from,
+# inside this lookback. The live-grading section itself no longer
+# emits a late-window block (retired 2026-12-15).
 OPEN_CALL_LOOKBACK = timedelta(hours=3)
-
-
-def _late_window_open_call(window: dict) -> dict | None:
-    """The call the frozen rule makes on a not-yet-settled window.
-
-    Display extraction only: the identical frozen primitives the
-    evaluator's own observation builder uses (fair value at the
-    checkpoint, the recorded book snapshot, the registered call rule),
-    stopping before the settlement label — an unsettled window has no
-    outcome, no net, and nothing here is graded. Any missing input
-    (strike, checkpoint book, index series, verified fee) means no
-    call row at all, exactly as the evaluator would exclude it later.
-    """
-    if window.get("strike") is None:
-        return None
-    opened = window["window_open"]
-    offset = late_window_evaluation.CHECKPOINT_OFFSET
-    at = opened + timedelta(seconds=offset)
-    fv = fair_value_evaluation.fair_value(
-        window["index_ticks"], window_open=opened,
-        strike=window["strike"], at=at)
-    if fv is None:
-        return None
-    snap = fair_value_evaluation.select_checkpoint(
-        window["snapshots"], window_open=opened, offset_seconds=offset,
-        tolerance_seconds=fair_value_evaluation.CHECKPOINT_TOLERANCE_SECONDS)
-    if snap is None:
-        return None
-    avg_bid, avg_ask = snap.get("avg_bid"), snap.get("avg_ask")
-    if avg_bid is None or avg_ask is None:
-        return None
-    avg_bid, avg_ask = float(avg_bid), float(avg_ask)
-    fee_up = fair_value_evaluation._fee("polymarket", avg_ask,
-                                        snap.get("fee_rate"))
-    fee_down = fair_value_evaluation._fee("polymarket", 1.0 - avg_bid,
-                                          snap.get("fee_rate"))
-    if fee_up is None or fee_down is None:
-        return None
-    side, _cost, _edge = fair_value_evaluation.call_decision(
-        fair=fv["fair_value"], avg_ask=avg_ask, avg_bid=avg_bid,
-        fee_up=fee_up, fee_down=fee_down,
-        buffer=fair_value_evaluation._buffer(avg_ask, avg_bid))
-    if side is None:
-        return None
-    return {
-        "call_id": window["contract_id"],
-        "asset": window["asset"],
-        "venue": "polymarket",
-        "window_open": opened.isoformat(),
-        "window_close": window["window_close"].isoformat(),
-        "call_at": at.isoformat(),
-        "direction": side,
-        "entry_price": _round(avg_ask if side == "up" else 1.0 - avg_bid),
-        "target_line": _round(window["strike"]),
-        "status": "open",
-        "outcome": None,
-        "won": None,
-        "net_per_call": None,
-    }
-
-
-def _late_window_recent_calls(windows: list[dict],
-                              observations: list[dict],
-                              now: datetime) -> list[dict]:
-    """The test's newest calls for the board's Calls feed.
-
-    Graded rows are the frozen evaluator's own observations (the same
-    rows its floors and legs are computed from), joined back to each
-    window's recorded strike — the target line the window settles
-    against. Open rows are decided-but-unsettled windows (see
-    ``_late_window_open_call``). Bounded to the newest
-    ``RECENT_CALLS_MAX``; reads only the already-loaded windows, never
-    the store.
-    """
-    by_key = {w["contract_id"]: w for w in windows
-              if w.get("venue") == "polymarket"}
-    rows: list[dict] = []
-    graded_keys: set[str] = set()
-    for obs in observations:
-        side = obs.get("call_side")
-        if side is None:
-            continue
-        window = by_key.get(obs["window_key"]) or {}
-        opened = obs["window_open"]
-        label = obs["label"]
-        rows.append({
-            "call_id": obs["window_key"],
-            "asset": obs["asset"],
-            "venue": "polymarket",
-            "window_open": opened.isoformat(),
-            "window_close": (window["window_close"].isoformat()
-                             if window.get("window_close") else None),
-            "call_at": (opened + timedelta(
-                seconds=late_window_evaluation.CHECKPOINT_OFFSET)
-            ).isoformat(),
-            "direction": side,
-            "entry_price": _round(
-                obs["_avg_ask"] if side == "up" else 1.0 - obs["_avg_bid"]),
-            "target_line": _round(window.get("strike")),
-            "status": "graded",
-            "outcome": "up" if label == 1 else "down",
-            "won": bool((side == "up") == (label == 1)),
-            "net_per_call": _round(obs.get("call_net")),
-        })
-        graded_keys.add(obs["window_key"])
-    cutoff = now - OPEN_CALL_LOOKBACK
-    offset = timedelta(seconds=late_window_evaluation.CHECKPOINT_OFFSET)
-    for window in windows:
-        if window.get("venue") != "polymarket":
-            continue
-        if window.get("settlement") is not None:
-            continue
-        if window["contract_id"] in graded_keys:
-            continue
-        opened = window["window_open"]
-        if opened < cutoff or opened + offset > now:
-            continue
-        row = _late_window_open_call(window)
-        if row is not None:
-            rows.append(row)
-    rows.sort(key=lambda r: r["window_open"], reverse=True)
-    return rows[:RECENT_CALLS_MAX]
-
-
-def _late_window_block(store, now: datetime,
-                       windows: list[dict] | None = None) -> dict:
-    """Interim state of the frozen late-window mechanics test.
-
-    Shaped like the convergence block: floors as have/need pairs and
-    the frozen legs as interim states. While accrual is open the
-    block labels its numbers standing, not a verdict — the frozen
-    evaluator (``late_window_evaluation``) is the only verdict source.
-
-    ``windows`` lets the caller share the fair-value loader's output:
-    the late-window test judges the identical window set, so a second
-    load is pure cost. When it is None (or the shared load failed),
-    the block loads for itself, exactly as before.
-    """
-    if windows is None:
-        windows = fair_value_evaluation.load_windows(store)
-    report = late_window_evaluation.evaluate_late_window(windows, now=now)
-    standing = report["standing"]
-    floors = report["floors"]
-    mean_net = standing.get("mean_net")
-    ci = standing.get("mean_net_ci95") or {}
-    first = standing.get("first_half_mean_net")
-    second = standing.get("second_half_mean_net")
-    legs = {
-        "mean_net_per_call": {
-            "value": _round(mean_net, 4), "ci95": ci,
-            "passing_now": bool(
-                mean_net is not None and mean_net > 0
-                and ci.get("lower") is not None and ci["lower"] > 0),
-            "rule": "mean net per call > 0 with the day-cluster 95% "
-                    "CI entirely above 0"},
-        "both_halves_net": {
-            "first": _round(first, 4), "second": _round(second, 4),
-            "first_n": floors["calls_first_half"]["have"],
-            "second_n": floors["calls_second_half"]["have"],
-            "passing_now": bool(
-                first is not None and first > 0
-                and second is not None and second > 0),
-            "rule": "mean net > 0 in both chronological halves"},
-    }
-    frozen_legs = report.get("legs") or {}
-    if "adverse_share_within_cap" in frozen_legs:
-        legs["adverse_share"] = {
-            "value": _round(standing.get("adverse_share"), 4),
-            "bar": late_window_evaluation.ADVERSE_MAX,
-            "passing_now": bool(frozen_legs["adverse_share_within_cap"]),
-            "rule": "share of calls at or below the adverse net "
-                    "threshold stays within the registered cap"}
-    preliminary = bool(standing.get("preliminary"))
-    deadline = late_window_evaluation.ACCRUAL_DEADLINE
-    block = {
-        "id": "late_window",
-        "title": "Late-window settlement mechanics (Polymarket 15m)",
-        "kind": "late_window",
-        "venue": "polymarket",
-        "status": report["status"],
-        "verdict": report["verdict"],
-        "floors": {
-            "graded_calls": floors["calls"],
-            "distinct_days": floors["distinct_days"],
-            "calls_first_half": floors["calls_first_half"],
-            "calls_second_half": floors["calls_second_half"],
-        },
-        "legs": legs,
-        "accrual_deadline": deadline.isoformat(),
-        "days_to_deadline": max(0, (deadline.date() - now.date()).days),
-        "note": (
-            "Standing, not a verdict: these are the interim numbers "
-            "of the frozen late-window test while it accrues. The "
-            "frozen evaluator issues the verdict once, when its "
-            "floors are met."
-            if preliminary else
-            "The frozen late-window evaluator has issued its verdict "
-            "at its registered floors."),
-    }
-    # The Calls feed rides the same block (receipt base layer and the
-    # live stream both carry grading blocks whole). Its rows are the
-    # evaluator's own observations, collected here over the windows
-    # already loaded above — no extra store reads. Fail-independent:
-    # a feed extraction failure omits the list — the block, its floors
-    # and its legs are the test's record and must not sink with a
-    # display surface.
-    try:
-        observations, _exclusions = \
-            late_window_evaluation.collect_observations(windows)
-        block["recent_calls"] = _late_window_recent_calls(
-            windows, observations, now)
-    except Exception:  # noqa: BLE001 - display surface, never the block
-        _LOG.exception("RivaL late-window calls feed unavailable")
-    return block
 
 
 def _release_memory() -> None:
@@ -582,11 +371,12 @@ def read_live_grading(store, now: datetime | None = None) -> dict:
     except Exception:  # noqa: BLE001
         conv_block = {"id": "convergence", "kind": "convergence",
                       "status": "read_unavailable"}
-    # The fair-value windows are loaded once and shared with the
-    # late-window block below: both frozen evaluators judge the same
-    # window set, and the load is the receipt's dominant cost. A failed
-    # load leaves fv_windows None, so the late-window block still
-    # attempts its own load and degrades independently, as before.
+    # The fair-value window load is the receipt's dominant cost; the
+    # set is released as soon as the fair-value blocks are assembled.
+    # (The late-window block that used to share this load was retired
+    # with the late-window phase-out, 2026-12-15: the test is closed
+    # and its frozen evaluator remains the only verdict source, run
+    # by its own tools, never emitted here.)
     fv_tests: list[dict] = []
     fv_completed: list[dict] = []
     fv_windows: list[dict] | None = None
@@ -606,28 +396,12 @@ def read_live_grading(store, now: datetime | None = None) -> dict:
     except Exception:  # noqa: BLE001 - one block must not sink the receipt
         fv_tests.append({"id": "fair_value", "kind": "fair_value",
                          "status": "read_unavailable"})
-    late_block: dict
-    late_completed = False
-    try:
-        late = _late_window_block(store, clock, windows=fv_windows)
-        # Same rule as fair-value: a test whose frozen evaluator has
-        # issued its verdict is finished, not in flight.
-        if late["status"] == "EVALUATED" and late["verdict"] is not None:
-            late_completed = True
-        late_block = late
-    except Exception:  # noqa: BLE001
-        late_block = {"id": "late_window", "kind": "late_window",
-                      "status": "read_unavailable"}
     if fv_windows is not None:
         del fv_windows
         _release_memory()
     out["tests"].extend(fv_tests)
     out["completed_tests"].extend(fv_completed)
     out["tests"].append(conv_block)
-    if late_completed:
-        out["completed_tests"].append(late_block)
-    else:
-        out["tests"].append(late_block)
     out["tests"].append({
         "id": "n3", "title": "N3 — post-determination band (PM crypto)",
         "kind": "n3", "venue": "polymarket", "status": "external_recorder",

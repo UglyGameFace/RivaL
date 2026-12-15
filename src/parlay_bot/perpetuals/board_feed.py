@@ -617,83 +617,6 @@ class _LateWindowCoreFold:
             self.observations.append(obs)
 
 
-def _late_window_block_stream(fold: _LateWindowFold,
-                              now: datetime) -> dict:
-    """_late_window_block's assembly over the streamed fold.
-
-    The verdict state machine is the frozen grade_late_window itself;
-    the block shaping mirrors live_grading._late_window_block.
-    """
-    lw = late_window_evaluation
-    report = lw.grade_late_window(
-        fold.observations, now=now, exclusions=fold.exclusions)
-    standing = report["standing"]
-    floors = report["floors"]
-    mean_net = standing.get("mean_net")
-    ci = standing.get("mean_net_ci95") or {}
-    first = standing.get("first_half_mean_net")
-    second = standing.get("second_half_mean_net")
-    legs = {
-        "mean_net_per_call": {
-            "value": live_grading._round(mean_net, 4), "ci95": ci,
-            "passing_now": bool(
-                mean_net is not None and mean_net > 0
-                and ci.get("lower") is not None and ci["lower"] > 0),
-            "rule": "mean net per call > 0 with the day-cluster 95% "
-                    "CI entirely above 0"},
-        "both_halves_net": {
-            "first": live_grading._round(first, 4),
-            "second": live_grading._round(second, 4),
-            "first_n": floors["calls_first_half"]["have"],
-            "second_n": floors["calls_second_half"]["have"],
-            "passing_now": bool(
-                first is not None and first > 0
-                and second is not None and second > 0),
-            "rule": "mean net > 0 in both chronological halves"},
-    }
-    frozen_legs = report.get("legs") or {}
-    if "adverse_share_within_cap" in frozen_legs:
-        legs["adverse_share"] = {
-            "value": live_grading._round(standing.get("adverse_share"), 4),
-            "bar": lw.ADVERSE_MAX,
-            "passing_now": bool(frozen_legs["adverse_share_within_cap"]),
-            "rule": "share of calls at or below the adverse net "
-                    "threshold stays within the registered cap"}
-    preliminary = bool(standing.get("preliminary"))
-    deadline = lw.ACCRUAL_DEADLINE
-    block = {
-        "id": "late_window",
-        "title": "Late-window settlement mechanics (Polymarket 15m)",
-        "kind": "late_window",
-        "venue": "polymarket",
-        "status": report["status"],
-        "verdict": report["verdict"],
-        "floors": {
-            "graded_calls": floors["calls"],
-            "distinct_days": floors["distinct_days"],
-            "calls_first_half": floors["calls_first_half"],
-            "calls_second_half": floors["calls_second_half"],
-        },
-        "legs": legs,
-        "accrual_deadline": deadline.isoformat(),
-        "days_to_deadline": max(0, (deadline.date() - now.date()).days),
-        "note": (
-            "Standing, not a verdict: these are the interim numbers "
-            "of the frozen late-window test while it accrues. The "
-            "frozen evaluator issues the verdict once, when its "
-            "floors are met."
-            if preliminary else
-            "The frozen late-window evaluator has issued its verdict "
-            "at its registered floors."),
-    }
-    try:
-        block["recent_calls"] = live_grading._late_window_recent_calls(
-            fold.windows_for_calls, fold.observations, now)
-    except Exception:  # noqa: BLE001 - display surface, never the block
-        _LOG.exception("RivaL late-window calls feed unavailable")
-    return block
-
-
 def evaluate_late_window_stream(store, now: datetime) -> dict:
     """The frozen late-window report over the streamed window supply.
 
@@ -1270,14 +1193,16 @@ def _trigger_blocks(store) -> list[dict]:
 # Section assembly: read_live_grading's shape over the streamed folds.
 # ---------------------------------------------------------------------------
 
-def _evaluate_fair_value_stream(store, now: datetime,
-                                late_fold: _LateWindowFold | None):
+def _evaluate_fair_value_stream(store, now: datetime):
     """Stream the fair-value window set once, folding per venue.
 
-    Each venue's series stream straight into its fold (tapped for the
-    late-window fold on the way past), so window dicts are released
-    series by series and the only retained state is the evaluators'
-    observation lists.
+    Each venue's series stream straight into its fold, so window
+    dicts are released series by series and the only retained state
+    is the evaluators' observation lists. (The late-window fold that
+    used to tap this stream was retired with the late-window
+    phase-out, 2026-12-15; the frozen late-window reports remain
+    available through evaluate_late_window_stream, which the
+    evaluator tools call directly.)
     """
     aux = _fv_aux_maps(store)
     recording_info = _recording_info(store)
@@ -1289,30 +1214,9 @@ def _evaluate_fair_value_stream(store, now: datetime,
                     store, venue=venue, asset=asset, aux=aux,
                     recording_info=recording_info)
         venues[venue] = _evaluate_venue_stream(
-            _late_tap(_series_windows(), late_fold, venue), venue=venue)
+            _series_windows(), venue=venue)
         live_grading._release_memory()
     return _fair_value_report(venues, now)
-
-
-def _late_tap(windows, late_fold: _LateWindowFold | None, venue: str):
-    for window in windows:
-        if late_fold is not None and venue == "polymarket":
-            late_fold.add(window)
-        yield window
-
-
-def _late_block_only(store, now: datetime) -> dict:
-    """The late-window block computed on its own pass (the fallback
-    read_live_grading uses when the shared fair-value load failed)."""
-    fold = _LateWindowFold(now)
-    aux = _fv_aux_maps(store)
-    recording_info = _recording_info(store)
-    for asset in fair_value_evaluation.ASSETS:
-        for window in _stream_series_windows(
-                store, venue="polymarket", asset=asset, aux=aux,
-                recording_info=recording_info):
-            fold.add(window)
-    return _late_window_block_stream(fold, now)
 
 
 def read_live_grading_lean(store, now: datetime | None = None) -> dict:
@@ -1337,10 +1241,8 @@ def read_live_grading_lean(store, now: datetime | None = None) -> dict:
     live_grading._release_memory()
     fv_tests: list[dict] = []
     fv_completed: list[dict] = []
-    late_fold = _LateWindowFold(clock)
-    fv_ok = True
     try:
-        fv = _evaluate_fair_value_stream(store, clock, late_fold)
+        fv = _evaluate_fair_value_stream(store, clock)
         for venue in fair_value_evaluation.VENUES:
             block = live_grading._fair_value_block(venue, fv)
             if block["status"] == "EVALUATED" and block["verdict"] is not None:
@@ -1349,29 +1251,12 @@ def read_live_grading_lean(store, now: datetime | None = None) -> dict:
                 fv_tests.append(block)
     except Exception:  # noqa: BLE001 - one block must not sink the feed
         _LOG.exception("board feed: fair-value blocks unavailable")
-        fv_ok = False
         fv_tests.append({"id": "fair_value", "kind": "fair_value",
                          "status": "read_unavailable"})
     live_grading._release_memory()
-    late_block: dict
-    late_completed = False
-    try:
-        late = (_late_window_block_stream(late_fold, clock) if fv_ok
-                else _late_block_only(store, clock))
-        if late["status"] == "EVALUATED" and late["verdict"] is not None:
-            late_completed = True
-        late_block = late
-    except Exception:  # noqa: BLE001
-        _LOG.exception("board feed: late-window block unavailable")
-        late_block = {"id": "late_window", "kind": "late_window",
-                      "status": "read_unavailable"}
     out["tests"].extend(fv_tests)
     out["completed_tests"].extend(fv_completed)
     out["tests"].append(conv_block)
-    if late_completed:
-        out["completed_tests"].append(late_block)
-    else:
-        out["tests"].append(late_block)
     out["tests"].append({
         "id": "n3", "title": "N3 — post-determination band (PM crypto)",
         "kind": "n3", "venue": "polymarket", "status": "external_recorder",

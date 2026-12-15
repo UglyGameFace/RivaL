@@ -159,6 +159,14 @@ def presents(decision: str | None) -> bool:
     nothing."""
     return decision == "agree"
 
+# Consecutive unavailable decisions on one stream (asset, horizon)
+# that surface a problem-log alert, and every multiple of it after
+# (audit faults #1/#2 follow-up, 2026-12-15): the BTC/ETH 5m outage
+# ran nine straight windows in silence because nothing counted the
+# streak. The alert is a WARNING under this module's logger, which
+# the problem log rolls up per stream via the problem_group extra.
+UNAVAILABLE_STREAK_ALERT = 3
+
 # The skip threshold: an agreement whose after-fee edge (learner side
 # probability − entry − scheduled fee) is at or below this is
 # recorded as a skip, not an agree. Zero is the baseline rule — the
@@ -235,6 +243,11 @@ class PolymarketComposedEngine:
         # The last presentation on/off this instance observed, for
         # transition logging; None until the first state read.
         self._presentation_on: bool | None = None
+        # Consecutive unavailable decisions per (asset, horizon)
+        # stream, for the streak alert. In-memory by design: a
+        # restart restarts the count, and a live outage re-forms the
+        # streak within UNAVAILABLE_STREAK_ALERT windows.
+        self._unavailable_streaks: dict[tuple[str, int], int] = {}
 
     def initialize(self):
         if self._initialized:
@@ -374,7 +387,33 @@ class PolymarketComposedEngine:
                  read["weights_sha256"], read["weights_updates"],
                  decision, provenance, digest, evidence),
             )
-        return decision if cur.rowcount > 0 else None
+            written = cur.rowcount > 0
+        if written:
+            self._note_unavailable_streak(
+                asset=read["asset"], horizon=int(read["horizon"]),
+                decision=decision, slug=read["slug"])
+        return decision if written else None
+
+    def _note_unavailable_streak(self, *, asset: str, horizon: int,
+                                 decision: str, slug: str) -> None:
+        """Count consecutive unavailable decisions per stream and
+        warn into the problem log at every multiple of
+        UNAVAILABLE_STREAK_ALERT. Any decided window (agree, veto,
+        skip, cold) resets the stream's count. Only decisions this
+        instance actually wrote count — a replayed duplicate is not
+        a new silent window."""
+        key = (asset, int(horizon))
+        if decision != "unavailable":
+            self._unavailable_streaks.pop(key, None)
+            return
+        streak = self._unavailable_streaks.get(key, 0) + 1
+        self._unavailable_streaks[key] = streak
+        if streak % UNAVAILABLE_STREAK_ALERT == 0:
+            _LOG.warning(
+                "RivaL composed stream unavailable streak=%d "
+                "latest_slug=%s — no decision for %d straight windows",
+                streak, slug, streak,
+                extra={"problem_group": f"{asset}-{horizon}m"})
 
     def _pair_for_slug(self, slug: str):
         with self.store.connect() as conn:

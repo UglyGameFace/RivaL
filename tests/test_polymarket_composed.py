@@ -336,3 +336,82 @@ def test_skip_is_recorded_and_graded_per_scope(tmp_path):
     assert eth["agreed_after_fee_mean_net_cents"] == \
         pytest.approx(expected_agree_net)
     assert eth["skipped_graded"] == 0
+
+
+def _seed_window(challenger, store, *, start, state, entry=0.77,
+                 probability=0.62):
+    slug = f"btc-updown-15m-{start}"
+    assert challenger.record_call(
+        slug=slug, condition_id=f"cond-{slug}",
+        resolution_source="polymarket", window_start=start,
+        issued_at=datetime.fromtimestamp(start + 60, UTC),
+        direction="Up", entry_price=entry, mid_price=entry - 0.005,
+        up_ask=entry, down_ask=0.24, displacement=0.001,
+        reference_price=100.0, spot_price=100.1, trigger_meta={},
+        model=BASE_MODEL, asset="BTC", window_seconds=900)
+    _read(store, slug=slug, state=state, probability=probability,
+          entry=entry)
+    return slug
+
+
+def test_unavailable_streak_alerts_at_three_and_resets(
+        tmp_path, caplog):
+    import logging
+
+    store, challenger, engine = _store(tmp_path)
+    logger = "parlay_bot.perpetuals.polymarket_composed"
+
+    def alerts():
+        return [r for r in caplog.records
+                if "unavailable streak" in r.getMessage()]
+
+    with caplog.at_level(logging.WARNING, logger=logger):
+        # Two silent windows: no alert yet.
+        for i in range(2):
+            slug = _seed_window(
+                challenger, store, start=WS + i * 900,
+                state="missing_features")
+            assert engine.compose_for_slug(slug) == "unavailable"
+        assert alerts() == []
+        # The third straight unavailable window alerts, grouped per
+        # stream for the problem log's rollup.
+        slug = _seed_window(
+            challenger, store, start=WS + 2 * 900,
+            state="missing_features")
+        assert engine.compose_for_slug(slug) == "unavailable"
+        assert len(alerts()) == 1
+        assert "streak=3" in alerts()[0].getMessage()
+        assert alerts()[0].problem_group == "BTC-15m"
+        # A duplicate composition writes nothing and does not count.
+        assert engine.compose_for_slug(slug) is None
+        # Windows four and five stay quiet; the sixth alerts again.
+        for i in range(3, 5):
+            slug = _seed_window(
+                challenger, store, start=WS + i * 900,
+                state="missing_features")
+            assert engine.compose_for_slug(slug) == "unavailable"
+        assert len(alerts()) == 1
+        slug = _seed_window(
+            challenger, store, start=WS + 5 * 900,
+            state="missing_features")
+        assert engine.compose_for_slug(slug) == "unavailable"
+        assert len(alerts()) == 2
+        assert "streak=6" in alerts()[1].getMessage()
+        # A decided window resets the streak: three more unavailable
+        # windows are needed before the next alert.
+        slug = _seed_window(
+            challenger, store, start=WS + 6 * 900, state="ok",
+            entry=0.50, probability=0.90)
+        assert engine.compose_for_slug(slug) == "agree"
+        for i in range(7, 9):
+            slug = _seed_window(
+                challenger, store, start=WS + i * 900,
+                state="missing_features")
+            assert engine.compose_for_slug(slug) == "unavailable"
+        assert len(alerts()) == 2
+        slug = _seed_window(
+            challenger, store, start=WS + 9 * 900,
+            state="missing_features")
+        assert engine.compose_for_slug(slug) == "unavailable"
+        assert len(alerts()) == 3
+        assert "streak=3" in alerts()[2].getMessage()

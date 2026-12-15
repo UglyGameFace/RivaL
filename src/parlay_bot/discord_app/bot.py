@@ -3769,6 +3769,11 @@ class RivalDiscordClient(discord.Client):
         is stored even when the learner cannot be evaluated, with the
         state saying why. Issuance is never touched here."""
         try:
+            from dataclasses import replace
+
+            from parlay_bot.perpetuals.polybolt_twap import (
+                BOUNDARY_TICK_MAX_OFFSET_SECONDS,
+            )
             from parlay_bot.perpetuals.polymarket_trigger_measurement import (
                 REFERENCE_CAPTURE_BUDGET_SECONDS,
                 REFERENCE_CAPTURE_EXPIRY_MARGIN_SECONDS,
@@ -3791,6 +3796,9 @@ class RivalDiscordClient(discord.Client):
             notice = None
             reference = None
             reference_reason = None
+            strike_source = None
+            boundary_logged = False
+            notice_substituted = False
             capture_started = time.monotonic()
             while True:
                 attempts += 1
@@ -3817,6 +3825,7 @@ class RivalDiscordClient(discord.Client):
                         if fresh.slug != fire["slug"]:
                             break  # not this fire's market; stop
                         notice = fresh
+                        notice_substituted = False
                 reference = None
                 reference_reason = None
                 if (notice is not None
@@ -3826,6 +3835,59 @@ class RivalDiscordClient(discord.Client):
                             self.polybolt.reference_diagnostic(notice))
                     except Exception:  # noqa: BLE001 - recorded as missing
                         reference, reference_reason = None, None
+                    if reference is not None:
+                        # The notice carried the venue's own strike:
+                        # the Gamma path, unchanged and primary —
+                        # unless this notice is one an earlier attempt
+                        # substituted the boundary tick into and the
+                        # re-fetch never replaced it.
+                        strike_source = ("boundary_tick"
+                                         if notice_substituted
+                                         else "gamma")
+                    elif (reference_reason == "notice_incomplete"
+                            and notice.price_to_beat is None
+                            and notice.resolution_source):
+                        # Boundary-tick fallback (2026-12-15, audit
+                        # faults #1/#2): Gamma has not published this
+                        # window's price-to-beat, and waiting cannot
+                        # cure it in-window — the value is
+                        # definitionally the Chainlink TWAP-60s at
+                        # the window boundary, which this bot's own
+                        # stream already observed (measured p90
+                        # |err| 0.64 bp against Gamma's published
+                        # strike). Substitute the snapshotted
+                        # boundary tick as the strike and re-run the
+                        # SAME diagnostic: every other bar (rules,
+                        # freshness, alignment, volatility) still
+                        # has to pass on its own. No tick within the
+                        # fail-closed bound = no substitution, and
+                        # the capture retries Gamma as before.
+                        tick = self.polybolt.boundary_tick(
+                            notice.asset, notice.issued)
+                        if tick is not None:
+                            notice = replace(
+                                notice, price_to_beat=tick.price)
+                            notice_substituted = True
+                            strike_source = "boundary_tick"
+                            try:
+                                reference, reference_reason = (
+                                    self.polybolt.reference_diagnostic(
+                                        notice))
+                            except Exception:  # noqa: BLE001
+                                reference, reference_reason = None, None
+                            if reference is not None \
+                                    and not boundary_logged:
+                                boundary_logged = True
+                                _LOG.info(
+                                    "RivaL trigger S2 boundary-tick "
+                                    "strike slug=%s asset=%s "
+                                    "offset_s=%.1f — Gamma notice "
+                                    "incomplete, stream boundary tick "
+                                    "supplied the strike",
+                                    fire["slug"], notice.asset,
+                                    abs((tick.observed_at
+                                         - notice.issued)
+                                        .total_seconds()))
                 if reference is not None:
                     break
                 if not reference_failure_is_transient(
@@ -3840,11 +3902,28 @@ class RivalDiscordClient(discord.Client):
                 ).total_seconds() <= REFERENCE_CAPTURE_EXPIRY_MARGIN_SECONDS:
                     break
                 await asyncio.sleep(REFERENCE_CAPTURE_INTERVAL_SECONDS)
+            if (reference is None
+                    and reference_reason == "notice_incomplete"
+                    and notice is not None
+                    and notice.price_to_beat is None):
+                # The fail-closed branch of the boundary-tick
+                # fallback: no Gamma strike after the full capture
+                # budget AND no stream tick within the bound of the
+                # window open — the read records missing_features
+                # rather than inventing a strike.
+                _LOG.info(
+                    "RivaL trigger S2 strike fail-closed slug=%s "
+                    "asset=%s attempts=%d — no Gamma price-to-beat "
+                    "and no boundary tick within %ss of the window "
+                    "open; read records missing_features",
+                    fire["slug"], fire["asset"], attempts,
+                    BOUNDARY_TICK_MAX_OFFSET_SECONDS)
             state = await asyncio.to_thread(
                 measurement.record_for_fire,
                 fire=fire, notice=notice, reference=reference,
                 reference_reason=reference_reason,
-                reference_attempts=attempts)
+                reference_attempts=attempts,
+                strike_source=strike_source)
             _LOG.info(
                 "RivaL trigger S2 measurement slug=%s variant=%s state=%s",
                 fire["slug"], fire["trigger_model"], state)

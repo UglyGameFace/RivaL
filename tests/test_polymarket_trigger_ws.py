@@ -12,6 +12,7 @@ import pytest
 from parlay_bot.perpetuals.polymarket_trigger import (
     BASE_VARIANT,
     REST_SHADOW_ENV,
+    WS_EVAL_MIN_INTERVAL_S,
     PolymarketTriggerChallenger,
     rest_shadow_enabled,
     watch_window,
@@ -346,3 +347,138 @@ def test_watch_window_feed_start_failure_uses_rest(tmp_path):
     assert result["feed"] == "rest-fallback"
     assert _call_feed(store) == "rest-fallback"
     assert datetime.now(UTC) is not None  # module import sanity
+
+
+# ---- Evaluation coalescing + poll-log gating (2026-12-15) ----
+# The live WS firehose drove ~69 evaluations/second/scope and one
+# log line per evaluation (~650 lines/second across scopes), pinning
+# the event-loop thread. Coalescing caps evaluations at one per
+# WS_EVAL_MIN_INTERVAL_S per scope and never re-evaluates unchanged
+# feed state; the poll log line fires only on outcome-class change.
+
+def _deliver(feed, clock, price):
+    feed.spot_state.handle_message(
+        {"type": "ticker", "product_id": "BTC-USD",
+         "price": str(price)}, recv_mono=clock.t)
+    feed.clob_state.handle_message(
+        _book_msg(UP, ts_ms=int(clock.t * 1000)), recv_mono=clock.t)
+    feed.clob_state.handle_message(
+        _book_msg(DOWN, ts_ms=int(clock.t * 1000)), recv_mono=clock.t)
+
+
+class _ScriptedFeed(_FakeFeed):
+    """wait_for_change runs a script of (advance, price-or-None)
+    steps; after the script, housekeeping wakes with no new data."""
+
+    def __init__(self, clock, script):
+        super().__init__(clock)
+        self._script = list(script)
+
+    async def wait_for_change(self, timeout_s):
+        if self._script:
+            advance, price = self._script.pop(0)
+            self._clock.t += advance
+            if price is not None:
+                _deliver(self, self._clock, price)
+            return price is not None
+        self._clock.t += 0.3
+        return False
+
+
+class _FastFeed(_FakeFeed):
+    """Every wake delivers fresh versions (~20 wakes/second)."""
+
+    async def wait_for_change(self, timeout_s):
+        self._clock.t += 0.05
+        _deliver(self, self._clock, 100.01)
+        return True
+
+
+def _run_coalesced_watch(challenger, clock, feed, *, logs=None):
+    async def fetch_spot():
+        return _candles(0.0)
+
+    async def fetch_book(token_id):
+        return ({"timestamp": str(int(clock.t * 1000)),
+                 "asks": [{"price": "0.34", "size": "500"}],
+                 "bids": [{"price": "0.33", "size": "10"}]}, 0.345)
+
+    async def fetch_recheck(token_id):
+        return 0.345
+
+    async def feed_factory():
+        return feed
+
+    kwargs = {}
+    if logs is not None:
+        kwargs["log"] = logs.append
+    return watch_window(
+        challenger, slug="btc-updown-5m-1796184000",
+        condition_id="0x" + "ab" * 32, resolution_source="chainlink",
+        window_start=WS, up_token_id=UP, down_token_id=DOWN,
+        window_seconds=300, variants=(BASE_VARIANT,),
+        feed_factory=feed_factory,
+        fetch_spot=fetch_spot, fetch_book=fetch_book,
+        fetch_recheck=fetch_recheck, now_fn=clock.now,
+        sleep_fn=clock.sleep, mono_fn=clock.now, **kwargs)
+
+
+def _poll_logs(logs):
+    return [line for line in logs if line.startswith("poll ")]
+
+
+def test_ws_coalescing_skips_unchanged_versions(tmp_path):
+    _store, challenger = _challenger(tmp_path, "ws-unchanged.sqlite")
+    clock = _Clock(WS + 130)
+    feed = _live_feed(clock, displacement=0.0001)
+    result = asyncio.run(_run_coalesced_watch(challenger, clock, feed))
+    assert result["outcome"] == "no_trigger"
+    assert result["polls"] == 1
+    assert result["feed_stats"]["evaluations"] == 1
+
+
+def test_ws_coalescing_defers_then_evaluates_latest(tmp_path):
+    # Eval 1 on small data; triggering data arrives 0.05s later
+    # (inside the interval) and is deferred; the next housekeeping
+    # wake runs it with the latest state and it fires — not dropped.
+    _store, challenger = _challenger(tmp_path, "ws-deferred.sqlite")
+    clock = _Clock(WS + 130)
+    feed = _ScriptedFeed(clock, [(0.05, 100.01), (0.05, 100.10)])
+    _deliver(feed, clock, 100.01)
+    logs = []
+    result = asyncio.run(
+        _run_coalesced_watch(challenger, clock, feed, logs=logs))
+    assert result["outcome"] == "fired"
+    assert result["polls"] == 2
+    assert any(line.startswith("FIRED") for line in logs)
+
+
+def test_ws_poll_log_only_on_outcome_class_change(tmp_path):
+    _store, challenger = _challenger(tmp_path, "ws-log-gate.sqlite")
+    clock = _Clock(WS + 130)
+    feed = _ScriptedFeed(
+        clock, [(0.3, 100.01)] * 5 + [(0.3, 100.10)] * 5)
+    _deliver(feed, clock, 100.01)
+    logs = []
+    result = asyncio.run(
+        _run_coalesced_watch(challenger, clock, feed, logs=logs))
+    assert result["outcome"] == "fired"
+    assert result["polls"] == 10
+    # "move too small" once, "TRIGGER" once — the other eight
+    # evaluations changed no outcome class and logged nothing.
+    assert len(_poll_logs(logs)) == 2
+
+
+def test_ws_fast_feed_evaluation_and_log_counts_capped(tmp_path):
+    _store, challenger = _challenger(tmp_path, "ws-fast.sqlite")
+    clock = _Clock(WS + 130)
+    feed = _FastFeed(clock)
+    _deliver(feed, clock, 100.01)
+    logs = []
+    result = asyncio.run(
+        _run_coalesced_watch(challenger, clock, feed, logs=logs))
+    assert result["outcome"] == "no_trigger"
+    max_polls = int(170 / WS_EVAL_MIN_INTERVAL_S) + 2
+    assert 1 < result["polls"] <= max_polls
+    # Classes over the window: "move too small", then "too late".
+    assert len(_poll_logs(logs)) == 2

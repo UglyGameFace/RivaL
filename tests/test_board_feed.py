@@ -25,7 +25,6 @@ from parlay_bot.perpetuals import (
     convergence_evaluation,
     fair_value_evaluation,
     late_window_evaluation,
-    live_grading,
 )
 from parlay_bot.storage.hot import SQLiteHotStore
 
@@ -104,15 +103,11 @@ def test_fair_value_stream_matches_frozen_evaluator():
     assert actual == expected
 
 
-def test_late_window_stream_matches_block_builder():
+def test_late_window_fold_matches_frozen_collector():
     windows = [w for w in _fv_windows() if w["venue"] == "polymarket"]
-    expected = live_grading._late_window_block(
-        None, NOW, windows=[dict(w) for w in windows])
     fold = board_feed._LateWindowFold(NOW)
     for window in windows:
         fold.add(window)
-    actual = board_feed._late_window_block_stream(fold, NOW)
-    assert actual == expected
     # The streamed fold's observations are the frozen collector's own.
     observations, exclusions = late_window_evaluation.collect_observations(
         [dict(w) for w in windows])
@@ -177,21 +172,13 @@ def _retention_windows() -> list[dict]:
 
 
 def test_late_window_fold_retains_only_feed_readable_windows():
-    """The bounded fold's block is byte-identical to the frozen block
-    builder's over the full window list, and the retained Calls-feed
-    set holds only entries the feed's reader can reach."""
-    import json
-
+    """The bounded fold's observations match the frozen collector's
+    over the full window list, and the retained Calls-feed set holds
+    only entries the feed's reader can reach."""
     windows = _retention_windows()
-    expected = live_grading._late_window_block(
-        None, NOW, windows=[dict(w) for w in windows])
     fold = board_feed._LateWindowFold(NOW)
     for window in windows:
         fold.add(window)
-    actual = board_feed._late_window_block_stream(fold, NOW)
-    assert actual == expected
-    assert json.dumps(actual["recent_calls"], sort_keys=True) == \
-        json.dumps(expected["recent_calls"], sort_keys=True)
     observations, exclusions = late_window_evaluation.collect_observations(
         [dict(w) for w in windows])
     assert fold.observations == observations

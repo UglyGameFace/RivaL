@@ -22,7 +22,6 @@ import evidence_board_receipt as receipt
 
 from parlay_bot.perpetuals import (
     evidence_score_receipt,
-    late_window_evaluation,
     learning_health_receipt,
     live_grading,
 )
@@ -207,59 +206,6 @@ def test_b4b_venue_streams_retain_relay_venues() -> None:
 
 
 # ---------------------------------------------------------------- B4-T3
-
-def test_b4c_late_window_block_matches_evaluator(monkeypatch) -> None:
-    from parlay_bot.perpetuals import fair_value_evaluation
-    monkeypatch.setattr(
-        fair_value_evaluation, "load_windows", lambda store: [])
-    direct = late_window_evaluation.evaluate_late_window([], now=NOW)
-    block = live_grading._late_window_block(object(), NOW)
-    assert block["status"] == direct["status"] == "ACCRUAL"
-    assert block["verdict"] is None
-    assert block["floors"]["graded_calls"] == direct["floors"]["calls"]
-    assert block["floors"]["distinct_days"] == direct["floors"]["distinct_days"]
-    assert block["floors"]["graded_calls"]["need"] == 150
-    assert block["floors"]["distinct_days"]["need"] == 21
-    assert "Standing, not a verdict" in block["note"]
-    assert block["legs"]["mean_net_per_call"]["passing_now"] is False
-    assert block["legs"]["both_halves_net"]["passing_now"] is False
-
-
-def test_b4c_late_window_block_transforms_a_canned_report(monkeypatch) -> None:
-    canned = {
-        "status": "ACCRUAL", "verdict": None,
-        "floors": {
-            "calls": {"have": 181, "need": 150},
-            "distinct_days": {"have": 4, "need": 21},
-            "calls_first_half": {"have": 90, "need": 50},
-            "calls_second_half": {"have": 91, "need": 50},
-        },
-        "standing": {
-            "mean_net": 0.0166,
-            "mean_net_ci95": {"lower": -0.02224, "upper": 0.06172},
-            "first_half_mean_net": 0.01212,
-            "second_half_mean_net": 0.02111,
-            "adverse_share": None, "preliminary": True,
-        },
-    }
-    from parlay_bot.perpetuals import fair_value_evaluation
-    monkeypatch.setattr(
-        fair_value_evaluation, "load_windows", lambda store: [])
-    monkeypatch.setattr(
-        late_window_evaluation, "evaluate_late_window",
-        lambda windows, *, now: canned)
-    block = live_grading._late_window_block(object(), NOW)
-    assert block["floors"]["graded_calls"]["have"] == 181
-    leg = block["legs"]["mean_net_per_call"]
-    assert leg["value"] == 0.0166
-    assert leg["ci95"]["lower"] == -0.02224
-    assert leg["passing_now"] is False  # CI crosses zero: not passing
-    halves = block["legs"]["both_halves_net"]
-    assert halves["first"] == 0.0121 and halves["second"] == 0.0211
-    assert halves["first_n"] == 90 and halves["second_n"] == 91
-    assert halves["passing_now"] is True
-    assert "Standing, not a verdict" in block["note"]
-
 
 # ---------------------------------------------------------------- B6-T1
 

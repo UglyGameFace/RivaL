@@ -75,7 +75,10 @@ def test_slug_builder_for_2026_12_01():
     assert poly_dud_slug("GOOGL", DAY) == "googl-up-or-down-on-december-1-2026"
     assert poly_closes_above_slugs("SPY", DAY) == (
         "spy-closes-above-on-december-1-2026",
-        "spy-close-above-on-december-1-2026")
+        "spy-close-above-on-december-1-2026",
+        # The venue's relocated ladder slug (series 13301, measured
+        # live 2026-12-14; the alias shape is date-generic).
+        "usa500-etf-closes-above-on-december-1-2026")
     assert poly_closes_above_slugs("NVDA", DAY)[1] == \
         "nvda-close-above-on-december-1-2026"
 

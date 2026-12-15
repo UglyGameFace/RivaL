@@ -75,10 +75,16 @@ def _client(handler):
 def test_closes_above_series_table_matches_the_ladder_universe():
     assert {s.underlying for s in POLY_CLOSES_ABOVE_SERIES} == \
         set(CLOSES_ABOVE_UNDERLYINGS)
-    # Measured live 2026-12-11 from each underlying's 2026-12-10 event.
-    assert {s.underlying: s.series_id for s in POLY_CLOSES_ABOVE_SERIES} == {
-        "SPY": 11525, "NVDA": 10953, "AAPL": 10946, "MSFT": 10947,
-        "TSLA": 10952, "GOOGL": 10949, "AMZN": 10948, "META": 12666}
+    # Measured live 2026-12-11 from each underlying's 2026-12-10 event;
+    # SPY gained a second id on 2026-12-14 when the venue resumed the
+    # ladder under series 13301 ("USA500 ETF", same Pyth SPY source).
+    ids: dict[str, set[int]] = {}
+    for spec in POLY_CLOSES_ABOVE_SERIES:
+        ids.setdefault(spec.underlying, set()).add(spec.series_id)
+    assert ids == {
+        "SPY": {11525, 13301}, "NVDA": {10953}, "AAPL": {10946},
+        "MSFT": {10947}, "TSLA": {10952}, "GOOGL": {10949},
+        "AMZN": {10948}, "META": {12666}}
 
 
 # -- pure helpers -------------------------------------------------------------
@@ -177,7 +183,8 @@ async def test_dec11_missing_spx_spy_is_loud_and_nvda_still_collects(
     assert not any("underlying=NVDA" in m for m in errors)
     # Receipts tell the same story without a sound from NVDA.
     assert receipt["spx-up-or-down-on-december-11-2026"] == {
-        "events": 0, "rows": 0, "via_slug": False, "via_series": False}
+        "events": 0, "rows": 0, "via_slug": False, "via_series": False,
+        "via_listing": False}
     assert receipt["nvda-up-or-down-on-december-11-2026"]["rows"] == 1
     assert receipt["nvda-up-or-down-on-december-11-2026"]["via_slug"] is True
     assert receipt["nvda-up-or-down-on-december-11-2026"]["via_series"] is True

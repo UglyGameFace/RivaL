@@ -279,11 +279,28 @@ def matching_call(board, call, *, asset: str, horizon: int) -> bool:
     )
 
 
+# S6 callmaker: what the card says when the composed engine has
+# already decided this window and the decision was not an agree —
+# the window is decided, not pending, and the card must not keep
+# promising a call that can no longer fire.
+_DESK_STATE_LINES = {
+    "veto": "No call this contract — RivaL's composed engine "
+            "vetoed the trigger's call for this window.",
+    "skip": "No call this contract — the composed engine reviewed "
+            "the trigger's move and did not take it.",
+    "cold": "No call this contract — the composed engine is still "
+            "warming up on this stream.",
+    "unavailable": "No call this contract — the composed engine's "
+                   "read was unavailable for this window.",
+}
+
+
 def live_polymarket_embed(
     board: PolymarketWindowBoard | None, snapshot: ContractCall | None, *,
     asset: str, horizon: int, ai_status: str | None = None,
     formula: dict | None = None, league: dict | None = None,
     desk_call: DeskCall | None = None,
+    desk_state: str | None = None,
 ) -> discord.Embed:
     """The live Polymarket panel, in plain words (Nov 11 rewrite).
 
@@ -370,6 +387,8 @@ def live_polymarket_embed(
     else:
         if current is not None and now >= current.closes:
             call_value = "No call this contract — no qualifying move."
+        elif current is not None and desk_state in _DESK_STATE_LINES:
+            call_value = _DESK_STATE_LINES[desk_state]
         elif current is not None:
             earliest = EARLIEST_FIRE_S.get(horizon, 120)
             opens = int(current.opens.timestamp())
@@ -519,6 +538,10 @@ class LivePolymarketBoardService:
         # (asset, horizon) -> the DeskCall behind the latest render,
         # kept for the cycle's ping step.
         self._desk_cache: dict[tuple[str, int], DeskCall | None] = {}
+        # The composed engine's decision for the cached window when
+        # it was not an agree (veto/skip/cold/unavailable), so the
+        # card can say the window was decided. None otherwise.
+        self._desk_state_cache: dict[tuple[str, int], str | None] = {}
         self._closed = False
         self.dm_view = LivePolymarketDMView(self)
         self._lock = asyncio.Lock()
@@ -613,30 +636,38 @@ class LivePolymarketBoardService:
     async def _desk_call(
         self, current, asset: str, horizon: int,
     ) -> DeskCall | None:
-        """The Desk Live 2 call for this exact contract, if the relay
-        has landed it. One indexed store lookup off the loop; any
-        failure reads as no call, never as a guessed one.
+        """The panel's call for this exact contract. Any failure
+        reads as no call, never as a guessed one.
 
-        S6 callmaker: while the flag is on, the relayed call is the
-        panel's call only when the composed engine's decision for
-        this window is an agree — a veto, skip, cold or unavailable
-        decision, no decision yet, or an unreadable engine all read
-        as no call — and the call carries the engine's PROVING label
-        and standing note. Correction 2's off-ramp rides in front of
-        the per-window gate: while the engine's presentation state
-        is off, no call headlines at all. The relay record itself is
-        never gated."""
+        Flag off: the Desk Live 2 call from the relay store, exactly
+        as before the cutover.
+
+        S6 callmaker: while the flag is on, the panel's call is the
+        composed engine's agree for this window, carrying the
+        engine's PROVING label and standing note — the relayed call
+        when a relay row exists for the window, otherwise the
+        decision itself (the relay has been silent since the Desk
+        lanes closed on 2026-12-12, so a relay-only source would
+        headline nothing forever while the engine keeps deciding).
+        A veto, skip, cold or unavailable decision, no decision yet,
+        or an unreadable engine all read as no call; a non-agree
+        decision is remembered in _desk_state_cache so the card can
+        say the window was decided instead of looking undecided.
+        Correction 2's off-ramp rides in front of the per-window
+        gate: while the engine's presentation state is off, no call
+        headlines at all. The relay record itself is never gated."""
+        window_start = int(current.opens.timestamp())
+        self._desk_state_cache[(asset, horizon)] = None
+        row = None
         try:
             row = await asyncio.wait_for(
                 asyncio.to_thread(
                     self.desk_relay.panel_call, asset, horizon,
-                    int(current.opens.timestamp())),
+                    window_start),
                 timeout=3)
-        except Exception:  # noqa: BLE001 - unavailable relay is no call
-            return None
-        if row is None:
-            return None
-        call = DeskCall.from_panel_row(row)
+        except Exception:  # noqa: BLE001 - unavailable relay is no row
+            row = None
+        call = DeskCall.from_panel_row(row) if row is not None else None
         if not self.callmaker:
             return call
         engine = self.composed_engine
@@ -648,13 +679,16 @@ class LivePolymarketBoardService:
                 engine, "presentation_state", None)
             if callable(presentation_state) and not \
                     presentation_state().get("on"):
-                return None
+                return None, None, None
             found = engine.decision_for_window(
                 asset=asset, horizon=horizon,
-                window_start=int(current.opens.timestamp()))
-            if found is None or found.get("decision") != "agree":
-                return None
-            return found, engine.proving_note()
+                window_start=window_start)
+            if found is None:
+                return None, None, None
+            decision = str(found.get("decision") or "")
+            if decision != "agree":
+                return None, None, decision
+            return found, engine.proving_note(), "agree"
 
         try:
             gated = await asyncio.wait_for(
@@ -663,19 +697,60 @@ class LivePolymarketBoardService:
             return None
         if gated is None:
             return None
-        found, note = gated
-        from dataclasses import replace
-
+        found, note, state = gated
+        if state not in (None, "agree"):
+            self._desk_state_cache[(asset, horizon)] = state
+        if found is None:
+            return None
         from parlay_bot.perpetuals.polymarket_composed import (
             PRESENTED_LABEL,
         )
         decided = found.get("decided_at")
-        return replace(
-            call,
+        decided_at = (datetime.fromisoformat(str(decided))
+                      if decided else None)
+        if call is not None:
+            from dataclasses import replace
+
+            return replace(
+                call,
+                label=PRESENTED_LABEL,
+                proving_note=note,
+                decided_at=decided_at,
+            )
+        # No relay row for this window: the decision itself is the
+        # call — direction, entry and timing all come from the
+        # engine's own ledger row, never reconstructed.
+        direction = str(found.get("direction") or "").upper()
+        if direction not in ("UP", "DOWN") \
+                or found.get("entry_price") is None:
+            return None
+        elapsed = None
+        issued = found.get("issued_at")
+        if issued:
+            try:
+                elapsed = max(
+                    0.0,
+                    (datetime.fromisoformat(str(issued))
+                     - datetime.fromtimestamp(
+                         window_start, UTC)).total_seconds())
+            except (ValueError, TypeError):
+                elapsed = None
+        return DeskCall(
+            call_id=str(found.get("slug")
+                        or f"{asset}-{horizon}m-{window_start}"),
+            lane="composed-engine",
             label=PRESENTED_LABEL,
+            asset=asset,
+            horizon=int(horizon),
+            direction="Up" if direction == "UP" else "Down",
+            entry_price=float(found["entry_price"]),
+            window_start=window_start,
+            window_end=int(current.closes.timestamp()),
+            elapsed_s=elapsed,
+            received_at=None,
+            replay=False,
             proving_note=note,
-            decided_at=(datetime.fromisoformat(str(decided))
-                        if decided else None),
+            decided_at=decided_at,
         )
 
     async def _observation(
@@ -725,6 +800,7 @@ class LivePolymarketBoardService:
         embed = live_polymarket_embed(
             board, snapshot, asset=asset, horizon=horizon, formula=reading,
             desk_call=desk_call,
+            desk_state=self._desk_state_cache.get((asset, horizon)),
             league=self._league_entry(asset, horizon, board.current_quote if board else None),
             ai_status=(self.research.refresh_note(board.current.slug) if snapshot is not None
                        else self.research.status(board.current.slug)

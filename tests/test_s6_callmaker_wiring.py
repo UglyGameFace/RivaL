@@ -155,6 +155,9 @@ def test_decision_for_window_agree_and_proving_note(tmp_path):
     assert found is not None
     assert found["decision"] == "agree"
     assert found["slug"] == slug
+    # The board's "fired Xs in" line runs off the proposer's own
+    # issuance stamp, carried on the same read.
+    assert found["issued_at"] == ISSUED.isoformat()
     # No settled calls yet: the note says so, plainly.
     assert "no settled calls yet" in engine.proving_note()
     _outcome(store, slug=slug, direction="UP")
@@ -342,6 +345,77 @@ async def test_panel_callmaker_gates_on_the_decision(tmp_path):
             "BTC", 5, int(current.opens.timestamp()))
     finally:
         hot.close()
+
+
+@pytest.mark.asyncio
+async def test_panel_callmaker_agree_without_relay_row_builds_the_call(
+        tmp_path):
+    """The relay has been silent since the Desk lanes closed, so an
+    agree must headline from the decision itself — direction, entry
+    and timing from the engine's ledger row, PROVING label on."""
+    hot, _store, service, _channel = _board_setup(
+        tmp_path, callmaker=True)
+    try:
+        current = _window(datetime.now(UTC))
+        ws = int(current.opens.timestamp())
+        decided = datetime.now(UTC)
+        service.composed_engine = _FakeEngine({
+            "decision": "agree",
+            "slug": current.slug,
+            "direction": "UP",
+            "entry_price": 0.66,
+            "decided_at": decided.isoformat(),
+            "issued_at": datetime.fromtimestamp(ws + 130, UTC).isoformat(),
+        })
+        call = await service._desk_call(current, "BTC", 5)
+        assert call is not None
+        assert call.call_id == current.slug
+        assert call.label == PRESENTED_LABEL
+        assert call.proving_note == "PROVING-LINE"
+        assert call.direction == "Up"
+        assert call.entry_price == 0.66
+        assert call.window_start == ws
+        assert call.window_end == int(current.closes.timestamp())
+        assert call.elapsed_s == 130
+        assert call.decided_at is not None
+        assert not call.replay
+        assert service._desk_state_cache[("BTC", 5)] is None
+    finally:
+        hot.close()
+
+
+@pytest.mark.asyncio
+async def test_panel_callmaker_veto_without_relay_row_records_state(
+        tmp_path):
+    hot, _store, service, _channel = _board_setup(
+        tmp_path, callmaker=True)
+    try:
+        current = _window(datetime.now(UTC))
+        service.composed_engine = _FakeEngine({"decision": "veto"})
+        assert await service._desk_call(current, "BTC", 5) is None
+        assert service._desk_state_cache[("BTC", 5)] == "veto"
+        # No decision yet: no call and no state.
+        service.composed_engine = _FakeEngine(None)
+        assert await service._desk_call(current, "BTC", 5) is None
+        assert service._desk_state_cache[("BTC", 5)] is None
+    finally:
+        hot.close()
+
+
+def test_panel_embed_names_a_decided_window():
+    now = datetime.now(UTC)
+    current = _window(now)
+    board = PolymarketWindowBoard(
+        checked_at=now, current=current, next_window=None,
+        current_quote=None)
+    vetoed = live_polymarket_embed(
+        board, None, asset="BTC", horizon=5, desk_state="veto")
+    field = next(f for f in vetoed.fields if "RivaL's call" in f.name)
+    assert "vetoed" in field.value
+    assert "can fire from" not in field.value
+    undecided = live_polymarket_embed(board, None, asset="BTC", horizon=5)
+    field = next(f for f in undecided.fields if "RivaL's call" in f.name)
+    assert "can fire from" in field.value
 
 
 def test_panel_embed_proving_label_and_legacy_limits():

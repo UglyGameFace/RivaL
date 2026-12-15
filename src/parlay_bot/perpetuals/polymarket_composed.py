@@ -451,7 +451,8 @@ class PolymarketComposedEngine:
                 """SELECT d.decision AS decision, d.slug AS slug,
                           d.trigger_direction AS direction,
                           d.entry_price AS entry_price,
-                          d.decided_at AS decided_at
+                          d.decided_at AS decided_at,
+                          c.issued_at AS issued_at
                    FROM rival_poly_trigger_calls c
                    JOIN rival_poly_composed_decisions d
                      ON d.trigger_model=c.model AND d.slug=c.slug

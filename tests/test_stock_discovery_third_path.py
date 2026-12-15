@@ -138,6 +138,34 @@ def test_matcher_agrees_with_the_dec11_absence():
         day=date(2026, 12, 11)) is not None
 
 
+def test_listing_only_miss_against_two_agreeing_paths_is_quiet(caplog):
+    """The non-SPY ladders are weekly multi-strike events, never
+    tagged daily-close (measured on the real 2026-12-10 listing), so
+    slug+series finding the event while the listing cannot see it is
+    the expected shape -- no WARNING, or the alert drowns in noise."""
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        StockThresholdsRecorder._discovery_alert(
+            family="closes_above", underlying="NVDA",
+            day=date(2026, 12, 10), via_slug=True, via_series=True,
+            via_listing=False, series_events=[], degraded=False)
+    assert not caplog.records
+
+
+def test_listing_only_rescue_is_a_disagreement_warning(caplog):
+    """The listing path alone finding an event both named paths
+    missed is the relocation signal and must stay loud."""
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        StockThresholdsRecorder._discovery_alert(
+            family="closes_above", underlying="SPY",
+            day=date(2026, 12, 15), via_slug=False, via_series=False,
+            via_listing=True, series_events=[], degraded=False)
+    warnings = [r.getMessage() for r in caplog.records
+                if r.levelno == logging.WARNING]
+    assert any("path disagreement" in m and "via_listing=True" in m
+               for m in warnings)
+    assert not [r for r in caplog.records if r.levelno == logging.ERROR]
+
+
 # -- capture-level: the 2026-12-15 shape --------------------------------------
 
 

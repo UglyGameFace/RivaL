@@ -27,11 +27,21 @@ this module implements them, it does not choose them:
   qualifying observation that day), held to settlement.
 - Floors (forward amendment section 3): >= 150 qualifying calls,
   >= 60 distinct contracts contributing conditioned observations,
-  >= 30 distinct UTC days, >= 50 calls in each chronological half
+  >= 25 distinct UTC days (owner-amended 2026-12-15; originally
+  >= 30), >= 50 calls in each chronological half
   (halves split at the median conditioned-observation timestamp).
   Floor counts and verdict legs are computed on settled contracts
   only -- the registered sample is settled contracts; unsettled
   pipeline counts are reported separately.
+- Owner amendment 2026-12-15: the distinct-UTC-day floor was
+  lowered from 30 to 25 by the owner's order, with the costs stated
+  to him first (an owner-amended read instead of a registered
+  verdict, ~17% fewer independent day-clusters widening the
+  accuracy-leg confidence intervals, and a less-settled sample).
+  Every other floor and all PASS legs, the borderline and
+  NOT-MEASURABLE rules, are unchanged. Any verdict computed under
+  this floor is reported labeled: judged under the owner-amended
+  25-day floor (2026-12-15).
 - PASS legs (all four): (1) conditioned paired delta-log-loss < 0
   with the contract-clustered 95% CI entirely below 0; (2) paired
   delta-Brier <= -0.005; (3) delta-log-loss < 0 in both halves;
@@ -80,7 +90,7 @@ CALL_MARGIN = 0.02
 MAX_EXPIRY_DAYS = 45.0
 MIN_CALLS = 150
 MIN_CONTRACTS = 60
-MIN_DAYS = 30
+MIN_DAYS = 25  # owner-amended 30 -> 25 on 2026-12-15 (see docstring)
 MIN_CALLS_PER_HALF = 50
 BRIER_PASS = -0.005
 BORDERLINE_HIGH = -0.002

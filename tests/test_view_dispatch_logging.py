@@ -45,6 +45,37 @@ def test_detached_item_logs_message_id_and_still_dispatches(caplog):
     assert "found_under=message" in caplog.text
 
 
+def test_detached_poly_item_is_repaired_to_persistent_fallback(caplog):
+    # Regression (2026-12-15): the DM live panel's custom_ids (rival:poly:)
+    # were missing from the repair list, so a detached message item silently
+    # discarded Switch coin & timeframe taps. With a healthy persistent
+    # fallback registered, the detached entry must be dropped so the
+    # original dispatcher can find the fallback.
+    detached = SimpleNamespace(view=None, custom_id="rival:poly:dm:market")
+    fallback = SimpleNamespace(view=object(), custom_id="rival:poly:dm:market")
+    views = {123: {(3, "rival:poly:dm:market"): detached},
+             None: {(3, "rival:poly:dm:market"): fallback}}
+    store = FakeStore(views)
+    install_view_dispatch_logging(_client(store))
+    with caplog.at_level(logging.WARNING):
+        store.dispatch_view(3, "rival:poly:dm:market", _interaction(123))
+    assert len(store.dispatched) == 1
+    assert (3, "rival:poly:dm:market") not in views[123]
+    assert views[None][(3, "rival:poly:dm:market")] is fallback
+    assert "repaired detached recoverable component" in caplog.text
+    assert "custom_id=rival:poly:dm:market" in caplog.text
+
+
+def test_detached_poly_item_without_fallback_still_logs_discard(caplog):
+    detached = SimpleNamespace(view=None, custom_id="rival:poly:dm:market")
+    store = FakeStore({123: {(3, "rival:poly:dm:market"): detached}})
+    install_view_dispatch_logging(_client(store))
+    with caplog.at_level(logging.WARNING):
+        store.dispatch_view(3, "rival:poly:dm:market", _interaction(123))
+    assert len(store.dispatched) == 1
+    assert "DISCARDED detached item" in caplog.text
+
+
 def test_persistent_fallback_hit_is_quiet_but_dispatches(caplog):
     item = SimpleNamespace(view=object(), custom_id="rival:guided:crypto")
     store = FakeStore({None: {(2, "rival:guided:crypto"): item}})

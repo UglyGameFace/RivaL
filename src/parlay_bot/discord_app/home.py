@@ -4192,10 +4192,23 @@ def install_view_dispatch_logging(client: object) -> None:
                 # detached item in that slot and shadow the healthy fallback.
                 # Drop ONLY that unusable message-specific recoverable entry; then
                 # let the original dispatcher find the normal safe fallback.
+                # The prefix list is the census of every persistent view
+                # registered in setup_hook: the guided/research/data
+                # recovery views (which only reopen a fresh, safe page) and
+                # the poly/watch/live-calls/hunt views, whose handlers
+                # re-validate the tap against persisted state (message id
+                # and owner) before acting. rival:poly: was missing from
+                # this list, so a detached item on a live DM panel silently
+                # discarded every tap on it — including Switch coin &
+                # timeframe — while the healthy persistent view sat unused.
                 fallback = views.get(None, {}).get(key)
                 if (
                     found_under == "message"
-                    and custom_id.startswith(("rival:guided:", "rival:research:", "rival:data:"))
+                    and custom_id.startswith((
+                        "rival:guided:", "rival:research:", "rival:data:",
+                        "rival:poly:", "rival:watch:", "rival:live-calls:",
+                        "rival:hunt:",
+                    ))
                     and fallback is not None
                     and fallback.view is not None
                     and views.get(message_id, {}).get(key) is item

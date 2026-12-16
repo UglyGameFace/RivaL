@@ -195,3 +195,85 @@ def test_shadow_summary_scores_raw_and_calibrated(tmp_path):
     assert settled["settled"] == 240
     assert settled["raw_brier"] is not None
     assert settled["calibrated_brier"] < settled["raw_brier"]
+
+
+class _NoLastRowIdCursor:
+    """A sqlite cursor wearing a psycopg cursor's shape for the one
+    attribute that differs: psycopg cursors have no ``lastrowid``.
+    The 2026-12-15 fit write reached for it, raised AttributeError
+    inside the composed engine's guarded record call, and silently
+    shadowed nothing — while every sqlite-backed test passed,
+    because sqlite cursors DO have lastrowid. Any write path that
+    reaches for it here raises exactly as it did live."""
+
+    def __init__(self, raw):
+        self._raw = raw
+
+    def __getattr__(self, name):
+        # Not a property: a property whose getter raises
+        # AttributeError falls through to __getattr__ and would
+        # delegate to the raw cursor, handing back a real lastrowid.
+        if name == "lastrowid":
+            raise AttributeError(
+                "'Cursor' object has no attribute 'lastrowid'")
+        return getattr(self._raw, name)
+
+
+class _PsycopgShapedConnection:
+    def __init__(self, raw):
+        self._raw = raw
+
+    def __enter__(self):
+        self._raw.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        return self._raw.__exit__(*exc)
+
+    def execute(self, sql, params=()):
+        return _NoLastRowIdCursor(self._raw.execute(sql, params))
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
+class _PsycopgShapedStore:
+    """Store facade whose cursors look like the live psycopg ones."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def connect(self, *args, **kwargs):
+        return _PsycopgShapedConnection(
+            self._inner.connect(*args, **kwargs))
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def test_shadow_fit_write_survives_a_psycopg_shaped_cursor(tmp_path):
+    # Regression (scan 73, 2026-12-16): the calibration fit insert
+    # used cursor.lastrowid, which the live psycopg store does not
+    # have; 11 shadow writes failed on the first live slugs before
+    # the write moved to RETURNING. Drive the recorder through a
+    # store whose cursors raise on lastrowid, exactly like psycopg.
+    store, _challenger, engine = _store(tmp_path)
+    for i in range(240):
+        _seed_agree(store, engine, slug=f"train-{i}",
+                    probability=0.9, won=i % 2 == 0)
+    recorder = CalibrationShadowRecorder(_PsycopgShapedStore(store))
+    written = recorder.record(
+        trigger_model=BASE_MODEL, slug="eth-updown-5m-1797391500",
+        decision="agree", decided_at=ISSUED.isoformat(),
+        trigger_direction="UP", probability_up=0.9)
+    assert written is True
+    with store.connect() as conn:
+        shadow = conn.execute(
+            "SELECT * FROM rival_poly_composed_calibration_shadow"
+        ).fetchall()
+        fits = conn.execute(
+            "SELECT COUNT(*) AS n FROM "
+            "rival_poly_composed_calibration_fits").fetchone()
+    assert len(shadow) == 1
+    assert shadow[0]["fit_id"] is not None
+    assert fits["n"] >= 1

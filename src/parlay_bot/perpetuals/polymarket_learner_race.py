@@ -60,7 +60,13 @@ any decision path (this module is written only by its own sweep,
 which runs after composition, off the event loop via
 ``asyncio.to_thread`` exactly like the composition sweep it rides
 with), and the live learner never writes here. ``promoted`` is
-always False; the race is evidence, not a gate change.
+always False; the race is evidence, not a gate change. The one
+action that reads this freeze is the improvement loop's revert
+wire (owner order 2026-12-16, in ``polymarket_improvement``): on a
+``learning_decaying`` verdict it copies these frozen weights back
+into the LIVE weights table — this freeze table itself stays
+read-only, and the copy is the improvement loop's write, not this
+module's.
 """
 from __future__ import annotations
 
@@ -480,7 +486,7 @@ class LearnerRaceRecorder:
 
     # ---- the comparison read ------------------------------------------
 
-    def summary(self) -> dict:
+    def summary(self, *, forward_since: datetime | None = None) -> dict:
         """The race read. Pairs only: every figure is computed over
         race rows — one window, both sides — over the subset where
         both sides were ``ok`` AND the window has settled. Per-call
@@ -494,7 +500,14 @@ class LearnerRaceRecorder:
         The headline block is FORWARD ONLY (fires at or after the
         freeze — see the module docstring); the same figures over
         every paired window, backlog included, ride under
-        ``all_windows`` as the drift read."""
+        ``all_windows`` as the drift read.
+
+        ``forward_since`` narrows the forward block further to
+        pairs fired at or after that stamp — the improvement loop
+        passes the last revert stamp so a reverted learner is
+        re-judged only on its own post-revert decisions, never on
+        the evidence that already triggered a revert. The verdict
+        bar itself is untouched; only the judged window moves."""
         self.initialize()
         freeze = self.freeze_status()
         frozen_at = None
@@ -607,13 +620,17 @@ class LearnerRaceRecorder:
                                 str(row["call_issued_at"]))
                         except (TypeError, ValueError):
                             fired = None
-                        if fired is not None and fired >= frozen_at:
+                        if fired is not None and fired >= frozen_at \
+                                and (forward_since is None
+                                     or fired >= forward_since):
                             _fold_add(forward_fold, row)
         return {
             "model": MODEL,
             "learner_model": LEARNER_MODEL,
             "composed_model": COMPOSED_MODEL,
             "freeze": freeze,
+            "forward_since": (forward_since.isoformat()
+                              if forward_since is not None else None),
             "rows": total,
             "by_frozen_state": by_frozen_state,
             **_block(forward_fold),

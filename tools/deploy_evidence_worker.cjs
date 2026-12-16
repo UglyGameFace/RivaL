@@ -204,7 +204,11 @@ function planUpload(settingsBindings, target) {
 }
 
 function checkSource(source, target) {
-  assert.ok(source.length > (target.module ? 15000 : 160000), 'Worker source unexpectedly truncated');
+  // Board retired 2026-12-15 by owner order: its source is now the small
+  // retired-notice worker, so the board's size floor is the notice's own
+  // sanity floor instead of the old full-board 160000. The collector
+  // keeps its original floor.
+  assert.ok(source.length > (target.module ? 15000 : 500), 'Worker source unexpectedly truncated');
   if (target.module) {
     assert.ok(source.includes('export default {'), 'Collector module entrypoint missing');
     assert.ok(source.includes('export class AlertThrottleDO'),
@@ -215,8 +219,13 @@ function checkSource(source, target) {
       'Collector would reject trusted release-triggered signed receipts');
   } else {
     assert.ok(source.includes("addEventListener('fetch'"), 'Classic Worker fetch listener missing');
-    assert.ok(source.includes('RIVAL_MARKET_FEED') && source.includes('RIVAL_EVIDENCE_RECEIPTS'),
-      'Existing public market and signed evidence service bindings required');
+    // Retired board (2026-12-15): the notice worker uses no bindings.
+    // Existing bindings are still preserved on upload by planUpload's
+    // carry-forward and are still validated by checkBindings against
+    // EXPECTED before any deploy.
+    assert.ok(source.includes('RivaL Evidence Board — Retired') &&
+      source.includes('desk.the420lobby.com'),
+      'Retired-notice board source required');
   }
 }
 

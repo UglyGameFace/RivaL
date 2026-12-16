@@ -250,14 +250,18 @@ class CalibrationShadowRecorder:
         mapping["fitted_at"] = datetime.now(UTC).isoformat()
         mapping["trained_through"] = trained_through
         with self._lock, self.store.connect() as conn:
-            cur = conn.execute(
+            # RETURNING, not lastrowid: the live store is psycopg,
+            # whose cursor has no lastrowid — a fit that raised here
+            # rolled back and silently shadowed nothing (caught live
+            # on the first deploy, 2026-12-15).
+            row = conn.execute(
                 """INSERT INTO rival_poly_composed_calibration_fits
                    (model, fitted_at, trained_through, n, mapping_json)
-                   VALUES (?,?,?,?,?)""",
+                   VALUES (?,?,?,?,?) RETURNING id""",
                 (MODEL, mapping["fitted_at"], trained_through,
                  int(mapping["n"]), json.dumps(mapping)),
-            )
-            self._fit_id = cur.lastrowid
+            ).fetchone()
+            self._fit_id = row["id"]
         self._mapping = mapping
         self._trained_through = trained_through
         self._fit_monotonic = now

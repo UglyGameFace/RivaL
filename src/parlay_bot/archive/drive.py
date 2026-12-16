@@ -705,6 +705,71 @@ class GoogleDriveArchiveClient:
         raise DriveArchiveError("Drive history promotion remained unverified")
 
 
+    async def find_history_file(self, *, batch_id: str) -> DriveObject | None:
+        """The history object already stored for ``batch_id``, if any."""
+        await self._verify_folder_boundary()
+        return await self._find_batch_object(
+            parent_id=self.folders.history,
+            batch_id=batch_id,
+            kind="history",
+        )
+
+    async def read_history_file(
+        self,
+        obj: DriveObject,
+        *,
+        max_bytes: int = 64 * 1024 * 1024,
+    ) -> bytes:
+        """Download a stored history object, verifying the served bytes
+        against the object's own metadata (size + MD5) before returning
+        them. The reconciliation counterpart to
+        :meth:`verify_downloaded_artifact`: there the local artifact is
+        the truth and the remote bytes must match it; here the stored
+        object is the only copy of a backup, so its own metadata is
+        the truth the download is checked against."""
+        if self.folders.history not in obj.parents:
+            raise DriveArchiveError("history read outside the warehouse folder")
+        if obj.size_bytes is None or obj.size_bytes <= 0 or obj.size_bytes > max_bytes:
+            raise DriveArchiveError("history object size is missing or oversized")
+        await self._verify_folder_boundary()
+        headers = await self._headers()
+        response = await self._client.get(
+            f"{self.DRIVE_URL}/files/{obj.file_id}",
+            params={"fields": "id,name,size,md5Checksum,parents,trashed"},
+            headers=headers, follow_redirects=False,
+        )
+        if response.status_code != 200:
+            raise DriveArchiveError("history metadata inaccessible")
+        payload = response.json()
+        if not isinstance(payload, dict) or payload.get("trashed"):
+            raise DriveArchiveError("history object deleted or invalid")
+        fresh = self._object(payload)
+        if fresh.file_id != obj.file_id or self.folders.history not in fresh.parents:
+            raise DriveArchiveError("history object escaped the warehouse folder")
+        if fresh.size_bytes != obj.size_bytes or fresh.md5 != obj.md5:
+            raise DriveArchiveError("history object changed during reconciliation read")
+        chunks: list[bytes] = []
+        size = 0
+        md5 = hashlib.md5(usedforsecurity=False)
+        async with self._client.stream(
+            "GET", f"{self.DRIVE_URL}/files/{obj.file_id}",
+            params={"alt": "media"}, headers=headers,
+            follow_redirects=False,
+        ) as downloaded:
+            if downloaded.status_code != 200:
+                raise DriveArchiveError("history download failed")
+            async for chunk in downloaded.aiter_bytes():
+                size += len(chunk)
+                if size > max_bytes or size > obj.size_bytes:
+                    raise DriveArchiveError("history download exceeds recorded size")
+                md5.update(chunk)
+                chunks.append(chunk)
+        if size != obj.size_bytes:
+            raise DriveArchiveError("history download size mismatch")
+        if obj.md5 is not None and md5.hexdigest().casefold() != obj.md5.casefold():
+            raise DriveArchiveError("history download checksum mismatch")
+        return b"".join(chunks)
+
     async def verify_downloaded_artifact(
         self,
         *,

@@ -6,10 +6,16 @@ nowhere else: the live order-book/flow recordings, every exchange candle the
 bot saw, the Polymarket prices and contract features it learned from, every
 graded forecast and every recorded AI review. Idempotent: a day that
 was saved is never rewritten. Read-only on the database.
+
+A day whose upload landed but whose local mark did not (the process
+died between the two writes) is reconciled from the stored file
+instead of re-exported: see ``_reconcile_existing``.
 """
 from __future__ import annotations
 
 import gzip
+import hashlib
+import io
 import json
 import logging
 from datetime import UTC, date, datetime, timedelta
@@ -50,6 +56,11 @@ MAX_BACKFILL_DAYS = 120
 
 def file_name(table: str, day: date) -> str:
     return f"rival-records__{table}__{day.isoformat()}.ndjson.gz"
+
+
+def _count_gzipped_lines(data: bytes) -> int:
+    with gzip.GzipFile(fileobj=io.BytesIO(data)) as handle:
+        return sum(1 for _ in handle)
 
 
 class RecordsBackup:
@@ -110,7 +121,12 @@ class RecordsBackup:
         scopes = next(s for t, _, s in TABLES if t == table)
         count = 0
         path.parent.mkdir(parents=True, exist_ok=True)
-        with gzip.open(path, "wt", encoding="utf-8") as handle:
+        # Deterministic bytes: no stored file name and a zero mtime in
+        # the gzip header, so re-exporting an unchanged day reproduces
+        # the stored file exactly and the Drive layer's byte-exact
+        # history check can accept the retry.
+        with open(path, "wb") as raw, gzip.GzipFile(
+                filename="", mode="wb", fileobj=raw, mtime=0) as handle:
             for where, params in scopes:
                 extra = f"{where} AND " if where else ""
                 with self.store.connect() as conn:
@@ -125,7 +141,8 @@ class RecordsBackup:
                             break
                         for row in rows:
                             handle.write(
-                                json.dumps(dict(row), default=str, sort_keys=True) + "\n")
+                                (json.dumps(dict(row), default=str, sort_keys=True)
+                                 + "\n").encode("utf-8"))
                         count += len(rows)
         return count
 
@@ -146,11 +163,47 @@ class RecordsBackup:
                 (table, day.isoformat(), rows, sha256, file_id,
                  datetime.now(UTC).isoformat()))
 
+    async def _reconcile_existing(self, table: str, day: date,
+                                  batch_id: str) -> int | None:
+        """Adopt a day file that already reached Drive unmarked.
+
+        The upload and the local mark are two writes in two systems;
+        a restart between them leaves a complete backup the loop can
+        never see (the day stays pending) and can never re-verify: a
+        closed day's rows are still updated in place (settlements
+        land late) and the export has no stable row order, so a fresh
+        export is not byte-identical to the stored one and the
+        immutable-history check refuses it forever (the
+        rival_polymarket_model_forward 2026-12-15 day wedged this
+        way, scan 73). The stored file IS the backup: download-verify
+        it and mark the day with the stored bytes' own sha256, file
+        id and row count. Returns the stored row count, or None when
+        no stored file exists for the batch.
+        """
+        import asyncio
+
+        existing = await self.drive.find_history_file(batch_id=batch_id)
+        if existing is None:
+            return None
+        data = await self.drive.read_history_file(existing)
+        rows = await asyncio.to_thread(_count_gzipped_lines, data)
+        await asyncio.to_thread(
+            self._mark, table, day, rows,
+            hashlib.sha256(data).hexdigest(), existing.file_id)
+        _LOG.info(
+            "Records backup reconciled %s %s from the stored Drive "
+            "file (%d rows)", table, day, rows)
+        return rows
+
     async def save_day(self, table: str, column: str, day: date) -> int:
         import asyncio
 
         from parlay_bot.research.publish import _artifact
 
+        batch_id = f"records-{table}-{day.isoformat()}"
+        reconciled = await self._reconcile_existing(table, day, batch_id)
+        if reconciled is not None:
+            return reconciled
         path = self.workdir / file_name(table, day)
         try:
             try:
@@ -165,7 +218,7 @@ class RecordsBackup:
                 return 0
             artifact = _artifact(path, rows)
             stored = await self.drive.ensure_history_file(
-                artifact=artifact, batch_id=f"records-{table}-{day.isoformat()}",
+                artifact=artifact, batch_id=batch_id,
                 mime_type="application/gzip",
             )
             await asyncio.to_thread(self._mark, table, day, rows, artifact.sha256,

@@ -254,6 +254,13 @@ class PolymarketComposedEngine:
         # first written decision; None until then. Shadow only — no
         # decision, edge, or presentation read ever consults it.
         self._calibration_shadow = None
+        # Self-improvement loop (2026-12-16): lazily built consult
+        # state. The agreement pricing below consults it for a
+        # standing calibration promotion record; with no record
+        # (or a demoted/stale one) pricing is on the raw probability
+        # exactly as before the loop existed.
+        self._improvement = None
+        self._improvement_cache: tuple[float, dict | None] | None = None
 
     def initialize(self):
         if self._initialized:
@@ -329,11 +336,23 @@ class PolymarketComposedEngine:
         # The skip rule judges agreements only: price the would-be
         # agreement with the learner's own probability before the
         # composition rule runs, and let decide() apply the threshold.
+        # While a calibration promotion record stands, the pricing
+        # probability is the calibrated one (the self-improvement
+        # loop's one consult point); the ledger row still stores the
+        # RAW probability and the read's direction, and the evidence
+        # names the probability the agreement was priced on.
         edge, fee = (None, None)
+        edge_probability_up = read["probability_up"]
+        calibration_promoted = False
         if (read["learner_state"] == "ok"
                 and read["learner_direction"] == call["direction"]):
+            calibrated = self._calibrated_probability(
+                read["probability_up"], call["direction"])
+            if calibrated is not None:
+                edge_probability_up = calibrated
+                calibration_promoted = True
             edge, fee = agreement_edge(
-                probability_up=read["probability_up"],
+                probability_up=edge_probability_up,
                 direction=call["direction"],
                 entry_price=call["entry_price"],
                 asset=read["asset"], horizon=int(read["horizon"]),
@@ -370,6 +389,8 @@ class PolymarketComposedEngine:
             "skip_edge": edge,
             "skip_fee": fee,
             "skip_min_edge": COMPOSED_SKIP_MIN_EDGE,
+            "edge_probability_up": edge_probability_up,
+            "calibration_promoted": calibration_promoted,
         })
         digest = hashlib.sha256(evidence.encode()).hexdigest()
         with self._lock, self.store.connect() as conn:
@@ -428,6 +449,43 @@ class PolymarketComposedEngine:
             _LOG.exception(
                 "RivaL calibration shadow record failed slug=%s",
                 read["slug"])
+
+    def _calibrated_probability(self, probability_up, direction):
+        """The self-improvement consult: the calibrated
+        probability_up for one would-be agreement while a fresh
+        calibration promotion record stands, else None (price on
+        the raw probability — the pre-loop behaviour). The pinned
+        mapping rides in the promotion record itself; the standing
+        check is cached for ``_STANDING_TTL_SECONDS`` like the
+        other standing reads, and every failure fails safe to
+        None."""
+        try:
+            now = time.monotonic()
+            cached = self._improvement_cache
+            if cached is None \
+                    or now - cached[0] >= _STANDING_TTL_SECONDS:
+                mapping = None
+                if self._improvement is None:
+                    from parlay_bot.perpetuals.polymarket_improvement import (
+                        ImprovementLoop,
+                    )
+                    self._improvement = ImprovementLoop(self.store)
+                record = self._improvement.calibration_promotion()
+                if record is not None:
+                    mapping = record["evidence"].get("mapping")
+                cached = (now, mapping)
+                self._improvement_cache = cached
+            if not cached[1]:
+                return None
+            from parlay_bot.perpetuals.polymarket_calibration import (
+                calibrate_up,
+            )
+            return calibrate_up(cached[1], probability_up, direction)
+        except Exception:  # noqa: BLE001 - consult never blocks a decision
+            _LOG.exception(
+                "RivaL composed improvement consult failed; "
+                "pricing on the raw probability")
+            return None
 
     def _note_unavailable_streak(self, *, asset: str, horizon: int,
                                  decision: str, slug: str) -> None:
@@ -536,6 +594,22 @@ class PolymarketComposedEngine:
                  int(window_start)),
             ).fetchone()
         return dict(row) if row is not None else None
+
+    def _improvement_summary(self) -> dict | None:
+        """The self-improvement loop's standing states, for the
+        summary and the gate read. Guarded: an unreadable loop
+        state reads as None, never as a promotion."""
+        try:
+            if self._improvement is None:
+                from parlay_bot.perpetuals.polymarket_improvement import (
+                    ImprovementLoop,
+                )
+                self._improvement = ImprovementLoop(self.store)
+            return self._improvement.summary()
+        except Exception:  # noqa: BLE001 - a read must not fail the record
+            _LOG.exception(
+                "RivaL composed improvement summary unreadable")
+            return None
 
     def calibration_shadow_summary(self) -> dict:
         """The calibration shadow layer's own read: fit artifact and
@@ -805,7 +879,7 @@ class PolymarketComposedEngine:
             fold["total"] += 1
             outcome = row["outcome"]
             if outcome not in ("UP", "DOWN"):
-                return
+                return None
             fold["graded"] += 1
             won = outcome == row["trigger_direction"]
             fold["wins"] += int(won)
@@ -814,8 +888,9 @@ class PolymarketComposedEngine:
                 asset=row["asset"], horizon=int(row["horizon"]),
                 issued_at=issued)
             entry = float(row["entry_price"])
-            fold["nets_sum"] += (1.0 if won else 0.0) - entry \
+            net = (1.0 if won else 0.0) - entry \
                 - polymarket_fee(entry, rate)
+            fold["nets_sum"] += net
             fold["nets_n"] += 1
             # The hard direction as a 0/1 score is the direction
             # error rate — kept under its own name as a plain win/loss
@@ -844,6 +919,7 @@ class PolymarketComposedEngine:
                 fold["brier_n"] += 1
             else:
                 fold["brier_excluded"] += 1
+            return net
 
         def _grade(fold):
             return {
@@ -867,12 +943,17 @@ class PolymarketComposedEngine:
 
         folds: dict = {}
         scopes: dict = {}
+        # (resolved_at, net) per graded agreement — two floats and
+        # a stamp per row, the bounded material the recent-window
+        # trend read below needs; the fold itself stays streamed.
+        agree_nets: list = []
         with self.store.connect() as conn:
             cursor = conn.execute(
                 """SELECT d.decision, d.learner_state, d.asset, d.horizon,
                           d.trigger_direction, d.entry_price,
                           d.probability_up AS probability_up,
                           o.direction AS outcome,
+                          o.resolved_at AS outcome_resolved_at,
                           c.issued_at AS call_issued_at,
                           c.market_baseline AS call_baseline
                    FROM rival_poly_composed_decisions d
@@ -890,8 +971,11 @@ class PolymarketComposedEngine:
                         by_decision.get(row["decision"], 0) + 1
                     by_state[row["learner_state"]] = \
                         by_state.get(row["learner_state"], 0) + 1
-                    _fold_add(folds.setdefault(
+                    net = _fold_add(folds.setdefault(
                         row["decision"], _new_fold()), row)
+                    if row["decision"] == "agree" and net is not None:
+                        agree_nets.append(
+                            (str(row["outcome_resolved_at"] or ""), net))
                     scope = scopes.setdefault(
                         (row["asset"], int(row["horizon"])),
                         {"total": 0,
@@ -933,6 +1017,33 @@ class PolymarketComposedEngine:
             f"{asset}:{horizon}": scope_block(scope)
             for (asset, horizon), scope in sorted(scopes.items())
         }
+        # The improvement trend read (2026-12-16): the freshest
+        # PRESENTATION_WINDOW settled agreements by settlement time
+        # against the all-time mean — "improving" is measured here,
+        # never asserted. Direction is only named once a full
+        # window has settled beyond the all-time record it is
+        # compared against.
+        recent = sorted(agree_nets, reverse=True)[:PRESENTATION_WINDOW]
+        recent_mean = (sum(net for _, net in recent) / len(recent) * 100
+                       if recent else None)
+        all_time_mean = agreed_grade["after_fee_mean_net_cents"]
+        trend_delta = (recent_mean - all_time_mean
+                       if recent_mean is not None
+                       and all_time_mean is not None else None)
+        trend_direction = None
+        if trend_delta is not None and len(agree_nets) > len(recent) \
+                and len(recent) == PRESENTATION_WINDOW:
+            trend_direction = ("improving" if trend_delta > 0
+                               else "declining" if trend_delta < 0
+                               else "flat")
+        recent_window = {
+            "window": PRESENTATION_WINDOW,
+            "graded": len(recent),
+            "mean_net_cents": recent_mean,
+            "all_time_mean_net_cents": all_time_mean,
+            "delta_cents": trend_delta,
+            "direction": trend_direction,
+        }
         return {
             "model": MODEL,
             "proposer_model": PROPOSER_MODEL,
@@ -963,6 +1074,8 @@ class PolymarketComposedEngine:
             "skipped_would_be_after_fee_mean_net_cents":
                 skipped_grade["after_fee_mean_net_cents"],
             "by_scope": by_scope,
+            "agreed_recent_window": recent_window,
+            "improvement": self._improvement_summary(),
             "coverage": self.coverage(),
             "promoted": False,
             "callmaker": bool(callmaker),

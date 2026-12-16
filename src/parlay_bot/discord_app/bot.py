@@ -3670,7 +3670,19 @@ class RivalDiscordClient(discord.Client):
         frozen learner's would-be output on the same recorded
         features. Shadow only — the race reads the decisions ledger
         and the one-time freeze, writes only its own tables, and
-        never feeds a decision."""
+        never feeds a decision.
+
+        The self-improvement evaluation rides the same sweep
+        (2026-12-16), throttled: it judges the calibration layer's
+        prospective record and the learner race's forward pairs,
+        and writes the promotion / demotion / verdict records the
+        decision path consults. It touches no thresholds — it only
+        keeps the standing states fresh and logs transitions."""
+        from parlay_bot.perpetuals import (
+            polymarket_improvement as _improvement,
+        )
+        improvement = _improvement.ImprovementLoop(composed.store)
+        last_improvement_at = 0.0
         while not self.is_closed():
             try:
                 self._note_loop_health(
@@ -3714,6 +3726,19 @@ class RivalDiscordClient(discord.Client):
                             freeze.get("freeze_id"))
                 except Exception:  # noqa: BLE001 - shadow only, never fatal
                     _LOG.exception("RivaL learner race sweep failed")
+            if time.monotonic() - last_improvement_at >= 600:
+                last_improvement_at = time.monotonic()
+                try:
+                    verdicts = await asyncio.to_thread(
+                        improvement.evaluate_once)
+                    _LOG.info(
+                        "RivaL composed improvement evaluation "
+                        "calibration=%s learner_race=%s",
+                        (verdicts.get("calibration") or {}).get("status"),
+                        (verdicts.get("learner_race") or {}).get("status"))
+                except Exception:  # noqa: BLE001 - evaluation never fatal
+                    _LOG.exception(
+                        "RivaL composed improvement evaluation failed")
             await asyncio.sleep(120)
 
     async def _desk_feed_loop(self) -> None:

@@ -35,14 +35,18 @@ Below ``MIN_FIT_N`` settled agrees the mapping is the identity, so a
 cold ledger records honest raw==calibrated rows instead of a fit on
 noise.
 
-Promotion bar (stated, never acted on here): calibrated Brier must
-beat raw Brier AND close on the market's Brier over a meaningful
-settled sample, judged on PROSPECTIVE shadow rows (decisions made
-after the fit's training window closed — ``shadow_summary`` reports
-that split separately from the in-sample backfill). Promotion is a
-later step under the owner's challenger policy; this layer promotes
-nothing and feeds nothing back into decisions, so the Dec 22 gate
-read still judges the engine exactly as it ran.
+Promotion bar (stated here, acted on by the self-improvement
+loop): calibrated Brier must beat raw Brier AND close on the
+market's Brier over a meaningful settled sample, judged on
+PROSPECTIVE shadow rows (decisions made after the fit's training
+window closed — ``shadow_summary`` reports that split separately
+from the in-sample backfill). This layer itself still promotes
+nothing and feeds nothing back into decisions; the acting is
+``polymarket_improvement``'s: it judges this bar continuously,
+writes the promotion record on a pass (and the demotion on
+decay), and the composed engine's agreement pricing consults
+that record. Until a record stands, decisions run on the raw
+probability exactly as they did before the loop existed.
 """
 from __future__ import annotations
 

@@ -292,6 +292,7 @@ class PolymarketComposedEngine:
                         weights_sha256 TEXT, weights_updates INTEGER,
                         decision TEXT NOT NULL,
                         read_provenance TEXT,
+                        strike_source TEXT,
                         evidence_sha256 TEXT NOT NULL,
                         evidence_json TEXT NOT NULL,
                         UNIQUE(trigger_model, slug)
@@ -323,6 +324,34 @@ class PolymarketComposedEngine:
                                              rival_poly_composed_decisions
                                                  .slug)
                                WHERE read_provenance IS NULL""")
+                if "strike_source" not in _table_columns(
+                        conn, backend, "rival_poly_composed_decisions"):
+                    # 2026-12-16 additive migration, then backfill
+                    # from the joined read's own strike_source column
+                    # (promoted out of the read's evidence the same
+                    # day): the strike source the decision's read
+                    # validated against — gamma or boundary_tick —
+                    # so settled decisions group by source with one
+                    # query. A read that never named a source leaves
+                    # its decisions NULL, which is their truth.
+                    conn.execute(
+                        "ALTER TABLE rival_poly_composed_decisions "
+                        "ADD COLUMN strike_source TEXT")
+                    if "strike_source" in _table_columns(
+                            conn, backend,
+                            "rival_poly_trigger_learner_reads"):
+                        conn.execute(
+                            """UPDATE rival_poly_composed_decisions
+                               SET strike_source=(
+                                   SELECT r.strike_source
+                                   FROM rival_poly_trigger_learner_reads r
+                                   WHERE r.trigger_model=
+                                             rival_poly_composed_decisions
+                                                 .trigger_model
+                                     AND r.slug=
+                                             rival_poly_composed_decisions
+                                                 .slug)
+                               WHERE strike_source IS NULL""")
             self._initialized = True
 
     # ---- composition -------------------------------------------------
@@ -367,6 +396,14 @@ class PolymarketComposedEngine:
             provenance = read["provenance"] or "fire_moment"
         except (KeyError, IndexError):
             provenance = "fire_moment"
+        # The strike source the read validated against, copied from
+        # the read's own column; a read recorded before the column
+        # existed (or by a path that never had a strike in play)
+        # leaves it None — the record says so rather than guessing.
+        try:
+            strike_source = read["strike_source"]
+        except (KeyError, IndexError):
+            strike_source = None
         stamp = datetime.now(UTC)
         evidence = canonical({
             "model": MODEL, "trigger_model": read["trigger_model"],
@@ -376,6 +413,7 @@ class PolymarketComposedEngine:
             "issued_at": str(call["issued_at"]),
             "read_recorded_at": str(read["recorded_at"]),
             "read_provenance": provenance,
+            "strike_source": strike_source,
             "read_evidence_sha256": read["evidence_sha256"],
             "call_evidence_sha256": call["evidence_sha256"],
             "learner_model": LEARNER_MODEL,
@@ -401,8 +439,9 @@ class PolymarketComposedEngine:
                     trigger_direction,entry_price,learner_model,
                     learner_state,state_detail,probability_up,
                     learner_direction,weights_sha256,weights_updates,
-                    decision,read_provenance,evidence_sha256,evidence_json)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    decision,read_provenance,strike_source,
+                    evidence_sha256,evidence_json)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(trigger_model,slug) DO NOTHING""",
                 (MODEL, read["trigger_model"], read["slug"],
                  read["condition_id"], read["asset"],
@@ -412,7 +451,7 @@ class PolymarketComposedEngine:
                  read["learner_state"], read["state_detail"],
                  read["probability_up"], read["learner_direction"],
                  read["weights_sha256"], read["weights_updates"],
-                 decision, provenance, digest, evidence),
+                 decision, provenance, strike_source, digest, evidence),
             )
             written = cur.rowcount > 0
         if written:

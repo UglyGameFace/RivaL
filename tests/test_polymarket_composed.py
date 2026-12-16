@@ -149,6 +149,103 @@ def test_compose_writes_exactly_one_row_chained_to_the_read(tmp_path):
     assert len(_decisions(store)) == 1
 
 
+def test_compose_copies_strike_source_from_the_read(tmp_path):
+    # The 2026-12-16 records fix: the decision row carries the
+    # strike source its read validated against, in its own column
+    # and in its evidence, so settled agrees group by source with
+    # one query. The decision itself is unchanged.
+    import json as _json
+
+    store, challenger, engine = _store(tmp_path)
+    slug = _call(challenger)
+    _read(store, slug=slug, probability=0.90)
+    with store.connect() as conn:
+        conn.execute(
+            "UPDATE rival_poly_trigger_learner_reads "
+            "SET strike_source='boundary_tick' WHERE slug=?", (slug,))
+    assert engine.compose_for_slug(slug) == "agree"
+    row = _decisions(store)[0]
+    assert row["strike_source"] == "boundary_tick"
+    assert _json.loads(row["evidence_json"])["strike_source"] == \
+        "boundary_tick"
+    # A read that never named a source composes a NULL, not a guess.
+    slug_b = _call(challenger, slug=_slug(window=300), window=300)
+    _read(store, slug=slug_b, probability=0.90, horizon=5)
+    assert engine.compose_for_slug(slug_b) == "agree"
+    rows = {r["slug"]: r for r in _decisions(store)}
+    assert rows[slug_b]["strike_source"] is None
+
+
+def test_strike_source_migration_backfills_from_the_read(tmp_path):
+    # A decisions table created before the column existed:
+    # initialize() adds it and backfills from the joined read's own
+    # strike_source column.
+    store = SQLiteHotStore(tmp_path / "legacy.sqlite")
+    TriggerLearnerMeasurement(store).initialize()
+    slug = _slug()
+    evidence = canonical({"slug": slug, "state": "ok"})
+    with store.connect() as conn:
+        conn.execute(
+            """INSERT INTO rival_poly_trigger_learner_reads
+               (trigger_model,slug,condition_id,asset,horizon,
+                resolution_source,recorded_at,trigger_direction,
+                entry_price,learner_model,learner_state,state_detail,
+                probability_up,learner_direction,weights_sha256,
+                weights_updates,features_json,provenance,strike_source,
+                evidence_sha256,evidence_json)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (BASE_MODEL, slug, f"cond-{slug}", "BTC", 15,
+             "polymarket", ISSUED.isoformat(), "UP", 0.77,
+             "polymarket-fullcontext-logistic-v1", "ok", None, 0.90,
+             "UP", "ab" * 32, 137, None, "fire_moment", "gamma",
+             hashlib.sha256(evidence.encode()).hexdigest(), evidence))
+        conn.executescript("""
+            CREATE TABLE rival_poly_composed_decisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                model TEXT NOT NULL,
+                trigger_model TEXT NOT NULL, slug TEXT NOT NULL,
+                condition_id TEXT NOT NULL,
+                asset TEXT NOT NULL, horizon INTEGER NOT NULL,
+                resolution_source TEXT NOT NULL,
+                decided_at TEXT NOT NULL,
+                read_recorded_at TEXT NOT NULL,
+                trigger_direction TEXT NOT NULL,
+                entry_price DOUBLE PRECISION,
+                learner_model TEXT NOT NULL,
+                learner_state TEXT NOT NULL,
+                state_detail TEXT,
+                probability_up DOUBLE PRECISION,
+                learner_direction TEXT,
+                weights_sha256 TEXT, weights_updates INTEGER,
+                decision TEXT NOT NULL,
+                read_provenance TEXT,
+                evidence_sha256 TEXT NOT NULL,
+                evidence_json TEXT NOT NULL,
+                UNIQUE(trigger_model, slug)
+            );
+        """)
+        conn.execute(
+            """INSERT INTO rival_poly_composed_decisions
+               (model,trigger_model,slug,condition_id,asset,horizon,
+                resolution_source,decided_at,read_recorded_at,
+                trigger_direction,entry_price,learner_model,
+                learner_state,state_detail,probability_up,
+                learner_direction,weights_sha256,weights_updates,
+                decision,read_provenance,evidence_sha256,evidence_json)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (MODEL, BASE_MODEL, slug, f"cond-{slug}", "BTC", 15,
+             "polymarket", ISSUED.isoformat(), ISSUED.isoformat(),
+             "UP", 0.77, "polymarket-fullcontext-logistic-v1", "ok",
+             None, 0.90, "UP", "ab" * 32, 137, "agree", "fire_moment",
+             "cd" * 32, "{}"))
+    PolymarketComposedEngine(store).initialize()
+    with store.connect() as conn:
+        row = conn.execute(
+            "SELECT strike_source FROM rival_poly_composed_decisions "
+            "WHERE slug=?", (slug,)).fetchone()
+    assert row["strike_source"] == "gamma"
+
+
 def test_no_read_no_row(tmp_path):
     store, challenger, engine = _store(tmp_path)
     slug = _call(challenger)

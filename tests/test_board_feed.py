@@ -379,15 +379,15 @@ def test_env_flag_is_opt_in(monkeypatch):
     assert board_feed.env_flag("RIVAL_BOARD_FEED_PUSH") is False
 
 
-def test_board_page_auto_refresh_matches_push_cadence():
-    """An open board page must refresh its own data on a short poll
-    (the reroute addition): the visibility-gated board refresh ticks
-    every 30 s against the ~60 s Worker push cadence, same endpoints,
-    no new route."""
+def test_board_page_is_retired_notice():
+    """The board was retired 2026-12-15 by owner order: the page no
+    longer auto-refreshes against any push cadence — every route
+    serves the retired notice."""
     worker_js = (ROOT / "web" / "evidence-board" / "worker.js").read_text(
         encoding="utf-8")
-    assert "window.setInterval(refreshBoardIfVisible,30000)" in worker_js
-    assert "boardLastRefresh<25000" in worker_js
+    assert "RivaL Evidence Board — Retired" in worker_js
+    assert "window.setInterval(refreshBoardIfVisible,30000)" not in worker_js
+    assert "boardLastRefresh<25000" not in worker_js
 
 
 def test_worker_main_board_feed_flag_defaults_off():

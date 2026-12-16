@@ -15,7 +15,6 @@ the owner-approved Option A display basis (2026-12-09).
 """
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 from parlay_bot.discord_app import trial_board
@@ -149,14 +148,14 @@ def test_receipt_baseline_comparator_alias():
     empty = module._model_artifacts(None, None, None)
     assert empty["incumbent"] is None
     assert empty["baseline_comparator"] is None
-    # The worker renders the new label and reads the new key first.
+    # The board worker itself was retired 2026-12-15 by owner order:
+    # it no longer renders these strings — every route serves the
+    # retired notice. The receipt-side alias assertions above stand;
+    # the worker-side assertions now pin the retired state instead of
+    # the retired-away B2/B3 rendering.
     worker = (Path(__file__).resolve().parents[1]
               / "web" / "evidence-board" / "worker.js").read_text(
                   encoding="utf-8")
-    # The board update (B2/B3) shipped its own rendering of these
-    # strings: the artifact panel heading and the escaped champion
-    # line, both reading baseline_comparator first.
-    assert "<b>Baseline (unqualified)</b>" in worker
-    assert "a.baseline_comparator||a.incumbent" in worker
-    assert "Champion: none \\\\u2014 market only" in worker
-    assert not re.search(r">Incumbent\b", worker)
+    assert "RivaL Evidence Board — Retired" in worker
+    assert "<b>Baseline (unqualified)</b>" not in worker
+    assert "a.baseline_comparator||a.incumbent" not in worker

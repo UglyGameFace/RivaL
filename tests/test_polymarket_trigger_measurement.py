@@ -330,6 +330,91 @@ def test_record_for_fire_stamps_strike_source_in_evidence(tmp_path):
     assert rows["bare-slug"]["strike_source"] is None
 
 
+def test_record_for_fire_stamps_strike_source_column(tmp_path):
+    # The 2026-12-16 promotion: the same values the evidence carries,
+    # in the row's own column, so settled reads group by strike
+    # source with one query.
+    store, _ = _store(tmp_path)
+    market, ref = current_inputs(datetime.now(UTC))
+    measurement = TriggerLearnerMeasurement(store)
+    assert measurement.record_for_fire(
+        fire=_fire(market), notice=market, reference=ref,
+        strike_source="gamma") == "no_weights"
+    assert measurement.record_for_fire(
+        fire=_fire(market, slug="boundary-slug"), notice=market,
+        reference=ref, strike_source="boundary_tick") == "no_weights"
+    assert measurement.record_for_fire(
+        fire=_fire(market, slug="bare-slug")) == "missing_features"
+    with store.connect() as conn:
+        rows = {row["slug"]: row["strike_source"]
+                for row in conn.execute(
+                    "SELECT slug,strike_source "
+                    "FROM rival_poly_trigger_learner_reads").fetchall()}
+    assert rows[market.slug] == "gamma"
+    assert rows["boundary-slug"] == "boundary_tick"
+    assert rows["bare-slug"] is None
+
+
+def test_strike_source_migration_backfills_from_evidence(tmp_path):
+    # A reads table created before the column existed: initialize()
+    # adds the column and backfills it from each row's own evidence;
+    # a row whose evidence never named a source stays NULL.
+    import json as _json
+
+    store = SQLiteHotStore(tmp_path / "legacy.sqlite")
+    with store.connect() as conn:
+        conn.executescript("""
+            CREATE TABLE rival_poly_trigger_learner_reads (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                trigger_model TEXT NOT NULL, slug TEXT NOT NULL,
+                condition_id TEXT NOT NULL,
+                asset TEXT NOT NULL, horizon INTEGER NOT NULL,
+                resolution_source TEXT NOT NULL,
+                recorded_at TEXT NOT NULL,
+                trigger_direction TEXT NOT NULL,
+                entry_price DOUBLE PRECISION,
+                learner_model TEXT NOT NULL,
+                learner_state TEXT NOT NULL,
+                state_detail TEXT,
+                probability_up DOUBLE PRECISION,
+                learner_direction TEXT,
+                weights_sha256 TEXT, weights_updates INTEGER,
+                features_json TEXT,
+                provenance TEXT NOT NULL DEFAULT 'fire_moment',
+                evidence_sha256 TEXT NOT NULL,
+                evidence_json TEXT NOT NULL,
+                UNIQUE(trigger_model, slug)
+            );
+        """)
+        for slug, source in (("gamma-slug", "gamma"),
+                             ("tick-slug", "boundary_tick"),
+                             ("bare-slug", None)):
+            evidence = _json.dumps({"slug": slug,
+                                    "strike_source": source})
+            conn.execute(
+                """INSERT INTO rival_poly_trigger_learner_reads
+                   (trigger_model,slug,condition_id,asset,horizon,
+                    resolution_source,recorded_at,trigger_direction,
+                    entry_price,learner_model,learner_state,
+                    state_detail,probability_up,learner_direction,
+                    weights_sha256,weights_updates,features_json,
+                    provenance,evidence_sha256,evidence_json)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (MODEL, slug, f"cond-{slug}", "BTC", 15, "polymarket",
+                 datetime.now(UTC).isoformat(), "UP", 0.34,
+                 LEARNER_MODEL, "no_weights", None, None, None, None,
+                 None, None, "fire_moment", "x" * 64, evidence))
+    TriggerLearnerMeasurement(store).initialize()
+    with store.connect() as conn:
+        rows = {row["slug"]: row["strike_source"]
+                for row in conn.execute(
+                    "SELECT slug,strike_source "
+                    "FROM rival_poly_trigger_learner_reads").fetchall()}
+    assert rows == {"gamma-slug": "gamma",
+                    "tick-slug": "boundary_tick",
+                    "bare-slug": None}
+
+
 def test_record_for_fire_carries_reference_attempts_in_evidence(tmp_path):
     import json as _json
 

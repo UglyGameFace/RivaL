@@ -269,6 +269,7 @@ class TriggerLearnerMeasurement:
                         weights_sha256 TEXT, weights_updates INTEGER,
                         features_json TEXT,
                         provenance TEXT NOT NULL DEFAULT 'fire_moment',
+                        strike_source TEXT,
                         evidence_sha256 TEXT NOT NULL,
                         evidence_json TEXT NOT NULL,
                         UNIQUE(trigger_model, slug)
@@ -286,6 +287,37 @@ class TriggerLearnerMeasurement:
                         "ALTER TABLE rival_poly_trigger_learner_reads "
                         "ADD COLUMN provenance TEXT NOT NULL "
                         "DEFAULT 'fire_moment'")
+                if "strike_source" not in _table_columns(
+                        conn, backend, "rival_poly_trigger_learner_reads"):
+                    # 2026-12-16 additive migration: strike_source has
+                    # ridden inside the evidence since the boundary-
+                    # tick fallback landed (PR #1014); promote it to a
+                    # column so settled reads group by strike source
+                    # with one query (the 2026-12-16 loss analysis
+                    # could not isolate rescued windows without it).
+                    # Backfilled from each row's own evidence; a row
+                    # whose evidence never named a source keeps NULL,
+                    # which is its truth.
+                    conn.execute(
+                        "ALTER TABLE rival_poly_trigger_learner_reads "
+                        "ADD COLUMN strike_source TEXT")
+                    for row in conn.execute(
+                            "SELECT id, evidence_json "
+                            "FROM rival_poly_trigger_learner_reads "
+                            "WHERE strike_source IS NULL "
+                            "AND evidence_json LIKE '%strike_source%'"
+                            ).fetchall():
+                        try:
+                            value = json.loads(
+                                row["evidence_json"] or "{}").get(
+                                    "strike_source")
+                        except (TypeError, ValueError):
+                            value = None
+                        if value is not None:
+                            conn.execute(
+                                "UPDATE rival_poly_trigger_learner_reads "
+                                "SET strike_source=? WHERE id=?",
+                                (value, row["id"]))
             self._initialized = True
 
     def record_for_fire(self, *, fire: dict, notice=None,
@@ -317,7 +349,9 @@ class TriggerLearnerMeasurement:
         2026-12-15 fallback), and None when no strike was ever in
         play (no notice, or a capture that failed before any strike
         was validated). Carried in the evidence like the attempt
-        count, so every rescued read is auditable as one.
+        count AND in the row's own ``strike_source`` column (promoted
+        out of the evidence 2026-12-16), so every rescued read is
+        auditable as one and groupable with one query.
         Returns the recorded learner state; never raises — a
         measurement failure is itself recorded (best effort) and
         reported as the state, because issuance must never depend on
@@ -386,8 +420,9 @@ class TriggerLearnerMeasurement:
                         entry_price,learner_model,learner_state,
                         state_detail,probability_up,learner_direction,
                         weights_sha256,weights_updates,features_json,
-                        provenance,evidence_sha256,evidence_json)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        provenance,strike_source,evidence_sha256,
+                        evidence_json)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                        ON CONFLICT(trigger_model,slug) DO NOTHING""",
                     (fire["trigger_model"], fire["slug"],
                      fire["condition_id"], fire["asset"],
@@ -397,7 +432,8 @@ class TriggerLearnerMeasurement:
                      read["probability_up"], read["direction"],
                      read["weights_sha256"], read["weights_updates"],
                      canonical(features) if features is not None else None,
-                     PROVENANCE_FIRE_MOMENT, digest, evidence),
+                     PROVENANCE_FIRE_MOMENT, strike_source, digest,
+                     evidence),
                 )
         except Exception:  # noqa: BLE001 - the read is lost, never fatal
             return "error"
@@ -456,6 +492,7 @@ class TriggerLearnerMeasurement:
             "weights_sha256": None, "weights_updates": None,
             "features": None,
             "provenance": PROVENANCE_INGEST_ASOF,
+            "strike_source": None,
             "origin": origin,
             "asof_proof": {
                 "estate_features": estate,
@@ -483,8 +520,9 @@ class TriggerLearnerMeasurement:
                         entry_price,learner_model,learner_state,
                         state_detail,probability_up,learner_direction,
                         weights_sha256,weights_updates,features_json,
-                        provenance,evidence_sha256,evidence_json)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        provenance,strike_source,evidence_sha256,
+                        evidence_json)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                        ON CONFLICT(trigger_model,slug) DO NOTHING""",
                     (call["model"], call["slug"], call["condition_id"],
                      call["asset"], int(call["horizon"]),
@@ -492,7 +530,7 @@ class TriggerLearnerMeasurement:
                      call["direction"], call["entry_price"],
                      LEARNER_MODEL, "missing_features", ASOF_STATE_DETAIL,
                      None, None, None, None, None,
-                     PROVENANCE_INGEST_ASOF, digest, evidence),
+                     PROVENANCE_INGEST_ASOF, None, digest, evidence),
                 )
         except Exception:  # noqa: BLE001 - a lost read is retried by the sweep
             return "error"

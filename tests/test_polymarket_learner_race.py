@@ -41,6 +41,9 @@ from parlay_bot.storage.hot import SQLiteHotStore
 
 WS = 1_796_184_000
 ISSUED = datetime.fromtimestamp(WS + 181, UTC)
+# The freeze is stamped an hour before the fixture fires, so the
+# fixture windows count as FORWARD pairs (fired at/after the freeze).
+FREEZE_AT = datetime.fromtimestamp(WS - 3600, UTC)
 FEATURES = [0.8] + [0.05 * (i % 5) for i in range(19)]
 SCOPE = ("BTC", 15, "polymarket")
 
@@ -154,14 +157,14 @@ def _race_rows(store):
 def test_freeze_is_one_time_and_verbatim(tmp_path):
     store, _challenger, _engine, race = _store(tmp_path)
     sha = _seed_weights(store, _weights(2.0), updates=500)
-    first = race.freeze_once()
+    first = race.freeze_once(now=FREEZE_AT)
     assert first["frozen"] is True
     assert first["freeze_id"] == freeze_fingerprint(first["scopes"])
     assert first["scopes"][0]["weights_sha256"] == sha
     assert first["scopes"][0]["weights_updates"] == 500
     # The live learner keeps learning; the freeze must not move.
     _seed_weights(store, _weights(-3.0), updates=900)
-    second = race.freeze_once()
+    second = race.freeze_once(now=FREEZE_AT)
     assert second["frozen"] is False and second["already"] is True
     assert second["freeze_id"] == first["freeze_id"]
     assert second["scopes"][0]["weights_sha256"] == sha
@@ -193,7 +196,7 @@ def test_race_pairs_live_decision_with_frozen_output(tmp_path):
     assert engine.compose_for_slug(slug) == "agree"
     # The freeze lands (first sweep after deploy), THEN the live
     # weights move on before the pairing sweep runs.
-    assert race.freeze_once()["frozen"] is True
+    assert race.freeze_once(now=FREEZE_AT)["frozen"] is True
     _seed_weights(store, _weights(-3.0), updates=900)
     counts = race.race_pending()
     assert counts["recorded"] == 1
@@ -259,6 +262,7 @@ def test_cold_frozen_scope_decides_cold(tmp_path):
 def test_summary_grades_both_sides_on_same_windows(tmp_path):
     store, challenger, engine, race = _store(tmp_path)
     _seed_weights(store, _weights(2.0), updates=500)
+    assert race.freeze_once(now=FREEZE_AT)["frozen"] is True
     slug = _slug()
     _call(challenger, slug=slug)
     _read(store, slug=slug, probability=0.62)
@@ -283,3 +287,24 @@ def test_summary_grades_both_sides_on_same_windows(tmp_path):
     assert summary["decision_agreement_rate"] == 1.0
     assert summary["promoted"] is False
     assert summary["freeze"]["scopes"][0]["weights_updates"] == 500
+    # The single pair is forward, so the drift block matches it.
+    assert summary["all_windows"]["paired_ok_settled"] == 1
+
+
+def test_summary_headline_is_forward_only(tmp_path):
+    store, challenger, engine, race = _store(tmp_path)
+    _seed_weights(store, _weights(2.0), updates=500)
+    slug = _slug()
+    _call(challenger, slug=slug)
+    _read(store, slug=slug, probability=0.62)
+    assert engine.compose_for_slug(slug) == "agree"
+    race.race_pending()
+    _outcome(store, slug=slug, direction="UP")
+    summary = race.summary()
+    # The freeze was taken by the sweep at real now — long after
+    # the fixture fire — so the pair is backlog: present in the
+    # drift read, absent from the forward headline.
+    assert summary["paired_ok_settled"] == 0
+    assert summary["live_brier"] is None
+    assert summary["all_windows"]["paired_ok_settled"] == 1
+    assert summary["all_windows"]["live_brier"] is not None

@@ -301,8 +301,15 @@ class ThresholdOutcomeSettler:
         A venue rate-limit answer (HTTP 429) stops that venue's pass
         for this cycle; the remaining markets stay due for the next.
         """
-        self.initialize()
-        due = self._due(now)
+        # Due-market discovery scans the full snapshot/outcome history
+        # (measured 6.9-8.1 s of database and row work over ~950k rows,
+        # growing with the tables). It must not run on the event loop:
+        # loop_watch caught a 9.8 s stall inside _due on 2026-12-15, and
+        # the store's own instrumentation recorded the connection held
+        # by the main thread. Both steps run in a worker thread, like
+        # every other heavy store user in this module.
+        await asyncio.to_thread(self.initialize)
+        due = await asyncio.to_thread(self._due, now)
         receipt: dict[str, dict] = {}
         for venue, resolver, cap in (
                 ("polymarket", self._resolve_polymarket, MAX_PM_PER_CYCLE),

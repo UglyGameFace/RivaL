@@ -134,8 +134,10 @@ def _unpassed_gate_leg(record: dict) -> str | None:
     order — settled outcomes, then calibration, then after-cost net.
 
     Calibration is judged on the summary's own Brier pair: the
-    engine's agreed-call Brier must beat the market baseline's, and
-    an unreadable pair has not passed. ``summary()`` exposes no
+    engine's agreed-call probability Brier (its stated probability
+    for the called side) must beat the market baseline's on the
+    same paired rows, and an unreadable pair has not passed. The
+    direction error rate is not a Brier and never judges this leg. ``summary()`` exposes no
     day-count or quote-coverage read for this engine, so when every
     exposed leg passes this returns None and the standing note keeps
     the generic unpassed wording rather than inventing a leg."""
@@ -796,7 +798,8 @@ class PolymarketComposedEngine:
         def _new_fold():
             return {"total": 0, "graded": 0, "wins": 0, "nets_sum": 0.0,
                     "nets_n": 0, "call_brier": 0.0, "market_brier": 0.0,
-                    "brier_n": 0}
+                    "brier_n": 0, "brier_excluded": 0,
+                    "dir_error_sum": 0.0, "dir_error_n": 0}
 
         def _fold_add(fold, row):
             fold["total"] += 1
@@ -814,12 +817,33 @@ class PolymarketComposedEngine:
             fold["nets_sum"] += (1.0 if won else 0.0) - entry \
                 - polymarket_fee(entry, rate)
             fold["nets_n"] += 1
-            if row["call_baseline"] is not None:
-                y = 1.0 if outcome == "UP" else 0.0
-                p = 1.0 if row["trigger_direction"] == "UP" else 0.0
-                fold["call_brier"] += (p - y) ** 2
-                fold["market_brier"] += (float(row["call_baseline"]) - y) ** 2
+            # The hard direction as a 0/1 score is the direction
+            # error rate — kept under its own name as a plain win/loss
+            # read, never as a Brier and never read by the gate.
+            y = 1.0 if outcome == "UP" else 0.0
+            hard = 1.0 if row["trigger_direction"] == "UP" else 0.0
+            fold["dir_error_sum"] += (hard - y) ** 2
+            fold["dir_error_n"] += 1
+            # The Brier pair is probability against probability,
+            # paired on identical rows: the learner's stated
+            # probability for the called side vs the market
+            # baseline's probability for the same side, both against
+            # whether that side won. A row missing either input is
+            # excluded from BOTH sums and counted, so the pair always
+            # covers the same settled rows.
+            if row["call_baseline"] is not None \
+                    and row["probability_up"] is not None:
+                up = row["trigger_direction"] == "UP"
+                engine_p = float(row["probability_up"]) if up \
+                    else 1.0 - float(row["probability_up"])
+                market_p = float(row["call_baseline"]) if up \
+                    else 1.0 - float(row["call_baseline"])
+                won_f = 1.0 if won else 0.0
+                fold["call_brier"] += (engine_p - won_f) ** 2
+                fold["market_brier"] += (market_p - won_f) ** 2
                 fold["brier_n"] += 1
+            else:
+                fold["brier_excluded"] += 1
 
         def _grade(fold):
             return {
@@ -834,6 +858,11 @@ class PolymarketComposedEngine:
                 "market_baseline_brier": (
                     fold["market_brier"] / fold["brier_n"]
                     if fold["brier_n"] else None),
+                "brier_paired_n": fold["brier_n"],
+                "brier_excluded_n": fold["brier_excluded"],
+                "direction_error_rate": (
+                    fold["dir_error_sum"] / fold["dir_error_n"]
+                    if fold["dir_error_n"] else None),
             }
 
         folds: dict = {}
@@ -842,6 +871,7 @@ class PolymarketComposedEngine:
             cursor = conn.execute(
                 """SELECT d.decision, d.learner_state, d.asset, d.horizon,
                           d.trigger_direction, d.entry_price,
+                          d.probability_up AS probability_up,
                           o.direction AS outcome,
                           c.issued_at AS call_issued_at,
                           c.market_baseline AS call_baseline
@@ -919,6 +949,10 @@ class PolymarketComposedEngine:
             "agreed_call_brier": agreed_grade["call_brier"],
             "agreed_market_baseline_brier":
                 agreed_grade["market_baseline_brier"],
+            "agreed_brier_paired_n": agreed_grade["brier_paired_n"],
+            "agreed_brier_excluded_n": agreed_grade["brier_excluded_n"],
+            "agreed_direction_error_rate":
+                agreed_grade["direction_error_rate"],
             "vetoes": folds.get("veto", _new_fold())["total"],
             "vetoed_graded": vetoed_grade["graded"],
             "vetoed_would_be_after_fee_mean_net_cents":

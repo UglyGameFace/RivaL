@@ -415,3 +415,84 @@ def test_unavailable_streak_alerts_at_three_and_resets(
         assert engine.compose_for_slug(slug) == "unavailable"
         assert len(alerts()) == 3
         assert "streak=3" in alerts()[2].getMessage()
+
+
+def test_summary_brier_scores_the_stated_probability(tmp_path):
+    store, challenger, engine = _store(tmp_path)
+    # A kept agreement the learner stated at 0.51 against a 0.40
+    # entry; the market baseline is 0.40 / (0.40 + 0.24) = 0.625.
+    slug = _call(challenger, entry=0.40)
+    _read(store, slug=slug, learner_direction="UP", probability=0.51,
+          entry=0.40)
+    assert engine.compose_for_slug(slug) == "agree"
+    _outcome(store, slug=slug, direction="UP")  # the 0.51 call wins
+    summary = engine.summary()
+    # Probability Brier: (0.51 - 1)^2 — NOT the hard-direction 0.0
+    # the old fold scored for any win.
+    assert summary["agreed_call_brier"] == pytest.approx(0.2401)
+    assert summary["agreed_market_baseline_brier"] == \
+        pytest.approx((0.625 - 1.0) ** 2)
+    assert summary["agreed_brier_paired_n"] == 1
+    assert summary["agreed_brier_excluded_n"] == 0
+    # The hard number survives only as the direction error rate.
+    assert summary["agreed_direction_error_rate"] == pytest.approx(0.0)
+
+
+def test_summary_brier_pairs_engine_and_market_on_identical_rows(
+        tmp_path):
+    store, challenger, engine = _store(tmp_path)
+    # Row 1: complete — the only row the Brier pair may score.
+    slug_a = _call(challenger, slug=_slug("BTC", 900), entry=0.40)
+    _read(store, slug=slug_a, learner_direction="UP", probability=0.51,
+          entry=0.40)
+    # Row 2: an unpriceable agreement — probability_up is NULL.
+    slug_b = _call(challenger, slug=_slug("ETH", 900), asset="ETH",
+                   entry=0.40)
+    _read(store, slug=slug_b, learner_direction="UP", probability=None,
+          entry=0.40, asset="ETH")
+    # Row 3: the trigger call carries no market baseline (no asks).
+    slug_c = _slug("SOL", 900)
+    assert challenger.record_call(
+        slug=slug_c, condition_id=f"cond-{slug_c}",
+        resolution_source="polymarket", window_start=WS,
+        issued_at=ISSUED, direction="Up", entry_price=0.40,
+        mid_price=0.395, up_ask=None, down_ask=None, displacement=0.001,
+        reference_price=100.0, spot_price=100.1, trigger_meta={},
+        model=BASE_MODEL, asset="SOL", window_seconds=900)
+    _read(store, slug=slug_c, learner_direction="UP", probability=0.90,
+          entry=0.40, asset="SOL")
+    counts = engine.compose_pending()
+    assert counts["agree"] == 3
+    for slug in (slug_a, slug_b, slug_c):
+        _outcome(store, slug=slug, direction="UP")
+    summary = engine.summary()
+    assert summary["agreed_graded"] == 3
+    # Both Briers still describe row 1 alone; rows 2 and 3 are
+    # excluded from both sums and counted.
+    assert summary["agreed_brier_paired_n"] == 1
+    assert summary["agreed_brier_excluded_n"] == 2
+    assert summary["agreed_call_brier"] == pytest.approx(0.2401)
+    assert summary["agreed_market_baseline_brier"] == \
+        pytest.approx((0.625 - 1.0) ** 2)
+    assert summary["agreed_direction_error_rate"] == pytest.approx(0.0)
+
+
+def test_gate_calibration_leg_reads_probability_brier_only():
+    from parlay_bot.perpetuals.polymarket_composed import (
+        _unpassed_gate_leg,
+    )
+
+    base = {"agreed_graded": 200,
+            "agreed_after_fee_mean_net_cents": 1.0}
+    # Probability Brier beats the market: the leg passes even with
+    # a dreadful direction error rate beside it.
+    assert _unpassed_gate_leg({
+        **base, "agreed_call_brier": 0.17,
+        "agreed_market_baseline_brier": 0.18,
+        "agreed_direction_error_rate": 0.90}) is None
+    # Probability Brier trails the market: the leg fails even with
+    # a perfect direction error rate beside it.
+    assert _unpassed_gate_leg({
+        **base, "agreed_call_brier": 0.19,
+        "agreed_market_baseline_brier": 0.18,
+        "agreed_direction_error_rate": 0.0}) == "calibration"

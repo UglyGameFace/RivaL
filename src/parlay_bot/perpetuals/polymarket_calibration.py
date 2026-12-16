@@ -1,10 +1,13 @@
 """Calibration shadow layer for the composed engine (2026-12-15).
 
-The composed engine's weak promotion-gate leg is calibration: on the
-settled agrees read at S6 cutover, the engine's probability Brier
-(~0.2597, n~4,185) trailed the market baseline's (~0.1819) even though
-direction and after-fee net were positive. This module fits a monotone
-correction to the learner's stated probability on graded history and
+The composed engine's weak promotion-gate leg is calibration. (The
+~0.2597 figure quoted at S6 cutover was NOT a probability Brier: the
+composed summary then scored each call as a hard 0/1 direction, so
+the number was the direction error rate, beside the market's true
+probability Brier of ~0.1819. On the learner's stated probabilities
+the engine's Brier is the ~0.1790 this module's fit starts from.)
+This module fits a monotone correction to the learner's stated
+probability on graded history and
 scores it in shadow. It changes NO live behaviour:
 
 - ``decide()``, the skip edge, presentation, and every presented call

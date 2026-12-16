@@ -3522,6 +3522,9 @@ class RivalDiscordClient(discord.Client):
         from parlay_bot.perpetuals import (
             polymarket_composed as _composed,
         )
+        from parlay_bot.perpetuals import (
+            polymarket_learner_race as _learner_race,
+        )
         from parlay_bot.perpetuals import polymarket_trigger as _trigger
         from parlay_bot.perpetuals import (
             polymarket_trigger_measurement as _measurement,
@@ -3531,6 +3534,7 @@ class RivalDiscordClient(discord.Client):
         challenger = _trigger.PolymarketTriggerChallenger(self.store)
         measurement = _measurement.TriggerLearnerMeasurement(self.store)
         composed = _composed.PolymarketComposedEngine(self.store)
+        race = _learner_race.LearnerRaceRecorder(self.store)
         parity = _trigger_ws.TriggerParityRecorder(self.store)
         # Loop health record (2026-12-15): the durable in-loop
         # heartbeat for this whole chain. note() is memory-only and
@@ -3546,6 +3550,7 @@ class RivalDiscordClient(discord.Client):
             await asyncio.to_thread(challenger.initialize)
             await asyncio.to_thread(measurement.initialize)
             await asyncio.to_thread(composed.initialize)
+            await asyncio.to_thread(race.initialize)
             await asyncio.to_thread(parity.initialize)
             await asyncio.to_thread(health.initialize)
         except Exception:  # noqa: BLE001 - shadow lane never blocks startup
@@ -3572,7 +3577,7 @@ class RivalDiscordClient(discord.Client):
             _composed.MODEL, _composed.PROPOSER_MODEL)
         if self._composed_enabled:
             self._spawn_worker(
-                self._composed_sweep_loop(composed),
+                self._composed_sweep_loop(composed, race),
                 name="composed-engine-sweep")
         self._spawn_worker(
             self._trigger_read_sweep_loop(measurement),
@@ -3652,13 +3657,20 @@ class RivalDiscordClient(discord.Client):
                 _LOG.exception("RivaL loop health snapshot loop failed")
             await asyncio.sleep(SNAPSHOT_INTERVAL_SECONDS)
 
-    async def _composed_sweep_loop(self, composed) -> None:
+    async def _composed_sweep_loop(self, composed, race=None) -> None:
         """Slice S5 replay sweep: compose any base-variant S2 read
         that has no composed decision yet (the pre-S5 backlog,
         watcher-raced fires, restarts). A decision is a pure function
         of the recorded read + call, so replay writes exactly what
         live composition would have. Runs only while the composed
-        engine's enable flag is on; the flag is the kill switch."""
+        engine's enable flag is on; the flag is the kill switch.
+
+        The learner race rides this sweep (owner order 2026-12-15):
+        after composition, each new decision is paired with the
+        frozen learner's would-be output on the same recorded
+        features. Shadow only — the race reads the decisions ledger
+        and the one-time freeze, writes only its own tables, and
+        never feeds a decision."""
         while not self.is_closed():
             try:
                 self._note_loop_health(
@@ -3679,6 +3691,29 @@ class RivalDiscordClient(discord.Client):
                 self._note_loop_health(
                     "composed_sweep", "compose_pending",
                     error=f"{type(exc).__name__}: {exc}")
+            if race is not None:
+                try:
+                    race_counts = await asyncio.to_thread(race.race_pending)
+                    freeze = race_counts.get("freeze") or {}
+                    if freeze.get("frozen"):
+                        _LOG.info(
+                            "RivaL learner race FROZEN freeze_id=%s "
+                            "frozen_at=%s scopes=%s",
+                            freeze.get("freeze_id"),
+                            freeze.get("frozen_at"),
+                            [(scope["asset"], scope["horizon"],
+                              scope["weights_sha256"][:12],
+                              scope["weights_updates"])
+                             for scope in freeze.get("scopes", [])])
+                    if race_counts.get("recorded"):
+                        _LOG.info(
+                            "RivaL learner race sweep recorded=%s "
+                            "by_frozen_state=%s freeze_id=%s",
+                            race_counts["recorded"],
+                            race_counts["by_frozen_state"],
+                            freeze.get("freeze_id"))
+                except Exception:  # noqa: BLE001 - shadow only, never fatal
+                    _LOG.exception("RivaL learner race sweep failed")
             await asyncio.sleep(120)
 
     async def _desk_feed_loop(self) -> None:

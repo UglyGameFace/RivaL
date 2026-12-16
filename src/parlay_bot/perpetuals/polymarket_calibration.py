@@ -321,9 +321,16 @@ class CalibrationShadowRecorder:
         ``all_settled_agrees`` includes rows backfilled from decisions
         that predate the fit — in-sample for the mapping, reported
         for completeness only. ``prospective_settled_agrees`` counts
-        only agrees decided after the current fit's training window
-        closed; that split is the promotion evidence. Market Brier
-        rides along on both, from the trigger call's baseline."""
+        only agrees that are prospective to the fit that calibrated
+        THEM: decided after their own row's fit training window
+        closed (``fit_id`` -> that fit's ``trained_through``). The
+        per-row reading is the only one that survives continuous
+        refitting — judged against the LATEST fit's window, the
+        prospective set would reset toward zero at every hourly
+        refit and the promotion bar could never be reached, however
+        the calibration performed. That split is the promotion
+        evidence. Market Brier rides along on both, from the
+        trigger call's baseline."""
         self.initialize()
         mapping = self.ensure_mapping()
         trained_through = mapping.get("trained_through")
@@ -333,9 +340,12 @@ class CalibrationShadowRecorder:
                           s.decided_at AS decided_at,
                           s.raw_probability_up AS raw_up,
                           s.calibrated_probability_up AS cal_up,
+                          f.trained_through AS fit_trained_through,
                           o.direction AS outcome,
                           c.market_baseline AS market_baseline
                    FROM rival_poly_composed_calibration_shadow s
+                   LEFT JOIN rival_poly_composed_calibration_fits f
+                     ON f.id=s.fit_id
                    LEFT JOIN rival_polymarket_ai_outcomes o
                      ON o.slug=s.slug
                    LEFT JOIN rival_poly_trigger_calls c
@@ -363,8 +373,8 @@ class CalibrationShadowRecorder:
         agrees = [r for r in rows if r["decision"] == "agree"]
         prospective = [
             r for r in agrees
-            if trained_through is None
-            or str(r["decided_at"]) > str(trained_through)]
+            if r["fit_trained_through"] is not None
+            and str(r["decided_at"]) > str(r["fit_trained_through"])]
         return {
             "model": MODEL,
             "shadow_rows": total,

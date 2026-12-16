@@ -328,3 +328,58 @@ def test_summary_trend_and_improvement_fields(tmp_path):
     # One settled call is not a trend.
     assert window["direction"] is None
     assert summary["improvement"]["calibration_promoted"] is False
+
+
+# ---- the prospective split is per-row-fit -------------------------------
+
+
+def test_shadow_summary_prospective_is_per_row_fit(tmp_path):
+    from parlay_bot.perpetuals.polymarket_calibration import (
+        CalibrationShadowRecorder,
+    )
+    store, _challenger, _engine = _store(tmp_path)
+    recorder = CalibrationShadowRecorder(store)
+    recorder.initialize()
+    with store.connect() as conn:
+        conn.execute(
+            """INSERT INTO rival_poly_composed_calibration_fits
+               (model,fitted_at,trained_through,n,mapping_json)
+               VALUES ('m','2026-12-10T00:00:00+00:00',
+                       '2026-12-10T00:00:00+00:00',300,'{}')""")
+        conn.execute(
+            """INSERT INTO rival_poly_composed_calibration_fits
+               (model,fitted_at,trained_through,n,mapping_json)
+               VALUES ('m','2026-12-15T00:00:00+00:00',
+                       '2026-12-15T00:00:00+00:00',400,'{}')""")
+        fits = conn.execute(
+            """SELECT id FROM rival_poly_composed_calibration_fits
+               ORDER BY id"""
+        ).fetchall()
+        # Row 1: decided after ITS fit's window closed — prospective.
+        # Row 2: decided before its (later) fit's window closed —
+        # in-sample for the mapping that calibrated it, however the
+        # latest fit's window would classify it.
+        for i, (fit_id, decided) in enumerate([
+                (fits[0]["id"], "2026-12-11T00:00:00+00:00"),
+                (fits[1]["id"], "2026-12-12T00:00:00+00:00")]):
+            slug = f"prospective-{i}"
+            conn.execute(
+                """INSERT INTO rival_poly_composed_calibration_shadow
+                   (trigger_model,slug,decision,decided_at,recorded_at,
+                    trigger_direction,raw_probability_up,
+                    calibrated_probability_up,raw_side_probability,
+                    calibrated_side_probability,fit_id)
+                   VALUES ('tm',?,'agree',?,?,'UP',0.6,0.8,0.6,0.8,?)""",
+                (slug, decided, decided, fit_id),
+            )
+            conn.execute(
+                """INSERT INTO rival_polymarket_ai_outcomes
+                   (slug,condition_id,direction,resolved_at,observed_at,
+                    receipt_sha256,receipt_json)
+                   VALUES (?,'c','UP','2026-12-16T00:00:00+00:00',
+                           '2026-12-16T00:00:00+00:00','x','{}')""",
+                (slug,),
+            )
+    summary = recorder.shadow_summary()
+    assert summary["all_settled_agrees"]["settled"] == 2
+    assert summary["prospective_settled_agrees"]["settled"] == 1

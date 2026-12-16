@@ -58,10 +58,29 @@ failed evaluation fails safe to the incumbent):
   as a verdict state (``learning_confirmed`` / ``learning_decaying``
   / ``mixed`` / ``pending``) on its forward pairs. The live learner
   already IS the decision learner, so its verdict is evidence, not
-  a consult: there is no promoted artifact to swap in or out, and
-  reverting live weights to the freeze would be a production-data
-  intervention, not a promotion record. The verdict is what the
-  Dec 22 read and the owner see.
+  a consult: there is no promoted artifact to swap in or out. The
+  verdict is what the Dec 22 read and the owner see.
+
+- The revert wire (owner order 2026-12-16: "build the automatic
+  revert wire for the learner race" — his explicit authorization
+  for the production-model-data write): when the race verdict is
+  ``learning_decaying`` under the SAME bar and floor the verdict
+  has always used, the evaluator automatically reverts the live
+  learner's weights (``rival_poly_fullctx_weights``) to the race
+  freeze as their new starting point. Learning continues from
+  there — a revert resets to the freeze, it does not freeze
+  learning. Safety, by construction: the current live weights are
+  snapshotted to an append-only backup table BEFORE any revert
+  (restorable, never overwritten or deleted); every freeze row is
+  hash-verified before use and an unverifiable freeze fails
+  closed (no revert, the failure is logged, live weights
+  untouched); a revert cannot repeat on the same evidence — after
+  a revert the race is re-judged only on pairs fired after the
+  revert (``forward_since``), so the judged window restarts empty
+  and must re-earn a verdict over the same floor. Every revert
+  and every failed revert appends to the same transitions log as
+  the calibration promotion/demotion — the after-the-fact report
+  the owner's policy requires.
 
 Every evaluation upserts the subject's state row (so freshness is
 real), and every status CHANGE appends to the transitions log —
@@ -69,10 +88,17 @@ that log is the after-the-fact report the owner's policy requires.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import math
 import threading
 from datetime import UTC, datetime, timedelta
+
+from parlay_bot.perpetuals.model_checkpoints import canonical
+from parlay_bot.perpetuals.polymarket_full_context import (
+    MODEL as LEARNER_MODEL,
+)
 
 _LOG = logging.getLogger(__name__)
 
@@ -179,6 +205,22 @@ class ImprovementLoop:
                         at TEXT NOT NULL,
                         evidence_json TEXT NOT NULL
                     );
+                    CREATE TABLE IF NOT EXISTS
+                        rival_poly_fullctx_weight_backups (
+                        id {auto_id},
+                        backup_id TEXT NOT NULL,
+                        backed_up_at TEXT NOT NULL,
+                        reason TEXT NOT NULL,
+                        freeze_id TEXT,
+                        asset TEXT NOT NULL,
+                        horizon INTEGER NOT NULL,
+                        resolution_source TEXT NOT NULL,
+                        learner_model TEXT NOT NULL,
+                        weights_json TEXT NOT NULL,
+                        weights_sha256 TEXT NOT NULL,
+                        weights_updates INTEGER NOT NULL,
+                        trained_at TEXT NOT NULL
+                    );
                 """)
             self._initialized = True
 
@@ -267,6 +309,203 @@ class ImprovementLoop:
                 "RivaL composed improvement %s: %s -> %s",
                 subject, previous, status)
         return previous != status
+
+    def _append_log(self, subject: str, from_status: str | None,
+                    to_status: str, evidence: dict, *, now: datetime):
+        """Append one event row to the transitions log without
+        touching the subject's state row — the revert wire's
+        events (a revert, a failed revert) are log events in
+        their own right, distinct from verdict changes."""
+        self.initialize()
+        with self._lock, self.store.connect() as conn:
+            conn.execute(
+                """INSERT INTO rival_poly_composed_improvement_log
+                   (subject,from_status,to_status,at,evidence_json)
+                   VALUES (?,?,?,?,?)""",
+                (subject, from_status, to_status, now.isoformat(),
+                 json.dumps(evidence)),
+            )
+        _LOG.warning(
+            "RivaL composed improvement %s: %s -> %s",
+            subject, from_status, to_status)
+
+    # ---- the learner-race revert wire ----------------------------------
+
+    def _verified_freeze(self) -> tuple[str | None, list | None, str | None]:
+        """Load the race freeze and verify EVERY row the way
+        ``frozen_read`` verifies a single row: weights parse, are
+        finite, and hash to the fingerprint they were frozen
+        under. Returns (freeze_id, rows, None) on success and
+        (None, None, reason) on any failure — the caller fails
+        closed on a reason."""
+        with self.store.connect() as conn:
+            rows = conn.execute(
+                """SELECT freeze_id, asset, horizon, resolution_source,
+                          weights_json, weights_sha256, weights_updates,
+                          live_trained_at, frozen_at
+                   FROM rival_poly_learner_race_freeze
+                   WHERE learner_model=?
+                   ORDER BY asset, horizon, resolution_source""",
+                (LEARNER_MODEL,),
+            ).fetchall()
+        if not rows:
+            return None, None, "no_freeze"
+        freeze_ids = {row["freeze_id"] for row in rows}
+        if len(freeze_ids) != 1:
+            return None, None, "freeze_not_single"
+        verified = []
+        for row in rows:
+            scope = (f"{row['asset']}/{int(row['horizon'])}/"
+                     f"{row['resolution_source']}")
+            try:
+                weights = json.loads(row["weights_json"])
+                if (not isinstance(weights, list) or not weights
+                        or not all(
+                            isinstance(x, (int, float))
+                            and math.isfinite(x) for x in weights)
+                        or hashlib.sha256(
+                            canonical(weights).encode()).hexdigest()
+                        != row["weights_sha256"]):
+                    raise ValueError("hash mismatch")
+            except (ValueError, TypeError) as exc:
+                return None, None, f"freeze_unverifiable:{scope}:{exc}"
+            verified.append({
+                "asset": row["asset"],
+                "horizon": int(row["horizon"]),
+                "resolution_source": row["resolution_source"],
+                "weights_json": row["weights_json"],
+                "weights_sha256": row["weights_sha256"],
+                "weights_updates": int(row["weights_updates"]),
+                "live_trained_at": row["live_trained_at"],
+            })
+        return rows[0]["freeze_id"], verified, None
+
+    def _revert_live_weights_to_freeze(self, stamp: datetime) -> dict:
+        """The revert action. Verify the freeze, snapshot the
+        current live weights to the append-only backup table,
+        then write the frozen weights into the live table as the
+        learner's new starting point (updates count reverts with
+        them; learning continues on new observations from there).
+        Post-write verification re-reads every reverted scope; a
+        mismatch restores the backup taken seconds earlier and
+        reports failure. Any failure before the write leaves the
+        live weights untouched."""
+        self.initialize()
+        freeze_id, frozen, reason = self._verified_freeze()
+        if frozen is None:
+            return {"fired": False, "reason": reason}
+        stamp_iso = stamp.isoformat()
+        with self._lock, self.store.connect() as conn:
+            live = conn.execute(
+                """SELECT asset,horizon,resolution_source,weights_json,
+                          weights_sha256,updates,trained_at
+                   FROM rival_poly_fullctx_weights
+                   WHERE model_version=?
+                   ORDER BY asset,horizon,resolution_source""",
+                (LEARNER_MODEL,),
+            ).fetchall()
+            live_by_scope = {
+                (row["asset"], int(row["horizon"]),
+                 row["resolution_source"]): row for row in live}
+            backup_id = hashlib.sha256(canonical({
+                "at": stamp_iso, "freeze_id": freeze_id,
+                "scopes": sorted(
+                    [row["asset"], int(row["horizon"]),
+                     row["resolution_source"], row["weights_sha256"]]
+                    for row in live),
+            }).encode()).hexdigest()
+            for row in live:
+                conn.execute(
+                    """INSERT INTO rival_poly_fullctx_weight_backups
+                       (backup_id,backed_up_at,reason,freeze_id,asset,
+                        horizon,resolution_source,learner_model,
+                        weights_json,weights_sha256,weights_updates,
+                        trained_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (backup_id, stamp_iso, "pre_revert_to_freeze",
+                     freeze_id, row["asset"], int(row["horizon"]),
+                     row["resolution_source"], LEARNER_MODEL,
+                     row["weights_json"], row["weights_sha256"],
+                     int(row["updates"]), str(row["trained_at"])),
+                )
+            scopes = []
+            for frow in frozen:
+                key = (frow["asset"], frow["horizon"],
+                       frow["resolution_source"])
+                before = live_by_scope.get(key)
+                cur = conn.execute(
+                    """UPDATE rival_poly_fullctx_weights
+                       SET weights_json=?,weights_sha256=?,updates=?,
+                           trained_at=?
+                       WHERE asset=? AND horizon=?
+                         AND resolution_source=? AND model_version=?""",
+                    (frow["weights_json"], frow["weights_sha256"],
+                     frow["weights_updates"], stamp_iso,
+                     frow["asset"], frow["horizon"],
+                     frow["resolution_source"], LEARNER_MODEL),
+                )
+                if cur.rowcount == 0:
+                    conn.execute(
+                        """INSERT INTO rival_poly_fullctx_weights
+                           (asset,horizon,resolution_source,
+                            model_version,weights_json,weights_sha256,
+                            updates,trained_at)
+                           VALUES (?,?,?,?,?,?,?,?)""",
+                        (frow["asset"], frow["horizon"],
+                         frow["resolution_source"], LEARNER_MODEL,
+                         frow["weights_json"], frow["weights_sha256"],
+                         frow["weights_updates"], stamp_iso),
+                    )
+                scopes.append({
+                    "asset": frow["asset"], "horizon": frow["horizon"],
+                    "resolution_source": frow["resolution_source"],
+                    "before_sha256": (before["weights_sha256"]
+                                      if before is not None else None),
+                    "after_sha256": frow["weights_sha256"],
+                    "updates": frow["weights_updates"],
+                })
+            bad = []
+            for frow in frozen:
+                row = conn.execute(
+                    """SELECT weights_sha256
+                       FROM rival_poly_fullctx_weights
+                       WHERE asset=? AND horizon=?
+                         AND resolution_source=? AND model_version=?""",
+                    (frow["asset"], frow["horizon"],
+                     frow["resolution_source"], LEARNER_MODEL),
+                ).fetchone()
+                if row is None \
+                        or row["weights_sha256"] != frow["weights_sha256"]:
+                    bad.append(f"{frow['asset']}/{frow['horizon']}/"
+                               f"{frow['resolution_source']}")
+            if bad:
+                # Restore the backup taken above, scope by scope —
+                # a half-applied revert must never stand.
+                for brow in live:
+                    conn.execute(
+                        """UPDATE rival_poly_fullctx_weights
+                           SET weights_json=?,weights_sha256=?,
+                               updates=?,trained_at=?
+                           WHERE asset=? AND horizon=?
+                             AND resolution_source=?
+                             AND model_version=?""",
+                        (brow["weights_json"], brow["weights_sha256"],
+                         int(brow["updates"]), str(brow["trained_at"]),
+                         brow["asset"], int(brow["horizon"]),
+                         brow["resolution_source"], LEARNER_MODEL),
+                    )
+                return {"fired": False, "backup_id": backup_id,
+                        "reason": "post_revert_verification_failed",
+                        "scopes_failed": bad}
+        untouched = sorted(
+            f"{asset}/{horizon}/{source}"
+            for (asset, horizon, source) in live_by_scope
+            if (asset, horizon, source) not in {
+                (s["asset"], s["horizon"], s["resolution_source"])
+                for s in scopes})
+        return {"fired": True, "backup_id": backup_id,
+                "freeze_id": freeze_id, "scopes": scopes,
+                "untouched_live_scopes": untouched}
 
     # ---- evaluation ----------------------------------------------------
 
@@ -389,13 +628,26 @@ class ImprovementLoop:
         from parlay_bot.perpetuals.polymarket_learner_race import (
             LearnerRaceRecorder,
         )
+        current = self.state(RACE_SUBJECT)
+        prev_evidence = current["evidence"] if current else {}
+        prev_revert = prev_evidence.get("revert") or {}
+        window_start = prev_revert.get("at")
+        forward_since = None
+        if window_start:
+            try:
+                parsed = datetime.fromisoformat(str(window_start))
+                forward_since = (parsed if parsed.tzinfo is not None
+                                 else parsed.replace(tzinfo=UTC))
+            except (TypeError, ValueError):
+                forward_since = None
+                window_start = None
         try:
-            race = LearnerRaceRecorder(self.store).summary()
+            race = LearnerRaceRecorder(self.store).summary(
+                forward_since=forward_since)
         except Exception:  # noqa: BLE001 - unreadable evidence holds state
             _LOG.exception(
                 "RivaL improvement evaluation: learner race summary "
                 "unreadable; state held")
-            current = self.state(RACE_SUBJECT)
             return {"status": current["status"] if current else "pending",
                     "held": True}
         verdict = race_verdict(
@@ -417,9 +669,70 @@ class ImprovementLoop:
                     "frozen_mean_net_cents_per_paired_window"],
             },
             "freeze": race["freeze"],
+            "judgment_window_start": window_start,
         }
+        if prev_revert:
+            evidence["revert"] = prev_revert
+        result = {"status": verdict, "forward": evidence["forward"]}
+        if verdict == "learning_decaying":
+            result["revert"] = self._maybe_revert(
+                stamp, evidence, prev_revert=prev_revert,
+                window_start=window_start,
+                settled=race["paired_ok_settled"])
         self._upsert_state(RACE_SUBJECT, verdict, evidence, now=stamp)
-        return {"status": verdict, "forward": evidence["forward"]}
+        revert = result.get("revert") or {}
+        if revert.get("fired"):
+            self._append_log(
+                RACE_SUBJECT, verdict, "reverted_to_freeze",
+                {"revert": revert["record"]}, now=stamp)
+        elif revert.get("attempted"):
+            self._append_log(
+                RACE_SUBJECT, verdict, "revert_failed",
+                {"revert": revert}, now=stamp)
+        return result
+
+    def _maybe_revert(self, stamp: datetime, evidence: dict, *,
+                      prev_revert: dict, window_start: str | None,
+                      settled) -> dict:
+        """The revert hook on a decaying verdict. A revert that
+        already fired on this exact judged window (same window
+        start, same settled count) never fires twice — in practice
+        a fired revert restarts the window, so the same evidence
+        cannot even be re-judged; this marker is the belt to that
+        braces. On a fire, the revert record replaces the carried
+        one in the state evidence and becomes the new window
+        start. On a failure, nothing about the live weights or
+        the window changes and the attempt is logged by the
+        caller."""
+        if prev_revert.get("judged_settled") == settled \
+                and prev_revert.get("judgment_window_start") \
+                == window_start \
+                and prev_revert.get("at"):
+            return {"fired": False, "attempted": False,
+                    "reason": "already_reverted_on_this_evidence"}
+        try:
+            outcome = self._revert_live_weights_to_freeze(stamp)
+        except Exception as exc:  # noqa: BLE001 - fail closed, log it
+            _LOG.exception(
+                "RivaL improvement evaluation: learner revert failed")
+            outcome = {"fired": False,
+                       "reason": f"revert_error:{exc}"}
+        if not outcome.get("fired"):
+            failed = {"at": stamp.isoformat(), **outcome}
+            evidence["revert_failed"] = failed
+            return {"fired": False, "attempted": True, **outcome}
+        record = {
+            "at": stamp.isoformat(),
+            "backup_id": outcome["backup_id"],
+            "freeze_id": outcome["freeze_id"],
+            "judged_settled": settled,
+            "judgment_window_start": window_start,
+            "scopes": outcome["scopes"],
+            "untouched_live_scopes": outcome["untouched_live_scopes"],
+        }
+        evidence["revert"] = record
+        evidence.pop("revert_failed", None)
+        return {"fired": True, "attempted": True, "record": record}
 
     # ---- the read --------------------------------------------------------
 

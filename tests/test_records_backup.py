@@ -26,6 +26,49 @@ class FakeDrive:
             self.saved[batch_id] = [json.loads(line) for line in handle]
         return Stored(file_id=f"id-{len(self.saved)}")
 
+    async def find_history_file(self, *, batch_id):
+        return None
+
+    async def read_history_file(self, obj, *, max_bytes=64 * 1024 * 1024):
+        raise AssertionError("no stored file to read")
+
+
+class StoredDrive(FakeDrive):
+    """A Drive already holding one day file, uploaded by an attempt
+    that died before marking the day (scan 73: the upload and the
+    mark are two writes in two systems)."""
+
+    def __init__(self, rows):
+        super().__init__()
+        import hashlib
+        import io
+
+        payload = "".join(json.dumps(r) + "\n" for r in rows).encode()
+        buffer = io.BytesIO()
+        with gzip.GzipFile(filename="", mode="wb", fileobj=buffer,
+                           mtime=0) as handle:
+            handle.write(payload)
+        self.data = buffer.getvalue()
+        self.md5 = hashlib.md5(self.data).hexdigest()
+        self.uploads = 0
+
+    async def find_history_file(self, *, batch_id):
+        from parlay_bot.archive.models import DriveObject
+
+        return DriveObject(
+            file_id="id-stored", name="stored.ndjson.gz",
+            size_bytes=len(self.data), md5=self.md5,
+            parents=("history",))
+
+    async def read_history_file(self, obj, *, max_bytes=64 * 1024 * 1024):
+        assert obj.file_id == "id-stored"
+        return self.data
+
+    async def ensure_history_file(self, *, artifact, batch_id, mime_type):
+        self.uploads += 1
+        return await super().ensure_history_file(
+            artifact=artifact, batch_id=batch_id, mime_type=mime_type)
+
 
 @pytest.fixture(autouse=True)
 def _no_memory_pressure(monkeypatch):
@@ -183,5 +226,69 @@ def test_write_exports_exactly_the_days_rows_across_scopes(tmp_path):
         assert count == 3
         assert sorted(row["note"] for row in lines) == [
             "first-instant", "last-instant", "other-scope"]
+    finally:
+        store.close()
+
+
+
+@pytest.mark.asyncio
+async def test_save_day_reconciles_a_stored_file_instead_of_reuploading(tmp_path):
+    # The stored file holds the day as it was at upload time; the live
+    # table has since gained a late-settling row, so a fresh export can
+    # never byte-match the stored one. Reconciliation adopts the stored
+    # bytes: no upload, and the mark carries THEIR sha256/file id/rows.
+    import hashlib
+
+    store = SQLiteHotStore(tmp_path / "records.sqlite")
+    try:
+        with store.connect() as conn:
+            conn.execute("CREATE TABLE rival_polymarket_model_forward "
+                         "(asset TEXT, issued_at TEXT)")
+            for when in ("2026-11-02T10:00:00+00:00",
+                         "2026-11-02T11:00:00+00:00",
+                         "2026-11-02T12:00:00+00:00"):
+                conn.execute("INSERT INTO rival_polymarket_model_forward "
+                             "VALUES ('BTC', ?)", (when,))
+        stored_rows = [{"asset": "BTC", "issued_at": "2026-11-02T10:00:00+00:00"},
+                       {"asset": "BTC", "issued_at": "2026-11-02T11:00:00+00:00"}]
+        drive = StoredDrive(stored_rows)
+        backup = RecordsBackup(store, drive, tmp_path / "work")
+        backup.initialize()
+        rows = await backup.save_day(
+            "rival_polymarket_model_forward", "issued_at", date(2026, 11, 2))
+        assert rows == 2
+        assert drive.uploads == 0
+        with store.connect() as conn:
+            mark = conn.execute(
+                "SELECT * FROM rival_records_backup").fetchone()
+        assert mark["rows"] == 2
+        assert mark["sha256"] == hashlib.sha256(drive.data).hexdigest()
+        assert mark["drive_file_id"] == "id-stored"
+    finally:
+        store.close()
+
+
+def test_write_is_byte_deterministic(tmp_path):
+    # An unchanged day must re-export to identical bytes (zero-mtime,
+    # nameless gzip header) so the Drive layer's byte-exact history
+    # check can accept a retry of the same export.
+    store = SQLiteHotStore(tmp_path / "records.sqlite")
+    try:
+        with store.connect() as conn:
+            conn.execute("CREATE TABLE rival_intelligence_calls "
+                         "(asset TEXT, issued_at TEXT)")
+            for when in ("2026-11-01T10:00:00+00:00",
+                         "2026-11-01T11:00:00+00:00"):
+                conn.execute("INSERT INTO rival_intelligence_calls "
+                             "VALUES ('BTC', ?)", (when,))
+        backup = RecordsBackup(store, FakeDrive(), tmp_path / "work")
+        first, second = tmp_path / "a.gz", tmp_path / "b.gz"
+        assert backup._write("rival_intelligence_calls", "issued_at",
+                             date(2026, 11, 1), first) == 2
+        assert backup._write("rival_intelligence_calls", "issued_at",
+                             date(2026, 11, 1), second) == 2
+        assert first.read_bytes() == second.read_bytes()
+        with gzip.open(first, "rt", encoding="utf-8") as handle:
+            assert len([json.loads(line) for line in handle]) == 2
     finally:
         store.close()

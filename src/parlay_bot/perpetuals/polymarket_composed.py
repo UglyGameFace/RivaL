@@ -248,6 +248,10 @@ class PolymarketComposedEngine:
         # restart restarts the count, and a live outage re-forms the
         # streak within UNAVAILABLE_STREAK_ALERT windows.
         self._unavailable_streaks: dict[tuple[str, int], int] = {}
+        # Calibration shadow recorder (2026-12-15): lazily built on
+        # first written decision; None until then. Shadow only — no
+        # decision, edge, or presentation read ever consults it.
+        self._calibration_shadow = None
 
     def initialize(self):
         if self._initialized:
@@ -392,7 +396,36 @@ class PolymarketComposedEngine:
             self._note_unavailable_streak(
                 asset=read["asset"], horizon=int(read["horizon"]),
                 decision=decision, slug=read["slug"])
+            self._record_calibration_shadow(
+                read=read, call=call, decision=decision, stamp=stamp)
         return decision if written else None
+
+    def _record_calibration_shadow(self, *, read, call, decision,
+                                   stamp) -> None:
+        """Write the calibration shadow row for one decision just
+        written: raw learner probability beside its calibrated
+        counterpart, on the recorder's own tables. This runs in the
+        same off-event-loop thread as composition itself (the bot
+        composes under ``asyncio.to_thread``), adds no work to the
+        event loop, and is fully guarded — a shadow failure never
+        reaches the decision, which is already written and returned
+        on the raw probability exactly as before."""
+        try:
+            if self._calibration_shadow is None:
+                from parlay_bot.perpetuals.polymarket_calibration import (
+                    CalibrationShadowRecorder,
+                )
+                self._calibration_shadow = CalibrationShadowRecorder(
+                    self.store)
+            self._calibration_shadow.record(
+                trigger_model=read["trigger_model"], slug=read["slug"],
+                decision=decision, decided_at=stamp.isoformat(),
+                trigger_direction=call["direction"],
+                probability_up=read["probability_up"])
+        except Exception:  # noqa: BLE001 - shadow only, never fatal
+            _LOG.exception(
+                "RivaL calibration shadow record failed slug=%s",
+                read["slug"])
 
     def _note_unavailable_streak(self, *, asset: str, horizon: int,
                                  decision: str, slug: str) -> None:
@@ -501,6 +534,18 @@ class PolymarketComposedEngine:
                  int(window_start)),
             ).fetchone()
         return dict(row) if row is not None else None
+
+    def calibration_shadow_summary(self) -> dict:
+        """The calibration shadow layer's own read: fit artifact and
+        raw-vs-calibrated Brier on settled shadow rows. Read-only
+        over the shadow tables; no live surface consults it."""
+        if self._calibration_shadow is None:
+            from parlay_bot.perpetuals.polymarket_calibration import (
+                CalibrationShadowRecorder,
+            )
+            self._calibration_shadow = CalibrationShadowRecorder(
+                self.store)
+        return self._calibration_shadow.shadow_summary()
 
     def standing(self) -> dict:
         """The engine's standing record, for presentation labels:

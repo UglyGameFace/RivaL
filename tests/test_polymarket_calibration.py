@@ -178,7 +178,7 @@ def test_shadow_row_written_per_decision_and_decision_unchanged(
 
 
 def test_shadow_summary_scores_raw_and_calibrated(tmp_path):
-    store, challenger, engine = _store(tmp_path)
+    store, _challenger, engine = _store(tmp_path)
     for i in range(240):
         _seed_agree(store, engine, slug=f"train-{i}",
                     probability=0.9, won=i % 2 == 0)

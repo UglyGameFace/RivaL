@@ -37,6 +37,24 @@ CONFIRM_AFTER = timedelta(minutes=10)
 # this leg, revisit this exemption: a genuinely-down binance connection
 # must alert once rather than stay silent.
 BINANCE_BLOCKED_PREFIX = "feed:binance:"
+# REVISIT (scan 73, 2026-12-16): the Binance and Bybit direct legs are
+# BOTH geo-blocked from the bot's network position (HTTP 451 / 403,
+# verified from inside the bot container) and the relay route that
+# could carry them is deferred by owner order. Their feed incidents
+# have been open continuously since 2026-12-02; because escalation
+# state is per-process, every bot restart re-escalated all eight keys
+# as fresh Sentry errors (80 "still failing" errors in 6h during the
+# 2026-12-16 restart storm, against a baseline of 16). A feed incident
+# on these venues that has been open continuously for a day or more
+# with a network/blocked shape is the known dead leg, not a new
+# outage: it stays OPEN in the ledger (the status surfaces still read
+# it) and logs one counted info line per boot instead of escalating.
+# A fresh failure (< 1 day open) or any other failure shape escalates
+# exactly as before. REVISIT when a relay covers these legs: a
+# genuinely-down feed must alert once rather than stay silent.
+GEO_BLOCKED_FEED_PREFIXES = ("feed:binance:", "feed:bybit:")
+GEO_BLOCKED_FEED_DETAILS = ("source=network_error", "source=blocked")
+LONG_OPEN_QUIET_AFTER = timedelta(days=1)
 # REVISIT (owner decision 2026-12-01): XMarket shadow issuance is OFF by
 # the owner's waste-stop order (2026-11-30), so a stored gate-passing fit
 # with incumbent forecasts but no XMarket shadow rows is the intended
@@ -736,6 +754,7 @@ class RuntimeHealthMonitor:
         )
         escalate = []
         quieted = []
+        long_dead = []
         for key in sorted(faults):
             if not key.startswith(CONFIRM_PREFIXES) or key in self._escalated:
                 continue
@@ -746,6 +765,10 @@ class RuntimeHealthMonitor:
             if first is not None and stamp.astimezone(UTC) - first >= CONFIRM_AFTER:
                 if binance_blocked and key.startswith(BINANCE_BLOCKED_PREFIX):
                     quieted.append(key)
+                elif (key.startswith(GEO_BLOCKED_FEED_PREFIXES)
+                        and faults[key].startswith(GEO_BLOCKED_FEED_DETAILS)
+                        and stamp.astimezone(UTC) - first >= LONG_OPEN_QUIET_AFTER):
+                    long_dead.append((key, first))
                 else:
                     escalate.append(key)
                 self._escalated.add(key)
@@ -754,6 +777,12 @@ class RuntimeHealthMonitor:
                 "RivaL HEALTH ALERT %s: %s (known Binance HTTP 451 geo-block "
                 "on the direct leg; quieted, still failing after %d min)",
                 key, faults[key], int(CONFIRM_AFTER.total_seconds() // 60),
+            )
+        for key, first in long_dead:
+            _LOG.info(
+                "RivaL HEALTH ALERT %s: %s (geo-blocked venue feed, open "
+                "since %s; quieted)",
+                key, faults[key], first.date().isoformat(),
             )
         for key in escalate:
             with health_alert_scope(key):

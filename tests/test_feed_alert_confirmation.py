@@ -213,3 +213,75 @@ def test_xmarket_quieting_does_not_leak_to_other_faults(monitor, caplog):
     assert _errors(caplog) == [
         "RivaL HEALTH ALERT learning_stalled: last completed cycle 20m ago"]
     assert len(_quieted(caplog)) == 5
+
+
+
+BYBIT_DEAD = {"feed:bybit:XRP": (
+    "source=network_error failures=3825 no verified fresh completed candle")}
+
+
+def test_long_dead_geo_blocked_feed_is_quieted_across_boots(tmp_path, caplog):
+    # Scan 73: the bybit/binance incidents have been open since
+    # 2026-12-02 (both direct legs are geo-blocked and the relay route
+    # is owner-deferred), but escalation state is per-process, so
+    # every restart re-fired all eight as fresh Sentry errors. A new
+    # outage still escalates on day one; a later boot, with the same
+    # incident a day+ old, quiets it to one info line.
+    store = SQLiteHotStore(tmp_path / "alerts.sqlite")
+    try:
+        first = RuntimeHealthMonitor(store)
+        t0 = first.started_at + timedelta(minutes=30)
+        with caplog.at_level(logging.INFO,
+                             logger="parlay_bot.perpetuals.runtime_health"):
+            first.publish(BYBIT_DEAD, now=t0)
+            first.publish(BYBIT_DEAD, now=t0 + timedelta(minutes=10))
+        assert len(_errors(caplog)) == 1  # day one: a real outage alerts
+        caplog.clear()
+        second = RuntimeHealthMonitor(store)
+        t1 = t0 + timedelta(days=14)
+        with caplog.at_level(logging.INFO,
+                             logger="parlay_bot.perpetuals.runtime_health"):
+            second.publish(BYBIT_DEAD, now=t1)
+            second.publish(BYBIT_DEAD, now=t1 + timedelta(minutes=10))
+        assert _errors(caplog) == []
+        assert len(_quieted(caplog)) == 1
+        assert "feed:bybit:XRP" in _quieted(caplog)[0]
+        assert "open since" in _quieted(caplog)[0]
+    finally:
+        store.close()
+
+
+def test_fresh_bybit_network_failure_still_escalates(monitor, caplog):
+    # Only the long-dead leg is quieted: a bybit network failure that
+    # opened minutes ago escalates exactly as before.
+    fault = {"feed:bybit:BTC": (
+        "source=network_error failures=3 no verified fresh completed candle")}
+    t0 = monitor.started_at + timedelta(minutes=30)
+    with caplog.at_level(logging.WARNING,
+                         logger="parlay_bot.perpetuals.runtime_health"):
+        monitor.publish(fault, now=t0)
+        assert _errors(caplog) == []
+        monitor.publish(fault, now=t0 + timedelta(minutes=10))
+    assert len(_errors(caplog)) == 1
+
+
+def test_long_open_bybit_failure_with_another_shape_still_escalates(
+        tmp_path, caplog):
+    # The quieting is shape-gated as well as age-gated: a bybit feed
+    # failing for a different reason (invalid data, not the geo-block's
+    # network shape) escalates even when the incident is weeks old.
+    fault = {"feed:bybit:ETH": (
+        "source=invalid_data failures=9 no verified fresh completed candle")}
+    store = SQLiteHotStore(tmp_path / "alerts.sqlite")
+    try:
+        first = RuntimeHealthMonitor(store)
+        t0 = first.started_at + timedelta(minutes=30)
+        first.publish(fault, now=t0)
+        second = RuntimeHealthMonitor(store)
+        with caplog.at_level(logging.WARNING,
+                             logger="parlay_bot.perpetuals.runtime_health"):
+            second.publish(fault, now=t0 + timedelta(days=14))
+        assert len(_errors(caplog)) == 1
+        assert _quieted(caplog) == []
+    finally:
+        store.close()

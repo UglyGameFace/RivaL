@@ -37,10 +37,23 @@ The race answers it with a controlled comparison:
   scheduled fee, from ``polymarket_learning``): per-call net per
   paired window (a side that did not agree nets 0 on that window —
   declining is a position) and Brier on each side's probability.
-  The headline comparison is restricted to pairs where BOTH sides
-  were ``ok`` (live read ok, frozen scope at/above its label floor
-  at freeze time): those are the windows where both learners
-  actually decided.
+  The comparison is restricted to pairs where BOTH sides were
+  ``ok`` (live read ok, frozen scope at/above its label floor at
+  freeze time): those are the windows where both learners actually
+  decided.
+
+  FORWARD vs BACKLOG: the first sweep pairs the whole composed
+  backlog, including windows fired BEFORE the freeze. Those pairs
+  are a drift read only — the frozen weights were trained on
+  outcomes from that era, so the frozen side is partly in-sample
+  there and the pair cannot judge whether learning helps from here.
+  The headline read in ``summary()`` is therefore FORWARD ONLY:
+  pairs whose fire moment (the trigger call's ``issued_at``) is at
+  or after the freeze stamp — windows neither side had seen when
+  the freeze was taken, where the live side is the learner as it
+  kept updating past the freeze. The all-windows paired figures
+  ride along under ``all_windows`` for the drift read, labeled as
+  such, never as the verdict.
 
 Hard lines, by construction: the frozen copy is never consulted by
 any decision path (this module is written only by its own sweep,
@@ -230,7 +243,7 @@ class LearnerRaceRecorder:
             } for row in rows],
         }
 
-    def freeze_once(self) -> dict:
+    def freeze_once(self, *, now: datetime | None = None) -> dict:
         """Take the freeze if none exists; otherwise report the
         standing one and write nothing. The copy is verbatim from
         the live weights table at this moment — weights_json,
@@ -259,7 +272,7 @@ class LearnerRaceRecorder:
             "weights_sha256": row["weights_sha256"],
         } for row in live]
         freeze_id = freeze_fingerprint(scopes)
-        stamp = datetime.now(UTC)
+        stamp = now or datetime.now(UTC)
         with self._lock, self.store.connect() as conn:
             for row in live:
                 conn.execute(
@@ -468,25 +481,102 @@ class LearnerRaceRecorder:
     # ---- the comparison read ------------------------------------------
 
     def summary(self) -> dict:
-        """The race read. Pairs only: every figure below is computed
-        over race rows — one window, both sides — and the headline
-        block over the subset where both sides were ``ok`` AND the
-        window has settled. Per-call net is the composed record's
-        own after-fee model on the agreed side (payout − entry −
-        scheduled fee); a side that did not agree on a window nets
-        0 there, so both means share the identical denominator of
-        paired settled windows. Brier is each side's probability
-        against the settlement, same windows."""
+        """The race read. Pairs only: every figure is computed over
+        race rows — one window, both sides — over the subset where
+        both sides were ``ok`` AND the window has settled. Per-call
+        net is the composed record's own after-fee model on the
+        agreed side (payout − entry − scheduled fee); a side that
+        did not agree on a window nets 0 there, so both means share
+        the identical denominator of paired settled windows. Brier
+        is each side's probability against the settlement, same
+        windows.
+
+        The headline block is FORWARD ONLY (fires at or after the
+        freeze — see the module docstring); the same figures over
+        every paired window, backlog included, ride under
+        ``all_windows`` as the drift read."""
         self.initialize()
         freeze = self.freeze_status()
+        frozen_at = None
+        if freeze is not None:
+            try:
+                parsed = datetime.fromisoformat(freeze["frozen_at"])
+                if parsed.tzinfo is not None:
+                    frozen_at = parsed
+            except (TypeError, ValueError):
+                frozen_at = None
         by_frozen_state = {state: 0 for state in FROZEN_STATES}
         total = 0
-        paired = {"n": 0, "settled": 0,
-                  "live_brier": 0.0, "frozen_brier": 0.0,
-                  "abs_dp": 0.0, "same_decision": 0,
-                  "live_net": 0.0, "frozen_net": 0.0,
-                  "live_agrees": 0, "frozen_agrees": 0,
-                  "live_agree_net": 0.0, "frozen_agree_net": 0.0}
+
+        def _new_fold():
+            return {"n": 0, "settled": 0,
+                    "live_brier": 0.0, "frozen_brier": 0.0,
+                    "abs_dp": 0.0, "same_decision": 0,
+                    "live_net": 0.0, "frozen_net": 0.0,
+                    "live_agrees": 0, "frozen_agrees": 0,
+                    "live_agree_net": 0.0, "frozen_agree_net": 0.0}
+
+        def _fold_add(fold, row):
+            fold["n"] += 1
+            outcome = row["outcome"]
+            if outcome not in ("UP", "DOWN"):
+                return
+            fold["settled"] += 1
+            y = 1.0 if outcome == "UP" else 0.0
+            live_p = float(row["live_probability_up"])
+            frozen_p = float(row["frozen_probability_up"])
+            fold["live_brier"] += (live_p - y) ** 2
+            fold["frozen_brier"] += (frozen_p - y) ** 2
+            fold["abs_dp"] += abs(live_p - frozen_p)
+            if row["live_decision"] == row["frozen_decision"]:
+                fold["same_decision"] += 1
+            issued = datetime.fromisoformat(str(row["call_issued_at"]))
+            rate = polymarket_scheduled_fee_rate(
+                asset=row["asset"], horizon=int(row["horizon"]),
+                issued_at=issued)
+            entry = float(row["entry_price"])
+            agree_net = (1.0 if outcome == row["trigger_direction"]
+                         else 0.0) - entry - polymarket_fee(entry, rate)
+            if row["live_decision"] == "agree":
+                fold["live_net"] += agree_net
+                fold["live_agree_net"] += agree_net
+                fold["live_agrees"] += 1
+            if row["frozen_decision"] == "agree":
+                fold["frozen_net"] += agree_net
+                fold["frozen_agree_net"] += agree_net
+                fold["frozen_agrees"] += 1
+
+        def _block(fold):
+            settled = fold["settled"]
+            return {
+                "paired_ok_rows": fold["n"],
+                "paired_ok_settled": settled,
+                "paired_ok_pending": fold["n"] - settled,
+                "live_brier": (fold["live_brier"] / settled
+                               if settled else None),
+                "frozen_brier": (fold["frozen_brier"] / settled
+                                 if settled else None),
+                "mean_abs_probability_gap": (fold["abs_dp"] / settled
+                                             if settled else None),
+                "decision_agreement_rate": (
+                    fold["same_decision"] / settled if settled else None),
+                "live_mean_net_cents_per_paired_window": (
+                    fold["live_net"] / settled * 100 if settled else None),
+                "frozen_mean_net_cents_per_paired_window": (
+                    fold["frozen_net"] / settled * 100
+                    if settled else None),
+                "live_agrees": fold["live_agrees"],
+                "frozen_agrees": fold["frozen_agrees"],
+                "live_mean_net_cents_per_agree": (
+                    fold["live_agree_net"] / fold["live_agrees"] * 100
+                    if fold["live_agrees"] else None),
+                "frozen_mean_net_cents_per_agree": (
+                    fold["frozen_agree_net"] / fold["frozen_agrees"] * 100
+                    if fold["frozen_agrees"] else None),
+            }
+
+        all_fold = _new_fold()
+        forward_fold = _new_fold()
         with self.store.connect() as conn:
             cursor = conn.execute(
                 """SELECT x.live_state, x.frozen_state,
@@ -509,37 +599,16 @@ class LearnerRaceRecorder:
                     if (row["live_state"] != "ok"
                             or row["frozen_state"] != "ok"):
                         continue
-                    paired["n"] += 1
-                    outcome = row["outcome"]
-                    if outcome not in ("UP", "DOWN"):
-                        continue
-                    paired["settled"] += 1
-                    y = 1.0 if outcome == "UP" else 0.0
-                    live_p = float(row["live_probability_up"])
-                    frozen_p = float(row["frozen_probability_up"])
-                    paired["live_brier"] += (live_p - y) ** 2
-                    paired["frozen_brier"] += (frozen_p - y) ** 2
-                    paired["abs_dp"] += abs(live_p - frozen_p)
-                    if row["live_decision"] == row["frozen_decision"]:
-                        paired["same_decision"] += 1
-                    issued = datetime.fromisoformat(
-                        str(row["call_issued_at"]))
-                    rate = polymarket_scheduled_fee_rate(
-                        asset=row["asset"], horizon=int(row["horizon"]),
-                        issued_at=issued)
-                    entry = float(row["entry_price"])
-                    agree_net = (1.0 if outcome
-                                 == row["trigger_direction"] else 0.0) \
-                        - entry - polymarket_fee(entry, rate)
-                    if row["live_decision"] == "agree":
-                        paired["live_net"] += agree_net
-                        paired["live_agree_net"] += agree_net
-                        paired["live_agrees"] += 1
-                    if row["frozen_decision"] == "agree":
-                        paired["frozen_net"] += agree_net
-                        paired["frozen_agree_net"] += agree_net
-                        paired["frozen_agrees"] += 1
-        settled = paired["settled"]
+                    _fold_add(all_fold, row)
+                    if frozen_at is not None \
+                            and row["call_issued_at"] is not None:
+                        try:
+                            fired = datetime.fromisoformat(
+                                str(row["call_issued_at"]))
+                        except (TypeError, ValueError):
+                            fired = None
+                        if fired is not None and fired >= frozen_at:
+                            _fold_add(forward_fold, row)
         return {
             "model": MODEL,
             "learner_model": LEARNER_MODEL,
@@ -547,28 +616,7 @@ class LearnerRaceRecorder:
             "freeze": freeze,
             "rows": total,
             "by_frozen_state": by_frozen_state,
-            "paired_ok_rows": paired["n"],
-            "paired_ok_settled": settled,
-            "paired_ok_pending": paired["n"] - settled,
-            "live_brier": (paired["live_brier"] / settled
-                           if settled else None),
-            "frozen_brier": (paired["frozen_brier"] / settled
-                             if settled else None),
-            "mean_abs_probability_gap": (paired["abs_dp"] / settled
-                                         if settled else None),
-            "decision_agreement_rate": (paired["same_decision"] / settled
-                                        if settled else None),
-            "live_mean_net_cents_per_paired_window": (
-                paired["live_net"] / settled * 100 if settled else None),
-            "frozen_mean_net_cents_per_paired_window": (
-                paired["frozen_net"] / settled * 100 if settled else None),
-            "live_agrees": paired["live_agrees"],
-            "frozen_agrees": paired["frozen_agrees"],
-            "live_mean_net_cents_per_agree": (
-                paired["live_agree_net"] / paired["live_agrees"] * 100
-                if paired["live_agrees"] else None),
-            "frozen_mean_net_cents_per_agree": (
-                paired["frozen_agree_net"] / paired["frozen_agrees"] * 100
-                if paired["frozen_agrees"] else None),
+            **_block(forward_fold),
+            "all_windows": _block(all_fold),
             "promoted": False,
         }

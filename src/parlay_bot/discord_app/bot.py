@@ -3536,15 +3536,32 @@ class RivalDiscordClient(discord.Client):
         composed = _composed.PolymarketComposedEngine(self.store)
         race = _learner_race.LearnerRaceRecorder(self.store)
         parity = _trigger_ws.TriggerParityRecorder(self.store)
+        # Loop health record (2026-12-15): the durable in-loop
+        # heartbeat for this whole chain. note() is memory-only and
+        # never raises; the snapshot writer runs off-loop. A health
+        # failure must never block or delay this loop's startup.
+        from parlay_bot.perpetuals import loop_health as _loop_health
+        health = _loop_health.LoopHealthRecorder(self.store)
+        self._loop_health = health
+        health.note("trigger_loop", "initialize",
+                    action="initializing challenger/measurement/"
+                           "composed/parity stores")
         try:
             await asyncio.to_thread(challenger.initialize)
             await asyncio.to_thread(measurement.initialize)
             await asyncio.to_thread(composed.initialize)
             await asyncio.to_thread(race.initialize)
             await asyncio.to_thread(parity.initialize)
+            await asyncio.to_thread(health.initialize)
         except Exception:  # noqa: BLE001 - shadow lane never blocks startup
             _LOG.exception("RivaL trigger challenger initialization failed")
+            health.note("trigger_loop", "initialize",
+                        error="trigger challenger initialization failed")
             return
+        self._spawn_worker(
+            self._loop_health_loop(health), name="loop-health-writer")
+        health.note("trigger_loop", "initialize",
+                    action="stores initialized; health writer live")
         self._composed_engine = composed
         # S6: the live panel gates its headline call on this engine
         # while the callmaker flag is on (the service reads the flag
@@ -3603,6 +3620,8 @@ class RivalDiscordClient(discord.Client):
                 _LOG.exception("trigger ingest endpoint failed to bind")
         http = self.auto_hunt.polymarket._http()
         measure_tasks: set = set()
+        health.note("trigger_loop", "watch_scopes",
+                    action=f"watching {len(_trigger.SCOPES)} scopes")
         async with httpx.AsyncClient(timeout=httpx.Timeout(8.0)) as client:
             await asyncio.gather(*(
                 self._trigger_scope_loop(
@@ -3610,6 +3629,33 @@ class RivalDiscordClient(discord.Client):
                     http, client,
                     asset=asset, window_seconds=window_seconds)
                 for asset, window_seconds in _trigger.SCOPES))
+
+    def _note_loop_health(self, loop_name: str, step: str, *,
+                          action=None, error=None) -> None:
+        """Report a loop component's current step to the health
+        record. Memory-only and failure-isolated by construction
+        (see perpetuals/loop_health.py); safe on the decision path.
+        """
+        recorder = getattr(self, "_loop_health", None)
+        if recorder is not None:
+            recorder.note(loop_name, step, action=action, error=error)
+
+    async def _loop_health_loop(self, recorder) -> None:
+        """Persist the loop health record on a fixed cadence.
+
+        Runs in its own worker, writes in a worker thread, and
+        swallows every failure (record_snapshot already does; this
+        loop is the second wall). It touches nothing on the
+        decision path."""
+        from parlay_bot.perpetuals.loop_health import (
+            SNAPSHOT_INTERVAL_SECONDS,
+        )
+        while not self.is_closed():
+            try:
+                await asyncio.to_thread(recorder.record_snapshot)
+            except Exception:  # noqa: BLE001 - health never fatal
+                _LOG.exception("RivaL loop health snapshot loop failed")
+            await asyncio.sleep(SNAPSHOT_INTERVAL_SECONDS)
 
     async def _composed_sweep_loop(self, composed, race=None) -> None:
         """Slice S5 replay sweep: compose any base-variant S2 read
@@ -3627,15 +3673,24 @@ class RivalDiscordClient(discord.Client):
         never feeds a decision."""
         while not self.is_closed():
             try:
+                self._note_loop_health(
+                    "composed_sweep", "compose_pending",
+                    action="composing pending reads")
                 counts = await asyncio.to_thread(composed.compose_pending)
+                self._note_loop_health(
+                    "composed_sweep", "compose_pending",
+                    action=f"counts={counts}")
                 if counts.get("composed"):
                     _LOG.info(
                         "RivaL composed engine sweep composed=%s "
                         "by_decision=%s", counts["composed"],
                         {key: counts[key] for key in
                          ("agree", "veto", "skip", "cold", "unavailable")})
-            except Exception:  # noqa: BLE001 - shadow only, never fatal
+            except Exception as exc:  # noqa: BLE001 - shadow only, never fatal
                 _LOG.exception("RivaL composed engine sweep failed")
+                self._note_loop_health(
+                    "composed_sweep", "compose_pending",
+                    error=f"{type(exc).__name__}: {exc}")
             if race is not None:
                 try:
                     race_counts = await asyncio.to_thread(race.race_pending)
@@ -3782,16 +3837,25 @@ class RivalDiscordClient(discord.Client):
         not behind the composed engine's flag."""
         while not self.is_closed():
             try:
+                self._note_loop_health(
+                    "read_sweep", "record_missing_reads",
+                    action="recording missing learner reads")
                 counts = await asyncio.to_thread(
                     measurement.record_missing_reads)
+                self._note_loop_health(
+                    "read_sweep", "record_missing_reads",
+                    action=f"counts={counts}")
                 if counts.get("recorded"):
                     _LOG.info(
                         "RivaL trigger read sweep recorded=%s "
                         "by_state=%s errors=%s",
                         counts["recorded"], counts["by_state"],
                         counts["errors"])
-            except Exception:  # noqa: BLE001 - shadow only, never fatal
+            except Exception as exc:  # noqa: BLE001 - shadow only, never fatal
                 _LOG.exception("RivaL trigger read sweep failed")
+                self._note_loop_health(
+                    "read_sweep", "record_missing_reads",
+                    error=f"{type(exc).__name__}: {exc}")
             await asyncio.sleep(120)
 
     async def _measure_trigger_fire(self, measurement, fire) -> None:
@@ -3803,6 +3867,9 @@ class RivalDiscordClient(discord.Client):
         the same inputs the learner itself studies from — and the read
         is stored even when the learner cannot be evaluated, with the
         state saying why. Issuance is never touched here."""
+        self._note_loop_health(
+            "measure_trigger_fire", "notice_capture",
+            action=f"slug={fire.get('slug')}")
         try:
             from dataclasses import replace
 
@@ -3953,12 +4020,21 @@ class RivalDiscordClient(discord.Client):
                     "open; read records missing_features",
                     fire["slug"], fire["asset"], attempts,
                     BOUNDARY_TICK_MAX_OFFSET_SECONDS)
+            self._note_loop_health(
+                "measure_trigger_fire", "record_read",
+                action=f"slug={fire['slug']} attempts={attempts} "
+                       f"reference_reason={reference_reason} "
+                       f"strike_source={strike_source}")
             state = await asyncio.to_thread(
                 measurement.record_for_fire,
                 fire=fire, notice=notice, reference=reference,
                 reference_reason=reference_reason,
                 reference_attempts=attempts,
                 strike_source=strike_source)
+            self._note_loop_health(
+                "measure_trigger_fire", "record_read",
+                action=f"slug={fire['slug']} state={state} "
+                       f"attempts={attempts}")
             _LOG.info(
                 "RivaL trigger S2 measurement slug=%s variant=%s state=%s",
                 fire["slug"], fire["trigger_model"], state)
@@ -3973,14 +4049,24 @@ class RivalDiscordClient(discord.Client):
                     MODEL as _BASE_MODEL,
                 )
                 if fire["trigger_model"] == _BASE_MODEL:
+                    self._note_loop_health(
+                        "measure_trigger_fire", "compose_decision",
+                        action=f"slug={fire['slug']}")
                     decision = await asyncio.to_thread(
                         composed.compose_for_slug, fire["slug"])
+                    self._note_loop_health(
+                        "measure_trigger_fire", "compose_decision",
+                        action=f"slug={fire['slug']} decision={decision}")
                     _LOG.info(
                         "RivaL composed engine slug=%s decision=%s",
                         fire["slug"], decision)
-        except Exception:  # noqa: BLE001 - measurement only, never fatal
+        except Exception as exc:  # noqa: BLE001 - measurement only, never fatal
             _LOG.exception("RivaL trigger S2 measurement failed slug=%s",
                            fire.get("slug"))
+            self._note_loop_health(
+                "measure_trigger_fire", "measure_failed",
+                action=f"slug={fire.get('slug')}",
+                error=f"{type(exc).__name__}: {exc}")
 
     async def _trigger_scope_loop(self, challenger, measurement,
                                   measure_tasks, parity, http, client, *,
@@ -4008,9 +4094,16 @@ class RivalDiscordClient(discord.Client):
                     await asyncio.sleep(min(
                         30.0, window_start + window_seconds - now))
                     continue
+                scope_loop = f"trigger_scope:{asset}:{horizon}m"
+                self._note_loop_health(
+                    scope_loop, "window_notice",
+                    action=f"window={window_start}")
                 notice = await self._trigger_window_notice(
                     window_start, asset, horizon)
                 if notice is None:
+                    self._note_loop_health(
+                        scope_loop, "window_notice",
+                        action=f"window={window_start} no_market")
                     _LOG.info(
                         "RivaL trigger challenger: no %s %dm market "
                         "for window=%d; skipping", asset, horizon,
@@ -4068,6 +4161,9 @@ class RivalDiscordClient(discord.Client):
                     await feed.start()
                     return feed
 
+                self._note_loop_health(
+                    scope_loop, "watch_window",
+                    action=f"slug={notice.slug} window={window_start}")
                 summary = await _trigger.watch_window(
                     challenger,
                     slug=notice.slug, condition_id=notice.condition_id,
@@ -4085,15 +4181,21 @@ class RivalDiscordClient(discord.Client):
                         "RivaL trigger challenger %s %dm %s",
                         asset, horizon, message))
                 supervised = window_start
+                self._note_loop_health(
+                    scope_loop, "watch_window",
+                    action=f"window={window_start} summary={summary}")
                 _LOG.info(
                     "RivaL trigger challenger %s %dm window=%d summary=%s",
                     asset, horizon, window_start, summary)
             except asyncio.CancelledError:
                 raise
-            except Exception:  # noqa: BLE001 - shadow lane isolation
+            except Exception as exc:  # noqa: BLE001 - shadow lane isolation
                 _LOG.exception(
                     "RivaL trigger challenger %s %dm cycle failed",
                     asset, horizon)
+                self._note_loop_health(
+                    f"trigger_scope:{asset}:{horizon}m", "cycle_failed",
+                    error=f"{type(exc).__name__}: {exc}")
                 await asyncio.sleep(10)
 
     async def _poly_board_loop(self) -> None:

@@ -320,7 +320,8 @@ def container_census(top: int = CONTAINER_TOP) -> list[tuple[str, int]]:
 
 
 def _set_owner(target, dict_owners: dict[int, str],
-               frame_owners: dict[int, str]) -> str:
+               frame_owners: dict[int, str],
+               cell_owners: dict[int, str] | None = None) -> str:
     """Best-effort owner label for one set object, from its referrers.
 
     Names and structure only, never values. The byte census can say
@@ -390,7 +391,18 @@ def _set_owner(target, dict_owners: dict[int, str],
                 weak = "dict"
             continue
         if isinstance(ref, _types.CellType):
-            # A closure cell: name the function that owns the cell.
+            # A closure cell: the caller's map names the function
+            # whose __closure__ holds this cell, or the frame whose
+            # cellvar it is. (The first live catch, 2026-12-17T14:09Z,
+            # was exactly this shape -- a 64 MB / 2,374,166-entry set
+            # whose only referrer was a cell -- and the referrer walk
+            # alone could not name it: the cell's own referrers are
+            # the frame, which is not a GC object, and any function
+            # that shares the cell.)
+            if cell_owners:
+                label = cell_owners.get(id(ref))
+                if label is not None:
+                    return label
             with suppress(Exception):
                 for cell_ref in gc.get_referrers(ref):
                     if isinstance(cell_ref, _types.FunctionType):
@@ -444,6 +456,7 @@ def largest_sets(top: int = 3) -> list[tuple[str, int, int]]:
     # in a running task's local variables (see _set_owner).
     dict_owners: dict[int, str] = {}
     frame_owners: dict[int, str] = {}
+    cell_owners: dict[int, str] = {}
     try:
         for mod_name, module in list(sys.modules.items()):
             if module is None:
@@ -456,19 +469,45 @@ def largest_sets(top: int = 3) -> list[tuple[str, int, int]]:
                 dict_owners[id(namespace)] = f"mod:{short}"
         import types as _types
 
+        def _scan_frame(frame) -> None:
+            if frame.f_globals.get("__name__") == __name__:
+                return
+            namespace = None
+            with suppress(Exception):
+                namespace = frame.f_locals
+            if isinstance(namespace, dict):
+                mod = frame.f_globals.get("__name__", "?").rsplit(".", 1)[-1]
+                label = f"frame:{mod}.{frame.f_code.co_name}"
+                for value in list(namespace.values()):
+                    if id(value) in candidates:
+                        frame_owners[id(value)] = label
+
         for obj in gc.get_objects():
             if isinstance(obj, _types.FrameType):
-                if obj.f_globals.get("__name__") == __name__:
-                    continue
-                namespace = None
-                with suppress(Exception):
-                    namespace = obj.f_locals
-                if isinstance(namespace, dict):
-                    mod = obj.f_globals.get("__name__", "?").rsplit(".", 1)[-1]
-                    for value in list(namespace.values()):
-                        if id(value) in candidates:
-                            frame_owners[id(value)] = (
-                                f"frame:{mod}.{obj.f_code.co_name}")
+                _scan_frame(obj)
+                continue
+            # Suspended generators/coroutines are GC objects while
+            # their frames are not: reach the frame through them.
+            # f_locals unwraps cell variables, so a set held as a
+            # task's cellvar is named here too.
+            frame = None
+            if isinstance(obj, _types.GeneratorType):
+                frame = obj.gi_frame
+            elif isinstance(obj, _types.CoroutineType):
+                frame = obj.cr_frame
+            elif isinstance(obj, _types.AsyncGeneratorType):
+                frame = obj.ag_frame
+            if frame is not None:
+                _scan_frame(frame)
+                continue
+            if isinstance(obj, _types.FunctionType):
+                with suppress(Exception):  # __module__ can be None
+                    closure = getattr(obj, "__closure__", None)
+                    if closure:
+                        mod = (obj.__module__ or "?").rsplit(".", 1)[-1]
+                        for cell in closure:
+                            cell_owners.setdefault(
+                                id(cell), f"closure:{mod}.{obj.__qualname__}")
                 continue
             namespace = None
             with suppress(Exception):  # some objects raise on ANY getattr
@@ -481,7 +520,7 @@ def largest_sets(top: int = 3) -> list[tuple[str, int, int]]:
     out: list[tuple[str, int, int]] = []
     for size, _oid, obj in found[:top]:
         kind = "frozenset" if type(obj) is frozenset else "set"
-        label = f"{kind}:{_set_owner(obj, dict_owners, frame_owners)}"
+        label = f"{kind}:{_set_owner(obj, dict_owners, frame_owners, cell_owners)}"
         try:
             out.append((label, size, len(obj)))
         except Exception:  # noqa: BLE001 - a hostile len() must not break this

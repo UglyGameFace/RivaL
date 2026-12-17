@@ -625,21 +625,30 @@ def largest_sets(top: int = 3) -> list[tuple[str, int, int]]:
         # Element signature of the largest set only: type names (and
         # tuple component types) of a few elements, never values. The
         # owner hunt needs the key space: 2.37M tuples of four strings
-        # is a different builder than 2.37M datetimes.
+        # is a different builder than 2.37M datetimes. Sixteen samples
+        # with a magnitude histogram for ints: one sampled element at
+        # 1e14 (seventh catch, 2026-12-17T21:37Z) cannot distinguish a
+        # homogeneous packed-timestamp space from a mixed one.
         if not out:
             with suppress(Exception):
-                sample = next(iter(obj))
-                if isinstance(sample, tuple):
+                from itertools import islice
+
+                samples = list(islice(iter(obj), 16))
+                if samples and isinstance(samples[0], tuple):
                     sig = "tuple[" + ",".join(
-                        type(part).__name__ for part in sample[:6]) + "]"
-                elif isinstance(sample, int):
-                    # Magnitude bucket only (digit count), never the
-                    # value: epoch seconds, epoch millis, row ids and
-                    # hashes live at different magnitudes.
-                    digits = len(str(abs(sample))) if sample else 1
-                    sig = f"int~1e{digits - 1}"
+                        type(part).__name__ for part in samples[0][:6]) + "]"
+                elif samples and all(
+                        isinstance(s, int) for s in samples):
+                    buckets: dict[int, int] = {}
+                    for s in samples:
+                        digits = len(str(abs(s))) if s else 1
+                        buckets[digits - 1] = buckets.get(digits - 1, 0) + 1
+                    sig = "int{" + ",".join(
+                        f"1e{e}:{n}" for e, n in sorted(buckets.items())) + "}"
+                elif samples:
+                    sig = type(samples[0]).__name__
                 else:
-                    sig = type(sample).__name__
+                    sig = "empty"
                 label = f"{label} elem:{sig}"
         try:
             out.append((label, size, len(obj)))

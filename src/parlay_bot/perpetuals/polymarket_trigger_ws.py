@@ -63,13 +63,24 @@ class ClobBookState:
 
     def handle_message(self, msg, recv_mono):
         """Apply one decoded message (dict, or list of dicts — the
-        channel's initial book dump can arrive as a list)."""
+        channel's initial book dump can arrive as a list).
+
+        Returns True only when the message changed book state the
+        watcher can evaluate (a book / price_change / best_bid_ask
+        event applied to a watched token). Liveness-only messages
+        (last_trade_price, tick-size notices, events for unwatched
+        tokens) still count in ``events`` for health, but report
+        False so the feed does not wake the watcher for them: on the
+        BTC scopes the CLOB channel delivers hundreds of messages a
+        second, and every wake costs the watcher a wait_for cycle
+        even though evaluations are coalesced to 4/second."""
         if isinstance(msg, list):
+            changed = False
             for item in msg:
-                self.handle_message(item, recv_mono)
-            return
+                changed = self.handle_message(item, recv_mono) or changed
+            return changed
         if not isinstance(msg, dict):
-            return
+            return False
         self.events += 1
         self.last_recv_mono = recv_mono
         etype = msg.get("event_type")
@@ -78,7 +89,7 @@ class ClobBookState:
         if etype == "book":
             book = self.books.get(str(msg.get("asset_id")))
             if book is None:
-                return
+                return False
             book["bids"] = {float(level["price"]): float(level["size"])
                             for level in msg.get("bids", [])
                             if float(level["size"]) > 0}
@@ -86,7 +97,9 @@ class ClobBookState:
                             for level in msg.get("asks", [])
                             if float(level["size"]) > 0}
             self._touch(book, ts_ms, recv_mono)
+            return True
         elif etype == "price_change":
+            changed = False
             for change in msg.get("price_changes", []):
                 book = self.books.get(str(change.get("asset_id")))
                 if book is None:
@@ -100,17 +113,21 @@ class ClobBookState:
                 else:
                     side[price] = size
                 self._touch(book, ts_ms, recv_mono)
+                changed = True
+            return changed
         elif etype == "best_bid_ask":
             book = self.books.get(str(msg.get("asset_id")))
             if book is None:
-                return
+                return False
             bb, ba = msg.get("best_bid"), msg.get("best_ask")
             book["best_bid_ask"] = (
                 float(bb) if bb not in (None, "") else None,
                 float(ba) if ba not in (None, "") else None)
             self._touch(book, ts_ms, recv_mono)
+            return True
         # last_trade_price and anything else: stream liveness only
         # (counted in self.events above), not a book event.
+        return False
 
     @staticmethod
     def _touch(book, ts_ms, recv_mono):
@@ -257,9 +274,7 @@ class TriggerFeed:
             return
         now_mono = time.monotonic()
         self._clob_health.on_message(now_mono)
-        before = self.clob_state.events
-        self.clob_state.handle_message(msg, now_mono)
-        if self.clob_state.events != before:
+        if self.clob_state.handle_message(msg, now_mono):
             self._clob_version += 1
             self._changed.set()
 

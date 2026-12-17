@@ -74,6 +74,51 @@ def test_clob_book_state_snapshots_and_deltas():
     assert snap["ask_depth"] == 0.0
 
 
+def test_clob_book_state_reports_only_book_changes():
+    """CPU coalescing: liveness-only CLOB messages (trade prints,
+    events for unwatched tokens) count for health but must not
+    report a book change — the feed bumps its version and wakes the
+    watcher only on a reported change, and the watcher evaluates at
+    most once per WS_EVAL_MIN_INTERVAL_S regardless."""
+    state = ClobBookState([UP, DOWN])
+    assert state.handle_message(_book_msg(UP), recv_mono=10.0) is True
+    assert state.handle_message(
+        {"event_type": "last_trade_price", "asset_id": UP,
+         "price": "0.34", "timestamp": str((WS + 131) * 1000)},
+        recv_mono=11.0) is False
+    assert state.handle_message(_book_msg("9" * 40), recv_mono=12.0) \
+        is False
+    assert state.handle_message(
+        {"event_type": "price_change", "timestamp": str((WS + 132) * 1000),
+         "price_changes": [{"asset_id": "9" * 40, "price": "0.5",
+                            "size": "5", "side": "BUY"}]},
+        recv_mono=13.0) is False
+    assert state.handle_message(
+        {"event_type": "price_change", "timestamp": str((WS + 133) * 1000),
+         "price_changes": [{"asset_id": UP, "price": "0.35",
+                            "size": "5", "side": "SELL"}]},
+        recv_mono=14.0) is True
+    # A list reports True when any item changed the book.
+    assert state.handle_message(
+        [{"event_type": "last_trade_price", "asset_id": UP,
+          "price": "0.35", "timestamp": str((WS + 134) * 1000)},
+         _book_msg(DOWN)], recv_mono=15.0) is True
+    # Every message still counted for liveness/health.
+    assert state.events == 7
+
+
+def test_trigger_feed_liveness_messages_do_not_bump_clob_version():
+    feed = TriggerFeed([UP, DOWN], "BTC-USD")
+    feed._on_clob_text(json.dumps(_book_msg(UP)))
+    assert feed.versions() == (1, 0)
+    feed._on_clob_text(json.dumps(
+        {"event_type": "last_trade_price", "asset_id": UP,
+         "price": "0.34", "timestamp": str((WS + 131) * 1000)}))
+    assert feed.versions() == (1, 0)  # health moved, version did not
+    health = feed.health(100.0)
+    assert health["clob"][0] is True
+
+
 def test_spot_state_ticker_moves_price_heartbeat_does_not():
     spot = SpotState("BTC-USD")
     spot.handle_message({"type": "heartbeat"}, recv_mono=1.0)

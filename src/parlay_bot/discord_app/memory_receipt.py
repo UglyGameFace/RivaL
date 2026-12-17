@@ -446,26 +446,41 @@ def _set_owner(target, dict_owners: dict[int, str],
                     # ONLY referrer was a list -- cell(closure)[list:1].
                     # Resolve the list's owner the same way: an owning
                     # dict (module/instance), a frame, or one more hop.
+                    list_referrers: list = []
                     with suppress(Exception):
-                        for list_ref in gc.get_referrers(cell_ref):
-                            if isinstance(list_ref, dict):
-                                owner = dict_owners.get(id(list_ref))
-                                if owner is not None:
-                                    for key, value in list(
-                                            list_ref.items()):
-                                        if value is cell_ref:
-                                            return f"{owner}.{key}[cell]"
+                        list_referrers = gc.get_referrers(cell_ref)
+                    for list_ref in list_referrers:
+                        if isinstance(list_ref, dict):
+                            owner = dict_owners.get(id(list_ref))
+                            if owner is not None:
+                                for key, value in list(
+                                        list_ref.items()):
+                                    if value is cell_ref:
+                                        return f"{owner}.{key}[cell]"
+                            continue
+                        if isinstance(list_ref, _types.FrameType):
+                            if (list_ref.f_globals.get("__name__")
+                                    == __name__):
                                 continue
-                            if isinstance(list_ref, _types.FrameType):
-                                if (list_ref.f_globals.get("__name__")
-                                        == __name__):
-                                    continue
-                                mod = list_ref.f_globals.get(
-                                    "__name__", "?").rsplit(".", 1)[-1]
-                                return (f"frame:{mod}."
-                                        f"{list_ref.f_code.co_name}[cell]")
+                            mod = list_ref.f_globals.get(
+                                "__name__", "?").rsplit(".", 1)[-1]
+                            return (f"frame:{mod}."
+                                    f"{list_ref.f_code.co_name}[cell]")
                     if not weak:
-                        weak = "cell(closure)[list]"
+                        # Sixth live catch (2026-12-17T20:28Z): the list
+                        # resolved to nothing either, but the elements
+                        # are ints (2,392,000 of them). Census the
+                        # list's referrers by type -- a __slots__ holder
+                        # names itself here.
+                        census: dict[str, int] = {}
+                        for list_ref in list_referrers:
+                            name = type(list_ref).__name__
+                            census[name] = census.get(name, 0) + 1
+                        detail = ",".join(
+                            f"{name}:{count}"
+                            for name, count in sorted(census.items())[:6])
+                        weak = (f"cell(closure)[list<-{detail}]"
+                                if detail else "cell(closure)[list]")
             if not weak:
                 census: dict[str, int] = {}
                 for cell_ref in cell_referrers:
@@ -617,6 +632,12 @@ def largest_sets(top: int = 3) -> list[tuple[str, int, int]]:
                 if isinstance(sample, tuple):
                     sig = "tuple[" + ",".join(
                         type(part).__name__ for part in sample[:6]) + "]"
+                elif isinstance(sample, int):
+                    # Magnitude bucket only (digit count), never the
+                    # value: epoch seconds, epoch millis, row ids and
+                    # hashes live at different magnitudes.
+                    digits = len(str(abs(sample))) if sample else 1
+                    sig = f"int~1e{digits - 1}"
                 else:
                     sig = type(sample).__name__
                 label = f"{label} elem:{sig}"

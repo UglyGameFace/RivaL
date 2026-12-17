@@ -996,6 +996,24 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                         and now_mono - last_eval_mono \
                         < WS_EVAL_MIN_INTERVAL_S:
                     pending_eval = True
+                    # Wait out the rest of the coalesce interval
+                    # instead of re-entering wait_for_change at once:
+                    # on a busy scope the feed event is re-set within
+                    # milliseconds, so the old continue spun the
+                    # watcher (wait_for + health + version checks) at
+                    # message rate — hundreds of wasted loop iterations
+                    # per second per scope — while evaluations stayed
+                    # capped at 1/WS_EVAL_MIN_INTERVAL_S. Sleeping the
+                    # remainder (bounded by the 1s housekeeping tick
+                    # and the window end, so the stream-down check
+                    # and the window-end flush stay timely) makes the
+                    # watcher iterate at evaluation cadence; the
+                    # pending evaluation then runs with the latest
+                    # feed state, exactly as before.
+                    await sleep_fn(min(
+                        WS_EVAL_MIN_INTERVAL_S
+                        - (now_mono - last_eval_mono),
+                        1.0, max(0.05, window_end - now_fn())))
                     continue
                 try:
                     poll = build_poll_from_feed(

@@ -769,7 +769,7 @@ def test_largest_sets_names_an_instance_attribute_set():
     finally:
         del hoard
     assert "_SetHoard.big" in " ".join(found), found
-    label = next(k for k in found if k.endswith("_SetHoard.big"))
+    label = next(k for k in found if "_SetHoard.big" in k)
     assert label.startswith("set:")
     assert found[label][1] == 300_000
     assert found[label][0] >= 4 * 1024 * 1024  # 2^18 slots * 16 B table
@@ -779,7 +779,7 @@ def test_largest_sets_names_a_module_global_set():
     from parlay_bot.discord_app.memory_receipt import largest_sets
 
     found = {label: (size, n) for label, size, n in largest_sets(top=50)}
-    label = next((k for k in found if k.endswith("_BIG_GLOBAL_SET")), None)
+    label = next((k for k in found if "_BIG_GLOBAL_SET" in k), None)
     assert label is not None, found
     assert label.startswith("set:mod:")
     assert found[label][1] == 300_000
@@ -816,7 +816,7 @@ def test_stored_receipt_emits_the_largest_sets_line(monkeypatch, caplog):
         receipt.sample()  # grew_mb=30 -> stored at once
     lines = [r.getMessage() for r in caplog.records
              if r.getMessage().startswith("RivaL memory largest_sets")]
-    assert lines and "_SetHoard.big=" in lines[0], lines
+    assert lines and "_SetHoard.big" in lines[0], lines
     del hoard
 
 

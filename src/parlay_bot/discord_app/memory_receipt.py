@@ -441,6 +441,31 @@ def _set_owner(target, dict_owners: dict[int, str],
                                 mod = tup_ref.__module__.rsplit(".", 1)[-1]
                                 return (f"closure:{mod}."
                                         f"{tup_ref.__qualname__}")
+                if isinstance(cell_ref, list):
+                    # Fifth live catch (2026-12-17T19:20Z): the cell's
+                    # ONLY referrer was a list -- cell(closure)[list:1].
+                    # Resolve the list's owner the same way: an owning
+                    # dict (module/instance), a frame, or one more hop.
+                    with suppress(Exception):
+                        for list_ref in gc.get_referrers(cell_ref):
+                            if isinstance(list_ref, dict):
+                                owner = dict_owners.get(id(list_ref))
+                                if owner is not None:
+                                    for key, value in list(
+                                            list_ref.items()):
+                                        if value is cell_ref:
+                                            return f"{owner}.{key}[cell]"
+                                continue
+                            if isinstance(list_ref, _types.FrameType):
+                                if (list_ref.f_globals.get("__name__")
+                                        == __name__):
+                                    continue
+                                mod = list_ref.f_globals.get(
+                                    "__name__", "?").rsplit(".", 1)[-1]
+                                return (f"frame:{mod}."
+                                        f"{list_ref.f_code.co_name}[cell]")
+                    if not weak:
+                        weak = "cell(closure)[list]"
             if not weak:
                 census: dict[str, int] = {}
                 for cell_ref in cell_referrers:
@@ -582,6 +607,19 @@ def largest_sets(top: int = 3) -> list[tuple[str, int, int]]:
     for size, _oid, obj in found[:top]:
         kind = "frozenset" if type(obj) is frozenset else "set"
         label = f"{kind}:{_set_owner(obj, dict_owners, frame_owners, cell_owners)}"
+        # Element signature of the largest set only: type names (and
+        # tuple component types) of a few elements, never values. The
+        # owner hunt needs the key space: 2.37M tuples of four strings
+        # is a different builder than 2.37M datetimes.
+        if not out:
+            with suppress(Exception):
+                sample = next(iter(obj))
+                if isinstance(sample, tuple):
+                    sig = "tuple[" + ",".join(
+                        type(part).__name__ for part in sample[:6]) + "]"
+                else:
+                    sig = type(sample).__name__
+                label = f"{label} elem:{sig}"
         try:
             out.append((label, size, len(obj)))
         except Exception:  # noqa: BLE001 - a hostile len() must not break this

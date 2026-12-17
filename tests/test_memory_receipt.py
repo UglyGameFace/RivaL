@@ -899,3 +899,25 @@ def test_largest_sets_names_a_set_on_another_threads_live_stack():
     labels = [label for label, _size, _n in found_list]
     assert any(label.startswith("set:frame:") and "worker" in label
                for label in labels), labels
+
+
+def test_largest_sets_resolves_a_cell_through_its_frame_referrer():
+    """A set held as a cellvar whose sharing function is gone: only
+    the frame (reached here through a suspended generator) still
+    holds the cell. The cell's own referrer walk must name it."""
+    from parlay_bot.discord_app.memory_receipt import largest_sets
+
+    def probe():
+        local_hoard = set(range(300_000))
+
+        def inner():
+            return len(local_hoard)
+
+        yield local_hoard, inner
+
+    gen = probe()
+    _inner = next(gen)[1]  # keep only the sharing function, not the set
+    found_list = largest_sets(top=50)
+    labels = [label for label, _size, _n in found_list]
+    assert any("probe" in label for label in labels), labels
+    del gen

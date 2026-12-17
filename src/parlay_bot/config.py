@@ -218,7 +218,14 @@ class Settings(BaseSettings):
     # exchange sample, so no new variations open while the registered
     # late-window test finishes under its frozen rules. Experiments
     # and families already open still advance, score and close.
-    rival_lab_refill_enabled: bool = Field(default=False)
+    # Freeze lifted 2026-12-17: its stated condition ended when the
+    # late-window lane was retired on 2026-12-15, and with refill off
+    # the lab roster only ever shrank -- by 2026-12-17 just 1 of 12
+    # slots was still active and only 15 designs had ever been tried
+    # out of 6,480 combinations per timeframe, so the lab could never
+    # produce another candidate. Refill defaults ON again; the trial
+    # passing bars (Route B / search_bar) are untouched.
+    rival_lab_refill_enabled: bool = Field(default=True)
     # Scheduled variants: the research-loop driver opens new scheduled
     # variants as well as advancing and closing experiments already
     # open. Stopped 2026-11-19; resumed 2026-11-25 with the trials.

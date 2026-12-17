@@ -4266,8 +4266,9 @@ class RivalDiscordClient(discord.Client):
         """Score and close the Model Lab's designs every 30 minutes.
 
         Refill (opening replacement designs) happens only when
-        rival_lab_refill_enabled is on; it is off since the price-first
-        pivot, so the lab's roster only shrinks."""
+        rival_lab_refill_enabled is on; it is on at the shipped default
+        since 2026-12-17 (the 2026-12-08 variation freeze was lifted
+        when the late-window lane it waited on was retired)."""
         from parlay_bot.discord_app.memory_receipt import (
             census_start,
             log_job_census,

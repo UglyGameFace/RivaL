@@ -389,6 +389,33 @@ def latest_series_day_before(events: list, day: date) -> date | None:
     return max(days) if days else None
 
 
+def _spx_listing_identity(slug: str, title: str) -> bool:
+    """Whether a daily-listing event names the S&P 500 index itself.
+
+    Three namings are the index: the original ``spx-up-or-down``
+    slug, an "S&P 500" title, and the venue's post-2026-12-14 index
+    brand "USA 500" / ``usa500-up-or-down`` (measured live
+    2026-12-17: the SPY ladder and the SPY Daily Up/Down both came
+    back under the sibling "USA500 ETF" brand, series 13301/13314).
+    The ETF shape is the SPY product, never the index, so an "etf"
+    title or a ``usa500-etf`` slug is excluded here, on identity --
+    not left to the settlement check alone. Identity never adopts
+    anything by itself: the caller still requires the WSJ source, so
+    the venue's actual USA 500 series (13313, measured 2026-12-17)
+    does NOT match -- it settles on a Chainlink US500 stream whose
+    own rules disclaim the official closing level, a different
+    settlement basis from the WSJ close this family is pinned to.
+    The identity is ready for a WSJ-settled USA 500 relaunch; it does
+    not adopt a differently-settled one.
+    """
+    if slug.startswith("spx-up-or-down") or "s&p 500" in title:
+        return True
+    if "etf" in title or slug.startswith("usa500-etf"):
+        return False
+    return (slug.startswith("usa500-up-or-down")
+            or "usa 500" in title or "usa500" in title)
+
+
 def listing_event_for_family(events: list, *, underlying: str,
                              family: str, day: date) -> dict | None:
     """Today's event for one family inside the venue-wide daily listing.
@@ -398,14 +425,15 @@ def listing_event_for_family(events: list, *, underlying: str,
     must name the underlying's own settlement feed -- the Pyth
     Equity.US.<underlying> URL for SPY and the single names (which is
     identity and pin in one string), or, for SPX Up/Down, a WSJ source
-    together with an S&P 500 / spx- identity in the event's own title
-    or slug (the bare WSJ URL is shared with DJIA/RUT/NYA, so the
-    source alone cannot identify SPX; a slug merely *containing*
-    "spx" is not enough either -- SpaceX trades as SPCX). The
-    "opens up or down" open-print product is a different shape and is
-    never matched as the daily close. Whatever this returns still
-    flows through ``poly_market_row``, whose pin check rejects a
-    same-named market settled from a different source.
+    together with an S&P 500 index identity in the event's own title
+    or slug (see ``_spx_listing_identity``; the bare WSJ URL is
+    shared with DJIA/RUT/NYA, so the source alone cannot identify
+    SPX, and a slug merely *containing* "spx" is not enough either --
+    SpaceX trades as SPCX). The "opens up or down" open-print
+    product is a different shape and is never matched as the daily
+    close. Whatever this returns still flows through
+    ``poly_market_row``, whose pin check rejects a same-named market
+    settled from a different source.
     """
     for event in events:
         if not isinstance(event, dict):
@@ -423,8 +451,7 @@ def listing_event_for_family(events: list, *, underlying: str,
             if "up or down" not in title and "up-or-down" not in slug:
                 continue
             if underlying == "SPX":
-                if not (slug.startswith("spx-up-or-down")
-                        or "s&p 500" in title):
+                if not _spx_listing_identity(slug, title):
                     continue
                 if not any("wsj.com" in source for source in sources):
                     continue

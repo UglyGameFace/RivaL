@@ -287,6 +287,156 @@ async def test_a_dead_listing_path_degrades_without_a_missing_alarm(
     assert any("listing path failed" in m for m in warnings)
 
 
+# -- the 2026-12-17 shape: the USA500 identity gap ---------------------------
+#
+# Measured live 2026-12-17 (probe folder fix-20261217/): the venue's
+# replacement index series are 13313 "USA 500 Daily Up or Down"
+# (tagged ``spx``, daily-close tagged, publishing since 2026-12-15)
+# and 13314 "USA500 ETF Daily Up or Down" (SPY, publishing since
+# 2026-12-15). The ETF kept SPY's exact Pyth settlement pin; the
+# index series did NOT keep SPX's -- it settles on a Chainlink US500
+# stream whose own rules say it is not the official closing level.
+# The listing identity therefore names the USA500 index as SPX, but
+# the WSJ source requirement still refuses the Chainlink market:
+# identity readiness is not adoption of a different settlement basis.
+
+FIX17 = PROBE / "fix-20261217"
+requires_fix17 = pytest.mark.skipif(
+    not FIX17.is_dir(), reason="2026-12-17 fix fixtures not present")
+DEC17 = datetime(2026, 12, 17, 15, 0, tzinfo=UTC)  # Wed 10:00 ET
+
+
+def _fix17(name):
+    return json.loads((FIX17 / name).read_text())
+
+
+@requires_fix17
+def test_matcher_on_the_real_dec17_listing():
+    listing = _fix17("listing-2026-12-17.json")
+    # SPY's successor is right there and matches SPY on its own pin.
+    spy = listing_event_for_family(
+        listing, underlying="SPY", family="dud", day=date(2026, 12, 17))
+    assert spy is not None
+    assert spy["slug"] == "usa500-etf-up-or-down-on-december-17-2026"
+    ladder = listing_event_for_family(
+        listing, underlying="SPY", family="closes_above",
+        day=date(2026, 12, 17))
+    assert ladder is not None
+    assert ladder["slug"] == "usa500-etf-closes-above-on-december-17-2026"
+    # The USA 500 index event is in the same listing, identity and
+    # all -- but it settles on Chainlink, not the WSJ, so SPX stays
+    # unmatched: the pin, not the name, is what refuses it.
+    assert listing_event_for_family(
+        listing, underlying="SPX", family="dud",
+        day=date(2026, 12, 17)) is None
+    # WSJ source alone never identifies SPX: the listing's other
+    # WSJ-settled indices (RUT/NYA/NIK/UKX/DAX/HSI), with everything
+    # else removed, still yield no SPX match.
+    wsj_only = [e for e in listing
+                if any("wsj.com" in (m.get("resolutionSource") or "")
+                       for m in e.get("markets") or [])]
+    assert wsj_only  # the trap set is present in the real listing
+    assert listing_event_for_family(
+        wsj_only, underlying="SPX", family="dud",
+        day=date(2026, 12, 17)) is None
+
+
+@requires_fix17
+def test_usa500_index_identity_adopts_only_the_wsj_settled_shape():
+    """The identity half of the gap is closed: a USA 500 index event
+    settling on the WSJ close IS the SPX market. The Chainlink shape
+    the venue actually published is not, and the ETF shape is not
+    even with a WSJ source pasted in -- it is SPY's product."""
+    event = _fix17("slug-usa500-up-or-down-on-december-17-2026.json")[0]
+    day = date(2026, 12, 17)
+    # As published (Chainlink US500): identity matches, pin refuses.
+    assert listing_event_for_family(
+        [event], underlying="SPX", family="dud", day=day) is None
+    # The same event on the WSJ close (the real 2026-12-10 SPX
+    # source): the matcher now returns it as SPX.
+    wsj = json.loads(json.dumps(event))
+    for market in wsj["markets"]:
+        market["resolutionSource"] = "https://www.wsj.com/market-data/stocks"
+    matched = listing_event_for_family(
+        [wsj], underlying="SPX", family="dud", day=day)
+    assert matched is not None
+    assert matched["slug"] == "usa500-up-or-down-on-december-17-2026"
+    # The ETF event is SPY's even in the listing scan, and pasting a
+    # WSJ source into it does not make it the index.
+    etf = _fix17("slug-usa500-etf-up-or-down-on-december-17-2026.json")[0]
+    assert listing_event_for_family(
+        [etf], underlying="SPY", family="dud", day=day) is not None
+    etf_wsj = json.loads(json.dumps(etf))
+    for market in etf_wsj["markets"]:
+        market["resolutionSource"] = \
+            "https://www.wsj.com/market-data/stocks"
+    assert listing_event_for_family(
+        [etf_wsj], underlying="SPX", family="dud", day=day) is None
+
+
+@requires_fix17
+def test_usa500_opens_shape_is_never_the_daily_close():
+    """A USA 500 *opens* product (the index sibling of the series
+    13312 trap) is the open print, not the daily close -- the opens
+    exclusion fires before identity, even with a WSJ source."""
+    event = _fix17("slug-usa500-up-or-down-on-december-17-2026.json")[0]
+    opens = json.loads(json.dumps(event))
+    opens["slug"] = "usa500-opens-up-or-down-on-december-17-2026"
+    opens["title"] = "USA 500 Opens Up or Down on December 17?"
+    for market in opens["markets"]:
+        market["resolutionSource"] = \
+            "https://www.wsj.com/market-data/stocks"
+    assert listing_event_for_family(
+        [opens], underlying="SPX", family="dud",
+        day=date(2026, 12, 17)) is None
+
+
+@requires_fix17
+async def test_dec17_spy_dud_collects_via_the_listing_path_only(
+        tmp_path, caplog):
+    """Production's 2026-12-15/16/17 shape, replayed: the slug and
+    series paths know nothing of series 13314, so a SPY row can only
+    arrive via the listing scan -- and the Chainlink USA 500 event
+    in the same listing collects nothing under SPX's name."""
+
+    def handler(request):
+        if request.url.path.endswith("/book"):
+            return httpx.Response(200, json=_BOOK)
+        params = request.url.params
+        if "tag_slug" in params:
+            return httpx.Response(
+                200, json=_fix17("listing-2026-12-17.json"))
+        return httpx.Response(200, json=[])
+
+    recorder = StockThresholdsRecorder(_store(tmp_path))
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        async with _client(handler) as client:
+            receipt = await recorder.capture_polymarket(client, now=DEC17)
+    spy = receipt["spy-up-or-down-on-december-17-2026"]
+    assert spy["rows"] == 1
+    assert spy["via_listing"] is True
+    assert spy["via_slug"] is False
+    assert spy["via_series"] is False
+    rows = [m for m in recorder.markets()
+            if m["underlying"] == "SPY" and m["family"] == "dud"]
+    assert len(rows) == 1
+    assert rows[0]["event_id"] == \
+        "usa500-etf-up-or-down-on-december-17-2026"
+    assert rows[0]["settlement_source"] == "pyth_equity_us_close"
+    # SPX collected nothing: the only index candidate in the listing
+    # settles on Chainlink, and no path may adopt it as the WSJ
+    # market.
+    assert [m for m in recorder.markets()
+            if m["underlying"] == "SPX"] == []
+    assert receipt["spx-up-or-down-on-december-17-2026"]["rows"] == 0
+    # The listing-only SPY rescue stays loud; nothing errors.
+    warnings = [r.getMessage() for r in caplog.records
+                if r.levelno == logging.WARNING]
+    assert any("path disagreement" in m and "underlying=SPY" in m
+               and "via_listing=True" in m for m in warnings)
+    assert not [r for r in caplog.records if r.levelno == logging.ERROR]
+
+
 # -- capture-level: the 2026-12-11 shape through all three paths --------------
 
 

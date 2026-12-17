@@ -423,3 +423,63 @@ def test_bot_performance_names_the_best_model_per_timeframe_and_the_lab(monkeypa
     assert ("Frozen record — leading so far (all coins): "
             "**Design unavailable** on 5-min (early") in lab_line
     assert "Full evidence" not in lab_line
+
+
+def _insert_scored(store, family, target, gain=0.01):
+    with store.connect() as conn:
+        conn.execute(
+            """INSERT INTO rival_model_shadow_forecasts
+               (venue,contract,quote,asset,horizon_minutes,family,
+                reference_opened_at,issued_at,target_opened_at,
+                probability_up,incumbent_up,baseline_up,training_count,
+                training_sha256,settled_at,outcome_up,model_brier,incumbent_brier)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            ("okx", "BTC-USDT-SWAP", "USDT", "BTC", 5, family,
+             (target - timedelta(minutes=5)).isoformat(),
+             (target - timedelta(minutes=1)).isoformat(), target.isoformat(),
+             .6, .5, .5, 100, "a" * 64,
+             (target + timedelta(minutes=5)).isoformat(), 1,
+             0.25 - gain, 0.25))
+
+
+def test_scores_cache_reuses_only_while_watermark_is_unchanged(store):
+    """Workstream E: the frozen-ledger score read runs once per watermark.
+
+    SQLite has no pg_stat, so the watermark is stubbed: a stable stub
+    must serve the second call from cache even after a new scored row
+    lands (the cache, not the table, answered), and a changed stub
+    must force a recompute that sees the new row.
+    """
+    from parlay_bot.perpetuals.model_competition import ShadowModelCompetition
+
+    ShadowModelCompetition(store).initialize()
+    family = family_of(SEEDS[0], 5)
+    _insert_scored(store, family, NOW - timedelta(days=1))
+    lab = ModelLab(store)
+    since = (NOW - timedelta(days=3)).isoformat()
+    lab._scores_watermark = lambda f, h, s: (1, "2026-11-10T00:00:00+00:00",
+                                             "2026-11-10T00:00:00+00:00", 0, 0, 0)
+    first = lab._scores([family], 5, since, through=NOW)
+    assert first[family]["results"] == 1
+    _insert_scored(store, family, NOW - timedelta(days=1, minutes=5))
+    cached = lab._scores([family], 5, since, through=NOW)
+    assert cached[family]["results"] == 1          # watermark unchanged: cache hit
+    lab._scores_watermark = lambda f, h, s: (2, "2026-11-10T01:00:00+00:00",
+                                             "2026-11-10T01:00:00+00:00", 1, 0, 0)
+    fresh = lab._scores([family], 5, since, through=NOW)
+    assert fresh[family]["results"] == 2           # watermark changed: recomputed
+
+
+def test_scores_without_watermark_never_cache(store):
+    """No proof (SQLite/pg_stat unavailable) means compute every call."""
+    from parlay_bot.perpetuals.model_competition import ShadowModelCompetition
+
+    ShadowModelCompetition(store).initialize()
+    family = family_of(SEEDS[0], 5)
+    _insert_scored(store, family, NOW - timedelta(days=1))
+    lab = ModelLab(store)
+    since = (NOW - timedelta(days=3)).isoformat()
+    assert lab._scores_watermark([family], 5, since) is None
+    assert lab._scores([family], 5, since, through=NOW)[family]["results"] == 1
+    _insert_scored(store, family, NOW - timedelta(days=1, minutes=5))
+    assert lab._scores([family], 5, since, through=NOW)[family]["results"] == 2

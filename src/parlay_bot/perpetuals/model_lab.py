@@ -640,6 +640,15 @@ class ModelLab:
         self._active: dict[int, dict[str, dict]] = {}
         self._active_at: datetime | None = None
         self._lock = threading.RLock()
+        # (horizon, families, since) -> (watermark, until, scores). The
+        # score read below aggregates the whole scored history of the
+        # running families from the 5 GB shadow ledger; while issuance
+        # is stopped that history cannot change, yet the read still ran
+        # every 30 minutes and repeatedly crossed the 5 s slow-statement
+        # fault bar (digest dd9bab6d, 5.282 s on 2026-12-16). A cached
+        # result is reused only while _scores_watermark proves the
+        # scored set and the table's mutation counters are unchanged.
+        self._scores_cache: dict[tuple, tuple] = {}
 
     def initialize(self) -> None:
         if self._ready:
@@ -711,6 +720,48 @@ class ModelLab:
 
     # -- review ------------------------------------------------------------------
 
+    def _scores_watermark(self, families: list[str], horizon: int,
+                          since: str) -> tuple | None:
+        """Proof that a cached score is still exact, or None.
+
+        The watermark is (scored-row count, latest settled_at, latest
+        issued_at) for exactly the families/horizon/window _scores
+        aggregates — read index-only from the lab scored covering index
+        — plus the table's cumulative insert/update/delete counters
+        from pg_stat, which catch a rewrite of an already-scored row
+        (the scoped count/max cannot) and any mutation outside the
+        scope. Any change anywhere in that tuple changes the scores or
+        proves nothing changed. None when the proof is unavailable
+        (SQLite tests, missing table, stats read failure): caching is
+        then off and every call computes, exactly as before.
+        """
+        marks = ",".join("?" for _ in families)
+        assets = ",".join("?" for _ in ASSETS)
+        try:
+            with self.store.connect() as conn:
+                row = conn.execute(
+                    f"""SELECT COUNT(*) AS n, MAX(settled_at) AS max_settled,
+                               MAX(issued_at) AS max_issued
+                        FROM rival_model_shadow_forecasts
+                        WHERE asset IN ({assets}) AND horizon_minutes=?
+                          AND family IN ({marks}) AND issued_at>=?
+                          AND settled_at IS NOT NULL AND outcome_up IN (0,1)
+                          AND model_brier BETWEEN 0 AND 1
+                          AND incumbent_brier BETWEEN 0 AND 1""",
+                    (*ASSETS, int(horizon), *families, since)).fetchone()
+            with self.store.connect() as conn:
+                stats = conn.execute(
+                    "SELECT n_tup_ins, n_tup_upd, n_tup_del "
+                    "FROM pg_stat_user_tables "
+                    "WHERE relname='rival_model_shadow_forecasts'").fetchone()
+        except Exception:  # noqa: BLE001 - no proof, no cache
+            return None
+        if row is None or stats is None:
+            return None
+        return (int(row["n"]), row["max_settled"], row["max_issued"],
+                int(stats["n_tup_ins"]), int(stats["n_tup_upd"]),
+                int(stats["n_tup_del"]))
+
     def _scores(self, families: list[str], horizon: int, since: str,
                 *, through: datetime | None = None) -> dict[str, dict] | None:
         """Judge unique future target clocks, not correlated venue duplicates.
@@ -725,6 +776,12 @@ class ModelLab:
         from parlay_bot.storage.optional_reads import is_missing_table, optional_rows
 
         until = utc(through or datetime.now(UTC)).isoformat()
+        cache_key = (int(horizon), tuple(families), since)
+        watermark = self._scores_watermark(families, horizon, since)
+        cached = self._scores_cache.get(cache_key)
+        if (watermark is not None and cached is not None
+                and cached[0] == watermark and cached[1] <= until):
+            return cached[2]
         marks = ",".join("?" for _ in families)
         assets = ",".join("?" for _ in ASSETS)
         where = (f"asset IN ({assets}) AND horizon_minutes=? "
@@ -807,6 +864,17 @@ class ModelLab:
                            "days": len(daily), "gain": mean, "se": se,
                            "fitness": fitness if targets >= JUDGE_MIN_RESULTS // 3 else None,
                            "streams": streams[family]}
+        # Cache only when the watermark already covers every row the
+        # until bound could admit (no future-dated settled/issued rows:
+        # a later until must not be able to pull in a row that existed,
+        # unchanged, at cache time) and the proof still reads the same
+        # after the computation — a mutation mid-read must not pair new
+        # proof with old scores.
+        if (watermark is not None and watermark[1] is not None
+                and str(watermark[1]) <= until
+                and str(watermark[2] or "") <= until
+                and self._scores_watermark(families, horizon, since) == watermark):
+            self._scores_cache[cache_key] = (watermark, until, out)
         return out
 
     def _cut(self, families: list[str]) -> dict[str, set]:

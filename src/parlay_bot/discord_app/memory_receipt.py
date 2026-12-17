@@ -319,9 +319,106 @@ def container_census(top: int = CONTAINER_TOP) -> list[tuple[str, int]]:
     return sorted(best.items(), key=lambda kv: kv[1], reverse=True)[:top]
 
 
+def _frame_locals_index(deadline: float) -> dict[int, str]:
+    """id(value) -> "frame:mod.func.key" for every live frame local.
+
+    One pass over GC frames and every thread's stack (f_back chains),
+    built once per _object_owner call and shared by its recursion:
+    re-walking the stacks per hop multiplied the cost by the fan-out
+    (measured in tests: minutes). This module's own frames are
+    skipped, as everywhere in this scan. Best-effort: past the
+    deadline the index is partial and the caller proceeds with what
+    it has.
+    """
+    import types as _types
+
+    index: dict[int, str] = {}
+    frames: list = []
+    with suppress(Exception):
+        for obj in gc.get_objects():
+            if isinstance(obj, _types.FrameType):
+                frames.append(obj)
+    with suppress(Exception):
+        for frame in list(sys._current_frames().values()):
+            left = 64
+            while frame is not None and left > 0:
+                frames.append(frame)
+                frame = frame.f_back
+                left -= 1
+    for frame in frames:
+        if time.monotonic() > deadline:
+            break
+        if frame.f_globals.get("__name__") == __name__:
+            continue
+        namespace = None
+        with suppress(Exception):
+            namespace = frame.f_locals
+        if isinstance(namespace, dict):
+            mod = frame.f_globals.get("__name__", "?").rsplit(".", 1)[-1]
+            label = f"frame:{mod}.{frame.f_code.co_name}"
+            for key, value in list(namespace.items()):
+                index.setdefault(id(value), f"{label}.{key}")
+    return index
+
+
+def _object_owner(target, dict_owners: dict[int, str],
+                  depth: int = 0, shared: dict | None = None) -> str | None:
+    """Name what holds ``target`` when the direct checks cannot.
+
+    An owning dict (module namespace or instance __dict__, via
+    ``dict_owners``) names it ``owner.key``; a frame whose locals
+    hold it (the shared _frame_locals_index) names it
+    ``frame:mod.func.key``. Container referrers recurse
+    (depth-capped): the 2026-12-17 chain was set <- cell <- list <-
+    list, anonymous at every single level. Names and keys only,
+    never values. None when nothing names it.
+
+    Bounded like the holders walk: ``shared`` carries one 10 s
+    deadline and one frame index for the WHOLE largest_sets scan,
+    so however many candidates reach this walk, its total cost is
+    capped -- an unbounded referrer walk is the 2026-12-01 failure
+    mode, and this one runs inside the receipt it serves. Fail-safe
+    throughout.
+    """
+    if shared is None:
+        shared = {"deadline": time.monotonic() + 10, "frame_index": None}
+    deadline = shared["deadline"]
+    if time.monotonic() > deadline:
+        return None
+    if shared["frame_index"] is None:
+        shared["frame_index"] = _frame_locals_index(deadline)
+    label = shared["frame_index"].get(id(target))
+    if label is not None:
+        return label
+    try:
+        referrers = gc.get_referrers(target)
+    except Exception:  # noqa: BLE001 - instrumentation must not break jobs
+        return None
+    for ref in referrers[:256]:
+        if isinstance(ref, dict):
+            owner = dict_owners.get(id(ref))
+            if owner is not None:
+                for key, value in list(ref.items()):
+                    if value is target:
+                        return f"{owner}.{key}"
+                if target in ref:
+                    return f"{owner}<key>"
+                return f"{owner}[]"
+    if depth < 2:
+        for ref in referrers[:256]:
+            if isinstance(ref, (list, tuple, set, frozenset)):
+                owner = _object_owner(ref, dict_owners, depth + 1, shared)
+                if owner is not None:
+                    return f"{owner}[{type(ref).__name__}]"
+                if time.monotonic() > deadline:
+                    return None
+    return None
+
+
 def _set_owner(target, dict_owners: dict[int, str],
                frame_owners: dict[int, str],
-               cell_owners: dict[int, str] | None = None) -> str:
+               cell_owners: dict[int, str] | None = None,
+               shared: dict | None = None) -> str:
     """Best-effort owner label for one set object, from its referrers.
 
     Names and structure only, never values. The byte census can say
@@ -414,6 +511,12 @@ def _set_owner(target, dict_owners: dict[int, str],
                 cell_referrers = gc.get_referrers(ref)
             for cell_ref in cell_referrers:
                 if isinstance(cell_ref, _types.FunctionType):
+                    # This module's own functions are the scan's
+                    # bookkeeping (a genexp inside _set_owner captures
+                    # the target as a cellvar; its cell is not an
+                    # owner) -- the same skip every frame branch makes.
+                    if cell_ref.__module__ == __name__:
+                        continue
                     mod = cell_ref.__module__.rsplit(".", 1)[-1]
                     return f"closure:{mod}.{cell_ref.__qualname__}"
                 cell_frame = None
@@ -426,6 +529,17 @@ def _set_owner(target, dict_owners: dict[int, str],
                 elif isinstance(cell_ref, _types.AsyncGeneratorType):
                     cell_frame = cell_ref.ag_frame
                 if cell_frame is not None:
+                    # Skip this module's own frames, as every other
+                    # frame branch does: a previous scan's _set_owner
+                    # frame survives in a referrer cycle (frame ->
+                    # materialized locals -> referrers list -> frame)
+                    # and its genexp cellvar chain otherwise names the
+                    # SCAN as the owner of whatever it last named --
+                    # measured locally 2026-12-17, where a module
+                    # global set came back "frame:..._set_owner" on
+                    # the scan after the one that named it correctly.
+                    if cell_frame.f_globals.get("__name__") == __name__:
+                        continue
                     mod = cell_frame.f_globals.get(
                         "__name__", "?").rsplit(".", 1)[-1]
                     return f"frame:{mod}.{cell_frame.f_code.co_name}"
@@ -438,6 +552,8 @@ def _set_owner(target, dict_owners: dict[int, str],
                     with suppress(Exception):
                         for tup_ref in gc.get_referrers(cell_ref):
                             if isinstance(tup_ref, _types.FunctionType):
+                                if tup_ref.__module__ == __name__:
+                                    continue
                                 mod = tup_ref.__module__.rsplit(".", 1)[-1]
                                 return (f"closure:{mod}."
                                         f"{tup_ref.__qualname__}")
@@ -466,6 +582,14 @@ def _set_owner(target, dict_owners: dict[int, str],
                                 "__name__", "?").rsplit(".", 1)[-1]
                             return (f"frame:{mod}."
                                     f"{list_ref.f_code.co_name}[cell]")
+                    # Seventh pass (2026-12-17): name the list itself
+                    # through the generic holder walk (owning dict,
+                    # frame locals incl. live stacks, one container
+                    # hop) before falling back to the type census.
+                    holder = _object_owner(cell_ref, dict_owners,
+                                           shared=shared)
+                    if holder is not None:
+                        return f"cell(closure)[list@{holder}]"
                     if not weak:
                         # Sixth live catch (2026-12-17T20:28Z): the list
                         # resolved to nothing either, but the elements
@@ -618,10 +742,15 @@ def largest_sets(top: int = 3) -> list[tuple[str, int, int]]:
     except Exception:  # noqa: BLE001 - owner naming is best-effort
         _LOG.warning("RivaL memory largest_sets owner map failed",
                      exc_info=True)
+    # One shared budget + frame index for every _object_owner call
+    # in this scan (see _object_owner): the deep holder walk is
+    # capped at 10 s total, not 10 s per candidate.
+    owner_shared = {"deadline": time.monotonic() + 10,
+                    "frame_index": None}
     out: list[tuple[str, int, int]] = []
     for size, _oid, obj in found[:top]:
         kind = "frozenset" if type(obj) is frozenset else "set"
-        label = f"{kind}:{_set_owner(obj, dict_owners, frame_owners, cell_owners)}"
+        label = f"{kind}:{_set_owner(obj, dict_owners, frame_owners, cell_owners, shared=owner_shared)}"
         # Element signature of the largest set only: type names (and
         # tuple component types) of a few elements, never values. The
         # owner hunt needs the key space: 2.37M tuples of four strings
@@ -638,6 +767,27 @@ def largest_sets(top: int = 3) -> list[tuple[str, int, int]]:
                     # hashes live at different magnitudes.
                     digits = len(str(abs(sample))) if sample else 1
                     sig = f"int~1e{digits - 1}"
+                    # The bucket alone could not separate the key
+                    # spaces that share 15 digits (millis x 100 packs,
+                    # microsecond epochs / 10, wide id ranges), so the
+                    # range rides too: min..max over the set, a
+                    # bounded best-effort pass (a set mutated by
+                    # another thread mid-pass raises and the range is
+                    # simply omitted). Range endpoints of an internal
+                    # key space only -- timestamps and ids, never
+                    # payload data.
+                    lo = hi = sample
+                    complete = True
+                    try:
+                        for value in obj:
+                            if value < lo:
+                                lo = value
+                            elif value > hi:
+                                hi = value
+                    except Exception:  # noqa: BLE001 - best-effort
+                        complete = False
+                    if complete:
+                        sig += f"[{lo}..{hi}]"
                 else:
                     sig = type(sample).__name__
                 label = f"{label} elem:{sig}"
@@ -825,6 +975,16 @@ class MemoryReceipt:
                 combined = ", ".join(
                     f"{label}={size // MIB}MB/{n}" for label, size, n in big_sets)
                 _LOG.warning("RivaL memory largest_sets %s", combined)
+                # One line per rank, as with the holders above: the
+                # combined line truncates at 180 chars in the problem
+                # log, and through 2026-12-17 that cut every rank
+                # after the first -- a second giant set (the byte
+                # census's "set+128" steps imply one) never reached
+                # durable storage at all.
+                for rank, (label, size, n) in enumerate(big_sets, start=1):
+                    _LOG.warning(
+                        "RivaL memory largest_sets #%d: %s=%dMB/%d",
+                        rank, label, size // MIB, n)
         return line
 
 

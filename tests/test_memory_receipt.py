@@ -805,18 +805,87 @@ def test_largest_sets_names_a_frame_local_set():
     del gen
 
 
-def test_stored_receipt_emits_the_largest_sets_line(monkeypatch, caplog):
-    """On a stored receipt, the largest sets land on their own WARNING
-    line, so a "set+NN MB" byte classification gains a named owner in
-    durable storage."""
+def test_largest_sets_reports_the_int_range_of_the_largest_set():
+    """The magnitude bucket (int~1e14) could not separate the key
+    spaces that share a digit count; the label now carries the set's
+    min..max so a timestamp pack reads as a timestamp pack."""
+    from parlay_bot.discord_app.memory_receipt import largest_sets
+
+    base = 179_750_000_000_000
+    hoard = _SetHoard(0)
+    hoard.big = set(range(base, base + 400_000))
+    try:
+        found = largest_sets(top=50)
+    finally:
+        del hoard
+    label, _size, n = found[0]
+    assert n == 400_000
+    assert f"[{base}..{base + 399_999}]" in label, label
+
+
+class _CellListHoard:
+    def __init__(self, cells):
+        self.cells = cells
+
+
+def _orphan_cells(n):
+    """A set reachable only through a closure cell held in a list:
+    the function that captured it is gone, so the cell->function map
+    cannot name it -- the 2026-12-17 production shape."""
+    target = set(range(n))
+
+    def inner():
+        return len(target)
+
+    return list(inner.__closure__)
+
+
+def test_largest_sets_names_a_cell_held_in_a_list():
+    from parlay_bot.discord_app.memory_receipt import largest_sets
+
+    hoard = _CellListHoard(_orphan_cells(300_000))
+    try:
+        found_list = largest_sets(top=50)
+    finally:
+        del hoard
+    labels = [label for label, _size, _n in found_list]
+    assert any("_CellListHoard.cells" in label and "[cell]" in label
+               for label in labels), labels
+
+
+def test_stored_receipt_emits_per_rank_largest_sets_lines(monkeypatch, caplog):
+    """Each rank gets its own stored line: the combined line truncates
+    at 180 chars in the problem log, which hid every rank after the
+    first through 2026-12-17."""
     receipt = _receipt_with_readings(monkeypatch, [100, 130])
     hoard = _SetHoard(300_000)
     receipt.sample()  # baseline
     with caplog.at_level(logging.WARNING, logger="parlay_bot.discord_app.memory_receipt"):
         receipt.sample()  # grew_mb=30 -> stored at once
     lines = [r.getMessage() for r in caplog.records
+             if r.getMessage().startswith("RivaL memory largest_sets #")]
+    assert lines and lines[0].startswith("RivaL memory largest_sets #1:"), lines
+    assert any("_SetHoard.big" in line for line in lines), lines
+    del hoard
+
+
+def test_stored_receipt_emits_the_largest_sets_line(monkeypatch, caplog):
+    """On a stored receipt, the largest sets land on their own WARNING
+    line, so a "set+NN MB" byte classification gains a named owner in
+    durable storage."""
+    receipt = _receipt_with_readings(monkeypatch, [100, 130])
+    # 500k, larger than the big sets earlier tests in this process
+    # leak through stale frames (measured: a 400k leaked set plus
+    # two 300k ones outranked a 300k hoard and pushed it out of the
+    # top 3 entirely) -- the assertion is about the hoard being
+    # NAMED in the stored lines, not about winning a leak race.
+    hoard = _SetHoard(500_000)
+    receipt.sample()  # baseline
+    with caplog.at_level(logging.WARNING, logger="parlay_bot.discord_app.memory_receipt"):
+        receipt.sample()  # grew_mb=30 -> stored at once
+    lines = [r.getMessage() for r in caplog.records
              if r.getMessage().startswith("RivaL memory largest_sets")]
-    assert lines and "_SetHoard.big" in lines[0], lines
+    assert lines and any("_SetHoard.big" in line for line in lines), lines
     del hoard
 
 

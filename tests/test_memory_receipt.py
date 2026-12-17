@@ -818,3 +818,48 @@ def test_stored_receipt_emits_the_largest_sets_line(monkeypatch, caplog):
              if r.getMessage().startswith("RivaL memory largest_sets")]
     assert lines and "_SetHoard.big=" in lines[0], lines
     del hoard
+
+
+def test_largest_sets_names_a_closure_captured_set():
+    """The 2026-12-17T14:09Z live catch: a multi-million-entry set
+    whose only referrer was a closure cell. The cell->function map
+    must name the function that captured it."""
+    from parlay_bot.discord_app.memory_receipt import largest_sets
+
+    def outer():
+        captured = set(range(300_000))
+
+        def inner():
+            return len(captured)
+
+        return inner
+
+    keep = outer()
+    found_list = largest_sets(top=50)
+    labels = [label for label, _size, _n in found_list]
+    assert any(label.startswith("set:closure:") and "inner" in label
+               for label in labels), labels
+    del keep
+
+
+def test_largest_sets_names_a_suspended_generator_cellvar_set():
+    """A set held as a cell variable of a suspended generator: the
+    frame is reached through the generator object and f_locals
+    unwraps the cell."""
+    from parlay_bot.discord_app.memory_receipt import largest_sets
+
+    def probe():
+        local_hoard = set(range(300_000))
+
+        def inner():
+            return len(local_hoard)
+
+        yield inner
+
+    gen = probe()
+    next(gen)
+    found_list = largest_sets(top=50)
+    labels = [label for label, _size, _n in found_list]
+    assert any(label.startswith("set:frame:") and "probe" in label
+               for label in labels), labels
+    del gen

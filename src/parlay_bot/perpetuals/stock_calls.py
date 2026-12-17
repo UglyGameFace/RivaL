@@ -191,6 +191,7 @@ class StockCalls:
         self._ready = False
         self._vol_cache: dict[tuple[str, date], float] = {}
         self._prior_cache: dict[tuple[str, date], float] = {}
+        self._earnings_cache: dict[date, set[str]] = {}
 
     def initialize(self) -> None:
         if self._ready:
@@ -347,23 +348,46 @@ class StockCalls:
 
     async def fetch_earnings_symbols(self, client: httpx.AsyncClient,
                                      day: date) -> set[str] | None:
-        """Tickers reporting earnings on ``day``; None when fetch fails."""
-        try:
-            response = await client.get(
-                NASDAQ_BASE + "/calendar/earnings",
-                params={"date": day.isoformat()},
-                headers={"User-Agent": "Mozilla/5.0",
-                         "Accept": "application/json"})
-            response.raise_for_status()
-            payload = response.json()
-        except Exception as exc:  # noqa: BLE001 - caller decides the posture
-            _LOG.warning("stock earnings calendar fetch failed day=%s "
-                         "error=%s", day, type(exc).__name__)
+        """Tickers reporting earnings on ``day``; None when fetch fails.
+
+        The calendar for a day does not change intraday, so a
+        successful fetch is cached for the day: the 13:00 window must
+        never re-roll the network dice the 10:00 window already won
+        (2026-12-17: the morning fetch succeeded, the afternoon one
+        timed out, and the fail-closed posture burned all seven
+        single-name 13:00 calls). Failures are retried with backoff
+        and are never cached, so a later window can still succeed.
+        """
+        cached = self._earnings_cache.get(day)
+        if cached is not None:
+            return set(cached)
+        payload = None
+        for attempt, backoff in enumerate((0.0, 2.0, 5.0)):
+            if backoff:
+                await asyncio.sleep(backoff)
+            try:
+                response = await client.get(
+                    NASDAQ_BASE + "/calendar/earnings",
+                    params={"date": day.isoformat()},
+                    headers={"User-Agent": "Mozilla/5.0",
+                             "Accept": "application/json"},
+                    timeout=20.0)
+                response.raise_for_status()
+                payload = response.json()
+                break
+            except Exception as exc:  # noqa: BLE001 - caller decides
+                _LOG.warning(
+                    "stock earnings calendar fetch failed day=%s "
+                    "attempt=%s error=%s", day, attempt + 1,
+                    type(exc).__name__)
+                continue
+        if payload is None:
             return None
         rows = (payload.get("data") or {}).get("earningsCalendar") or []
         symbols = {str(r.get("symbol") or "").upper() for r in rows
                    if isinstance(r, dict)}
         symbols.discard("")
+        self._earnings_cache[day] = set(symbols)
         return symbols
 
     # -- issuance --------------------------------------------------------------

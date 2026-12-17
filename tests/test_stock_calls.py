@@ -292,3 +292,64 @@ def test_prior_close_from_bars_picks_last_bar_before_the_day():
     assert prior_close_from_bars(bars, date(2026, 11, 27)) == 100.0
     assert prior_close_from_bars(bars, date(2026, 11, 26)) is None
     assert prior_close_from_bars([], date(2026, 12, 1)) is None
+
+
+# -- earnings calendar fetch: day cache + retries (2026-12-17 fix) -------
+
+
+class _EarningsResponse:
+    def __init__(self, payload):
+        self._payload = payload
+        self.status_code = 200
+
+    def json(self):
+        return self._payload
+
+    def raise_for_status(self):
+        assert self.status_code == 200
+
+
+class _FlakyEarningsClient:
+    """Fails the first ``failures`` earnings gets, then succeeds."""
+
+    def __init__(self, failures):
+        self.failures = failures
+        self.calls = 0
+
+    async def get(self, url, params=None, headers=None, timeout=None):
+        assert "calendar/earnings" in url
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise TimeoutError("read timed out")
+        return _EarningsResponse({"data": {"earningsCalendar": [
+            {"symbol": "NVDA"}, {"symbol": "abc"}]}})
+
+
+async def test_earnings_fetch_retries_then_succeeds(tmp_path):
+    calls = StockCalls(_store(tmp_path))
+    client = _FlakyEarningsClient(failures=2)
+    symbols = await calls.fetch_earnings_symbols(client, DAY)
+    assert symbols == {"NVDA", "ABC"}
+    assert client.calls == 3
+
+
+async def test_earnings_fetch_cached_for_the_day(tmp_path):
+    calls = StockCalls(_store(tmp_path))
+    client = _FlakyEarningsClient(failures=0)
+    first = await calls.fetch_earnings_symbols(client, DAY)
+    # The endpoint dies after the morning window: the afternoon
+    # window must reuse the cached calendar, never re-fetch.
+    client.failures = 99
+    second = await calls.fetch_earnings_symbols(client, DAY)
+    assert second == first == {"NVDA", "ABC"}
+    assert client.calls == 1
+
+
+async def test_earnings_fetch_failure_is_not_cached(tmp_path):
+    calls = StockCalls(_store(tmp_path))
+    client = _FlakyEarningsClient(failures=99)
+    assert await calls.fetch_earnings_symbols(client, DAY) is None
+    assert client.calls == 3
+    client.failures = 3  # endpoint recovers on the next window's try
+    assert await calls.fetch_earnings_symbols(client, DAY) == {
+        "NVDA", "ABC"}

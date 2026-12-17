@@ -514,6 +514,20 @@ def largest_sets(top: int = 3) -> list[tuple[str, int, int]]:
                 namespace = getattr(obj, "__dict__", None)
             if isinstance(namespace, dict):
                 dict_owners.setdefault(id(namespace), type(obj).__name__)
+        # Live stacks last: a set held as a cellvar/local of a frame
+        # that is EXECUTING on some thread (a long-running worker, a
+        # to_thread job) is reachable no other way -- frames are not
+        # GC objects and a running coroutine's frame is not suspended
+        # under its task. The second live catch (2026-12-17T16:19Z,
+        # set:cell(closure)=64MB/2390099) survived the closure and
+        # suspended-frame scans, which leaves exactly this shape.
+        with suppress(Exception):
+            for frame in list(sys._current_frames().values()):
+                depth = 0
+                while frame is not None and depth < 64:
+                    _scan_frame(frame)
+                    frame = frame.f_back
+                    depth += 1
     except Exception:  # noqa: BLE001 - owner naming is best-effort
         _LOG.warning("RivaL memory largest_sets owner map failed",
                      exc_info=True)

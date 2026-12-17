@@ -863,3 +863,39 @@ def test_largest_sets_names_a_suspended_generator_cellvar_set():
     assert any(label.startswith("set:frame:") and "probe" in label
                for label in labels), labels
     del gen
+
+
+def test_largest_sets_names_a_set_on_another_threads_live_stack():
+    """A set held as a cellvar of a function EXECUTING on a worker
+    thread: its frame is on no GC list and under no task -- only the
+    live-stack scan (sys._current_frames) can name it. This is the
+    shape the 2026-12-17T16:19Z catch (set:cell(closure), unnamed)
+    reduced to."""
+    import threading
+
+    from parlay_bot.discord_app.memory_receipt import largest_sets
+
+    ready = threading.Event()
+    release = threading.Event()
+
+    def worker():
+        hoard = set(range(300_000))
+
+        def inner():
+            return len(hoard)
+
+        ready.set()
+        release.wait(30)
+        return inner
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    try:
+        assert ready.wait(10)
+        found_list = largest_sets(top=50)
+    finally:
+        release.set()
+        thread.join(10)
+    labels = [label for label, _size, _n in found_list]
+    assert any(label.startswith("set:frame:") and "worker" in label
+               for label in labels), labels

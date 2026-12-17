@@ -76,6 +76,7 @@ from parlay_bot.perpetuals.polymarket_learning import (
     polymarket_scheduled_fee_rate,
 )
 from parlay_bot.perpetuals.polymarket_trigger import _table_columns
+from parlay_bot.storage.query_scope import no_parallel_queries
 
 STATES = ("ok", "cold", "no_weights", "missing_features", "error")
 
@@ -539,6 +540,27 @@ class TriggerLearnerMeasurement:
     def record_missing_reads(self, *, limit: int = 500,
                              grace_seconds: int = ASOF_GRACE_SECONDS
                              ) -> dict:
+        # No-parallel scope for every borrow this sweep makes: the
+        # missing-reads anti-join below plans as a parallel hash join,
+        # and each parallel plan's DSM segments live in /dev/shm on the
+        # database host (dynamic_shared_memory_type=posix). Phase-aligned
+        # with the composed sweep on the same 120 s cadence, its plans
+        # exhausted that space — the DiskFull (53100) failures recorded
+        # against this sweep on 2026-12-16 (25 in one hour, measured
+        # reproduction: 5 of 8 concurrent parallel runs failed, 16 of 16
+        # sequential runs passed). The scope makes each checkout run
+        # SET LOCAL max_parallel_workers_per_gather = 0: same rows, same
+        # math, no Gather, no DSM. It covers both entry points — the
+        # periodic sweep and the ingest after_apply callback call this
+        # one method — and dies with each borrow's transaction (see
+        # query_scope; same mechanism as polymarket_lag, PR #994).
+        with no_parallel_queries():
+            return self._record_missing_reads(
+                limit=limit, grace_seconds=grace_seconds)
+
+    def _record_missing_reads(self, *, limit: int = 500,
+                              grace_seconds: int = ASOF_GRACE_SECONDS
+                              ) -> dict:
         """As-of reads for every trigger call that has none yet —
         watcher-origin fires and in-bot orphans alike, any variant.
         Fires younger than the grace window are left for the

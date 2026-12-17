@@ -5,10 +5,13 @@ The shared database keeps parallel-query DSM segments in /dev/shm
 exhausting it — the recurring DiskFull (SQLSTATE 53100) saturation
 episodes under owner polymarket_lag.learn. The fix is a scope, not a
 global setting: checkouts made inside ``no_parallel_queries`` run
-``SET LOCAL max_parallel_workers_per_gather = 0``, and the learner's
-learn/forecast path is the only caller in that scope. These tests pin
-both halves — applied on the learner's borrows, absent everywhere else,
-and gone from the pooled connection once the borrow ends.
+``SET LOCAL max_parallel_workers_per_gather = 0``. The learner's
+learn/forecast path was the first caller in that scope; the
+trigger-measurement, composed, and learner-race sweeps opted in later
+after their own DiskFull episode (2026-12-16) — their borrows are
+pinned in test_sweeps_no_parallel.py. These tests pin the learner's
+half — applied on its borrows, absent on its other paths, and gone
+from the pooled connection once the borrow ends.
 """
 from __future__ import annotations
 

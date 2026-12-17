@@ -97,6 +97,7 @@ from parlay_bot.perpetuals.polymarket_learning import (
     polymarket_scheduled_fee_rate,
 )
 from parlay_bot.perpetuals.polymarket_trigger import MODEL as PROPOSER_MODEL
+from parlay_bot.storage.query_scope import no_parallel_queries
 
 _LOG = logging.getLogger(__name__)
 
@@ -420,6 +421,20 @@ class LearnerRaceRecorder:
         return frozen["state"] if cur.rowcount > 0 else None
 
     def race_pending(self, *, limit: int = 5000) -> dict:
+        # No-parallel scope, same reasoning as the trigger measurement
+        # sweep (see polymarket_trigger_measurement.record_missing_reads):
+        # this sweep runs inside the composed loop in the same minute
+        # as the two parallel sweeps whose DSM segments exhausted
+        # /dev/shm on the database host in the 2026-12-16 DiskFull
+        # (53100) episode — its one recorded failure that hour was
+        # collateral, its own plan sequential at probe time. The scope
+        # keeps it DSM-free by construction as the tables grow (the
+        # planner can flip this anti-join parallel) and covers its
+        # freeze/status borrows too.
+        with no_parallel_queries():
+            return self._race_pending(limit=limit)
+
+    def _race_pending(self, *, limit: int = 5000) -> dict:
         """Sweep: freeze once if needed, then pair every composed
         decision that has no race row yet. Deterministic in the
         frozen side — the frozen weights never move, so a replayed

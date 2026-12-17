@@ -99,6 +99,7 @@ from parlay_bot.perpetuals.polymarket_learning import (
 )
 from parlay_bot.perpetuals.polymarket_trigger import MODEL as PROPOSER_MODEL
 from parlay_bot.perpetuals.polymarket_trigger import _table_columns
+from parlay_bot.storage.query_scope import no_parallel_queries
 
 _LOG = logging.getLogger(__name__)
 
@@ -578,6 +579,18 @@ class PolymarketComposedEngine:
         return self._compose_row(read, call)
 
     def compose_pending(self, *, limit: int = 5000) -> dict:
+        # No-parallel scope, same reasoning as the trigger measurement
+        # sweep (see polymarket_trigger_measurement.record_missing_reads):
+        # the pending-decisions anti-join plans as a parallel Gather
+        # Merge, its DSM segments live in /dev/shm on the database host,
+        # and this loop is phase-aligned with that sweep on the same
+        # 120 s cadence — together they exhausted the space in the
+        # 2026-12-16 DiskFull (53100) episode. Sequential plans return
+        # the same rows; the scope dies with each borrow's transaction.
+        with no_parallel_queries():
+            return self._compose_pending(limit=limit)
+
+    def _compose_pending(self, *, limit: int = 5000) -> dict:
         """Replay: compose every base-variant S2 read that has no
         decision yet (the S2 backlog, watcher-raced fires, restarts).
         Deterministic — a decision is a pure function of the recorded

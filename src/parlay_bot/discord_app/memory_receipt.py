@@ -409,26 +409,47 @@ def _set_owner(target, dict_owners: dict[int, str],
             # third live catch (2026-12-17T17:07Z, still just
             # "cell(closure)") proved the holder is none of the shapes
             # the map scans reach, so ask the cell directly.
+            cell_referrers: list = []
             with suppress(Exception):
-                for cell_ref in gc.get_referrers(ref):
-                    if isinstance(cell_ref, _types.FunctionType):
-                        mod = cell_ref.__module__.rsplit(".", 1)[-1]
-                        return f"closure:{mod}.{cell_ref.__qualname__}"
-                    cell_frame = None
-                    if isinstance(cell_ref, _types.FrameType):
-                        cell_frame = cell_ref
-                    elif isinstance(cell_ref, _types.GeneratorType):
-                        cell_frame = cell_ref.gi_frame
-                    elif isinstance(cell_ref, _types.CoroutineType):
-                        cell_frame = cell_ref.cr_frame
-                    elif isinstance(cell_ref, _types.AsyncGeneratorType):
-                        cell_frame = cell_ref.ag_frame
-                    if cell_frame is not None:
-                        mod = cell_frame.f_globals.get(
-                            "__name__", "?").rsplit(".", 1)[-1]
-                        return f"frame:{mod}.{cell_frame.f_code.co_name}"
+                cell_referrers = gc.get_referrers(ref)
+            for cell_ref in cell_referrers:
+                if isinstance(cell_ref, _types.FunctionType):
+                    mod = cell_ref.__module__.rsplit(".", 1)[-1]
+                    return f"closure:{mod}.{cell_ref.__qualname__}"
+                cell_frame = None
+                if isinstance(cell_ref, _types.FrameType):
+                    cell_frame = cell_ref
+                elif isinstance(cell_ref, _types.GeneratorType):
+                    cell_frame = cell_ref.gi_frame
+                elif isinstance(cell_ref, _types.CoroutineType):
+                    cell_frame = cell_ref.cr_frame
+                elif isinstance(cell_ref, _types.AsyncGeneratorType):
+                    cell_frame = cell_ref.ag_frame
+                if cell_frame is not None:
+                    mod = cell_frame.f_globals.get(
+                        "__name__", "?").rsplit(".", 1)[-1]
+                    return f"frame:{mod}.{cell_frame.f_code.co_name}"
+                if isinstance(cell_ref, tuple):
+                    # A function's __closure__ is a tuple of cells: the
+                    # tuple, not the function, is the cell's immediate
+                    # referrer. Hop once more to the function holding
+                    # that tuple. (Fourth live catch, 2026-12-17T18:14Z:
+                    # set:cell(closure)=64MB/2415355, still unnamed.)
+                    with suppress(Exception):
+                        for tup_ref in gc.get_referrers(cell_ref):
+                            if isinstance(tup_ref, _types.FunctionType):
+                                mod = tup_ref.__module__.rsplit(".", 1)[-1]
+                                return (f"closure:{mod}."
+                                        f"{tup_ref.__qualname__}")
             if not weak:
-                weak = "cell(closure)"
+                census: dict[str, int] = {}
+                for cell_ref in cell_referrers:
+                    name = type(cell_ref).__name__
+                    census[name] = census.get(name, 0) + 1
+                detail = ",".join(
+                    f"{name}:{count}"
+                    for name, count in sorted(census.items())[:6])
+                weak = f"cell(closure)[{detail}]" if detail else "cell(closure)"
             continue
         if isinstance(ref, (list, tuple, set, frozenset)):
             if not weak:

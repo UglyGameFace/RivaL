@@ -226,6 +226,63 @@ POLY_DUD_SERIES: tuple[PolyStockSpec, ...] = (
     PolyStockSpec("AAPL", 10380, "aapl-daily-up-down"),
 )
 
+
+@dataclass(frozen=True)
+class VenuePausedSeries:
+    """A series the VENUE stopped publishing, on measured evidence.
+
+    ``last_published`` is the last day the venue actually published
+    the series; ``stand_down_from`` is the first day the missing
+    alert stands down (the pause was confirmed by observation over
+    the days in between, during which the alert fired normally).
+    The stand-down is data-driven, never a permanent mute: it holds
+    only while the series' latest publication is still
+    ``last_published``. The moment the venue publishes a newer day,
+    the entry stops matching and normal alerting resumes on its own
+    (a resumed series that goes dark again alarms like any other).
+    """
+
+    family: str
+    underlying: str
+    last_published: date
+    stand_down_from: date
+
+
+# Venue-paused series (measured live through 2026-12-16, probe
+# FIX-REPORT-2-SPX-SPY): Polymarket stopped publishing the SPX/SPY
+# Daily Up/Down pair after 2026-12-10 -- series 10383 / 11303 top
+# out at 2026-12-10, no replacement exists, and the pair was still
+# dark on 2026-12-15/16 while the other seven names published. The
+# missing alert fired correctly on 2026-12-11/14/15; from 2026-12-16
+# the continued absence is a known-paused state, not a new fault.
+# The SPY closes-above ladder is NOT here: it resumed 2026-12-15
+# under series 13301 and collects normally.
+VENUE_PAUSED_SERIES: tuple[VenuePausedSeries, ...] = (
+    VenuePausedSeries("dud", "SPX", date(2026, 12, 10),
+                      date(2026, 12, 16)),
+    VenuePausedSeries("dud", "SPY", date(2026, 12, 10),
+                      date(2026, 12, 16)),
+)
+
+
+def venue_paused_entry(family: str, underlying: str, *,
+                       prior: date | None, day: date,
+                       ) -> VenuePausedSeries | None:
+    """The paused-series entry standing this alert down, if any.
+
+    Matches only when the series has published nothing newer than
+    the entry's evidence date (``prior`` is the latest publication
+    before ``day``) and the stand-down date has been reached.
+    """
+    if prior is None:
+        return None
+    for entry in VENUE_PAUSED_SERIES:
+        if (entry.family == family and entry.underlying == underlying
+                and prior <= entry.last_published
+                and day >= entry.stand_down_from):
+            return entry
+    return None
+
 # Closes Above ladders are discovered per underlying: the event slug is
 # not uniform across names (SPY uses "closes-above", NVDA/AAPL use
 # "close-above"), so both shapes are probed and whatever exists is kept.
@@ -1266,7 +1323,12 @@ CREATE INDEX IF NOT EXISTS idx_stock_book_snapshots_at
         venue outage that continues past one day must keep alarming
         every morning, not go quiet after the first miss. None found
         it and the series has not published at all in the window: not
-        a going concern; quiet.
+        a going concern; quiet. One exception to the ERROR: a series
+        registered in ``VENUE_PAUSED_SERIES`` whose latest
+        publication is still the entry's evidence date, on or after
+        the entry's stand-down date, is a known venue pause -- an
+        INFO line, no ERROR. A publication newer than the evidence
+        date voids the entry, so a resumed series alarms normally.
         """
         if via_slug and via_series and via_listing:
             return
@@ -1286,6 +1348,18 @@ CREATE INDEX IF NOT EXISTS idx_stock_book_snapshots_at
             return
         prior = latest_series_day_before(series_events, day)
         if prior is not None:
+            paused = venue_paused_entry(
+                family, underlying, prior=prior, day=day)
+            if paused is not None:
+                _LOG.info(
+                    "stock polymarket discovery known-paused "
+                    "family=%s underlying=%s day=%s: venue paused "
+                    "this series after %s (stand-down from %s); not "
+                    "an alert -- normal alerting resumes if the "
+                    "series publishes a newer day",
+                    family, underlying, day, paused.last_published,
+                    paused.stand_down_from)
+                return
             _LOG.error(
                 "ALERT stock polymarket discovery missing family=%s "
                 "underlying=%s day=%s: series last published on %s "

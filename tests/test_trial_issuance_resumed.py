@@ -40,6 +40,16 @@ the issuance funnel itself (model_competition.RETIRED_PROMOTION_*).
 Test (iii) now pins the retired state: a default cycle issues the
 live logistic and no retired-trial shadow rows. Settlement and
 grading of already-issued forecasts are untouched, as before.
+
+Update 2026-12-17 (Model Lab refill resumed): the 2026-12-08 freeze
+on the lab intake was conditioned on the registered late-window test
+finishing under its frozen rules; that lane was retired on
+2026-12-15, and by 2026-12-17 the lab roster had drained to 1 active
+design of 12 slots with only 15 designs ever tried out of 6,480
+combinations per timeframe -- a pipeline that opens nothing can
+never produce a candidate. rival_lab_refill_enabled therefore
+defaults ON again. The scheduled-variants intake stays frozen, and
+no passing bar or promotion gate changes.
 """
 from __future__ import annotations
 
@@ -71,9 +81,11 @@ def test_config_defaults_freeze_the_variation_intakes(monkeypatch):
     for name in _FLAG_ENV:
         monkeypatch.delenv(name, raising=False)
     settings = Settings(_env_file=None)
-    # The 2026-12-08 variation freeze closes the two new-variation
-    # intakes at the shipped defaults.
-    assert settings.rival_lab_refill_enabled is False
+    # The 2026-12-08 variation freeze closed the two new-variation
+    # intakes at the shipped defaults. The Model Lab intake resumed
+    # 2026-12-17 (see the module docstring); the scheduled-variants
+    # intake stays frozen.
+    assert settings.rival_lab_refill_enabled is True
     assert settings.rival_scheduled_variants_enabled is False
     # Track 1 convergence collection stays on, untouched.
     assert settings.rival_convergence_quotes_enabled is True

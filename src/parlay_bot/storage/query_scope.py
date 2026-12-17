@@ -59,20 +59,24 @@ _statement_timeout_ms: contextvars.ContextVar[int | None] = contextvars.ContextV
     "rival_statement_timeout_ms", default=None,
 )
 
-# Parallel-query opt-out, for the one measured case where a parallel plan
-# is itself the fault: the Polymarket odds-lag learner's batch read. The
-# shared database runs with dynamic_shared_memory_type=posix, so every
-# parallel worker's dynamic shared-memory segment lives in /dev/shm on the
-# database host, and the learner's recurring parallel plans were exhausting
-# it — the DiskFull (SQLSTATE 53100) saturation episodes recorded against
-# owner polymarket_lag.learn (diagnosis 2026-12-05; ~40 episodes Dec 9-11).
-# A checkout made while this scope is active runs
-# ``SET LOCAL max_parallel_workers_per_gather = 0`` (see
-# PostgresDatabase.connect), so the borrower's transaction can plan no
-# Gather node and allocates no DSM segment. SET LOCAL dies with the
+# Parallel-query opt-out, for the measured cases where a parallel plan
+# is itself the fault. The shared database runs with
+# dynamic_shared_memory_type=posix, so every parallel worker's dynamic
+# shared-memory segment lives in /dev/shm on the database host. First
+# measured exhaustor: the Polymarket odds-lag learner's batch read — the
+# DiskFull (SQLSTATE 53100) saturation episodes recorded against owner
+# polymarket_lag.learn (diagnosis 2026-12-05; ~40 episodes Dec 9-11).
+# Second: the trigger-measurement and composed sweeps, phase-aligned on
+# the same 120 s cadence, whose parallel anti-joins exhausted it again
+# on 2026-12-16 (25 sweep failures in one hour; the learner-race sweep
+# in the same minute failed as collateral). A checkout made while this
+# scope is active runs ``SET LOCAL max_parallel_workers_per_gather = 0``
+# (see PostgresDatabase.connect), so the borrower's transaction can plan
+# no Gather node and allocates no DSM segment. SET LOCAL dies with the
 # transaction at checkin, exactly like the statement timeout, so the
-# setting can never leak to the pool's next borrower. Nothing else opts
-# in: every other path keeps the planner's default parallelism.
+# setting can never leak to the pool's next borrower. Only the measured
+# paths opt in; every other path keeps the planner's default
+# parallelism.
 _parallel_disabled: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "rival_parallel_disabled", default=False,
 )
@@ -89,8 +93,10 @@ def no_parallel_queries() -> Iterator[None]:
 
     Scoped to one block, like ``statement_timeout``: it follows the
     calling thread (and ``asyncio.to_thread`` calls it makes) for the
-    block only, then restores the previous value. Only the odds-lag
-    learner's learn/forecast path uses this — see polymarket_lag.
+    block only, then restores the previous value. Used by the odds-lag
+    learner's learn/forecast path (see polymarket_lag) and by the
+    trigger-measurement, composed, and learner-race sweeps (see
+    polymarket_trigger_measurement).
     """
     token = _parallel_disabled.set(True)
     try:

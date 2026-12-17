@@ -319,6 +319,176 @@ def container_census(top: int = CONTAINER_TOP) -> list[tuple[str, int]]:
     return sorted(best.items(), key=lambda kv: kv[1], reverse=True)[:top]
 
 
+def _set_owner(target, dict_owners: dict[int, str],
+               frame_owners: dict[int, str]) -> str:
+    """Best-effort owner label for one set object, from its referrers.
+
+    Names and structure only, never values. The byte census can say
+    "set+128.0" but cannot name the set; this names the first owner
+    found, strongest first: frame local, module global, instance
+    attribute, class attribute, closure cell, containing container.
+    Frame locals come from the caller's f_locals scan, not from
+    get_referrers: on CPython 3.11 a frame's fast locals are not
+    traversed as referrers until f_locals is materialized, so a set
+    held only in a running task's local has NO referrers at all --
+    measured locally while building this scan. Referrers inside this
+    module are the scan's own bookkeeping and are skipped.
+    """
+    import types as _types
+
+    label = frame_owners.get(id(target))
+    if label is not None:
+        return label
+    weak = ""
+    try:
+        referrers = gc.get_referrers(target)
+    except Exception:  # noqa: BLE001 - instrumentation must not break jobs
+        return "unknown"
+    for ref in referrers:
+        if isinstance(ref, _types.FrameType):
+            if ref.f_globals.get("__name__") == __name__:
+                continue
+            mod = ref.f_globals.get("__name__", "?").rsplit(".", 1)[-1]
+            return f"frame:{mod}.{ref.f_code.co_name}"
+        # A suspended generator/coroutine is a direct referrer of its
+        # frame's locals (its tp_traverse visits them) while the frame
+        # itself never appears in gc.get_objects() -- measured locally
+        # on CPython 3.11 while building this scan. An asyncio task's
+        # set lives exactly there, so name it through the frame.
+        frame = None
+        if isinstance(ref, _types.GeneratorType):
+            frame = ref.gi_frame
+        elif isinstance(ref, _types.CoroutineType):
+            frame = ref.cr_frame
+        elif isinstance(ref, _types.AsyncGeneratorType):
+            frame = ref.ag_frame
+        if frame is not None:
+            if frame.f_globals.get("__name__") == __name__:
+                continue
+            mod = frame.f_globals.get("__name__", "?").rsplit(".", 1)[-1]
+            return f"frame:{mod}.{frame.f_code.co_name}"
+        if isinstance(ref, type):
+            with suppress(Exception):
+                for key, value in list(vars(ref).items()):
+                    if value is target:
+                        return f"cls:{ref.__name__}.{key}"
+            continue
+        if isinstance(ref, dict):
+            owner = dict_owners.get(id(ref))
+            if owner is not None:
+                for key, value in list(ref.items()):
+                    if value is target:
+                        return f"{owner}.{key}"
+                # The set is a KEY of this dict, or nested one level
+                # down (a dict-of-sets value): name the dict's owner.
+                if any(value is target for value in ref.values()):
+                    return f"{owner}[]"
+                if target in ref:
+                    return f"{owner}<key>"
+                continue
+            if not weak:
+                weak = "dict"
+            continue
+        if isinstance(ref, _types.CellType):
+            # A closure cell: name the function that owns the cell.
+            with suppress(Exception):
+                for cell_ref in gc.get_referrers(ref):
+                    if isinstance(cell_ref, _types.FunctionType):
+                        mod = cell_ref.__module__.rsplit(".", 1)[-1]
+                        return f"closure:{mod}.{cell_ref.__qualname__}"
+            if not weak:
+                weak = "cell(closure)"
+            continue
+        if isinstance(ref, (list, tuple, set, frozenset)):
+            if not weak:
+                weak = f"in {type(ref).__name__}"
+            continue
+    return weak or "unknown"
+
+
+def largest_sets(top: int = 3) -> list[tuple[str, int, int]]:
+    """Largest live set/frozenset objects by table bytes, with owners.
+
+    Returns ``[(owner_label, bytes, len), ...]``, largest first. Only
+    sets whose table is at least 1 MB are named: below that a set
+    cannot carry a >=50 MB step. This scan exists because the
+    2026-12-16 -> 2026-12-17 steps were classified "set+62/+64/+128 MB"
+    by the byte census while every named holder stayed flat and the
+    container census (module globals, class attributes, instance
+    attributes only) never named a set above ~2k entries: the growing
+    set is held somewhere that census cannot see -- a frame local of a
+    running task, a closure, or nested inside another container.
+    Walking referrers of the largest set objects names it wherever it
+    lives. Fail-safe by section, like the rest of this module.
+    """
+    found: list[tuple[int, int, object]] = []
+    try:
+        for obj in gc.get_objects():
+            if type(obj) in (set, frozenset):
+                try:
+                    size = sys.getsizeof(obj)
+                except (TypeError, OverflowError):
+                    continue
+                if size >= MIB:
+                    found.append((size, id(obj), obj))
+    except Exception:  # noqa: BLE001 - instrumentation must not break jobs
+        _LOG.warning("RivaL memory largest_sets scan failed", exc_info=True)
+        return []
+    found.sort(key=lambda item: item[0], reverse=True)
+    if not found:
+        return []
+    candidates = {oid for _size, oid, _obj in found[:top]}
+    # One pass naming every module-global dict and instance __dict__
+    # by owner, so _set_owner can resolve a referrer dict in O(1);
+    # the same pass materializes frame locals to name sets held only
+    # in a running task's local variables (see _set_owner).
+    dict_owners: dict[int, str] = {}
+    frame_owners: dict[int, str] = {}
+    try:
+        for mod_name, module in list(sys.modules.items()):
+            if module is None:
+                continue
+            namespace = None
+            with suppress(Exception):
+                namespace = vars(module)
+            if isinstance(namespace, dict):
+                short = mod_name.rsplit(".", 1)[-1] if mod_name else "?"
+                dict_owners[id(namespace)] = f"mod:{short}"
+        import types as _types
+
+        for obj in gc.get_objects():
+            if isinstance(obj, _types.FrameType):
+                if obj.f_globals.get("__name__") == __name__:
+                    continue
+                namespace = None
+                with suppress(Exception):
+                    namespace = obj.f_locals
+                if isinstance(namespace, dict):
+                    mod = obj.f_globals.get("__name__", "?").rsplit(".", 1)[-1]
+                    for value in list(namespace.values()):
+                        if id(value) in candidates:
+                            frame_owners[id(value)] = (
+                                f"frame:{mod}.{obj.f_code.co_name}")
+                continue
+            namespace = None
+            with suppress(Exception):  # some objects raise on ANY getattr
+                namespace = getattr(obj, "__dict__", None)
+            if isinstance(namespace, dict):
+                dict_owners.setdefault(id(namespace), type(obj).__name__)
+    except Exception:  # noqa: BLE001 - owner naming is best-effort
+        _LOG.warning("RivaL memory largest_sets owner map failed",
+                     exc_info=True)
+    out: list[tuple[str, int, int]] = []
+    for size, _oid, obj in found[:top]:
+        kind = "frozenset" if type(obj) is frozenset else "set"
+        label = f"{kind}:{_set_owner(obj, dict_owners, frame_owners)}"
+        try:
+            out.append((label, size, len(obj)))
+        except Exception:  # noqa: BLE001 - a hostile len() must not break this
+            out.append((label, size, -1))
+    return out
+
+
 class MemoryReceipt:
     def __init__(self) -> None:
         self._last_counts: Counter | None = None
@@ -485,6 +655,17 @@ class MemoryReceipt:
                 combined = ", ".join(
                     f"{name}={n}" for name, n in containers[:CONTAINER_LOG_TOP])
                 _LOG.warning("RivaL memory containers %s", combined)
+            # The largest set objects ride on their OWN stored line,
+            # for the same 180-char reason: the byte census's repeated
+            # "set+64/+128 MB" step classifications (2026-12-16/17)
+            # named a type, never an owner, and neither the holders
+            # walk nor the container census can see a set held in a
+            # frame local or nested in another container.
+            big_sets = largest_sets()
+            if big_sets:
+                combined = ", ".join(
+                    f"{label}={size // MIB}MB/{n}" for label, size, n in big_sets)
+                _LOG.warning("RivaL memory largest_sets %s", combined)
         return line
 
 

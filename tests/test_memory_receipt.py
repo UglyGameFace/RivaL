@@ -750,3 +750,71 @@ def test_stored_receipt_emits_the_containers_line(monkeypatch, caplog):
              if r.getMessage().startswith("RivaL memory containers")]
     assert lines and "_Hoard.seen=" in lines[0]
     del hoard
+
+
+_BIG_GLOBAL_SET = set(range(300_000))
+
+
+class _SetHoard:
+    def __init__(self, n):
+        self.big = set(range(n))
+
+
+def test_largest_sets_names_an_instance_attribute_set():
+    from parlay_bot.discord_app.memory_receipt import largest_sets
+
+    hoard = _SetHoard(300_000)
+    try:
+        found = {label: (size, n) for label, size, n in largest_sets(top=50)}
+    finally:
+        del hoard
+    assert "_SetHoard.big" in " ".join(found), found
+    label = next(k for k in found if k.endswith("_SetHoard.big"))
+    assert label.startswith("set:")
+    assert found[label][1] == 300_000
+    assert found[label][0] >= 4 * 1024 * 1024  # 2^18 slots * 16 B table
+
+
+def test_largest_sets_names_a_module_global_set():
+    from parlay_bot.discord_app.memory_receipt import largest_sets
+
+    found = {label: (size, n) for label, size, n in largest_sets(top=50)}
+    label = next((k for k in found if k.endswith("_BIG_GLOBAL_SET")), None)
+    assert label is not None, found
+    assert label.startswith("set:mod:")
+    assert found[label][1] == 300_000
+
+
+def test_largest_sets_names_a_frame_local_set():
+    """A set held only in a suspended task's local: the production
+    shape (a running frame's fast locals are invisible to
+    get_referrers, but a suspended coroutine's frame is a live GC
+    object whose f_locals the scan materializes)."""
+    from parlay_bot.discord_app.memory_receipt import largest_sets
+
+    def probe():
+        local_hoard = set(range(300_000))
+        yield local_hoard  # suspend with the set in the frame locals
+
+    gen = probe()
+    next(gen)
+    found_list = largest_sets(top=50)
+    labels = [label for label, _size, _n in found_list]
+    assert any(label.startswith("set:frame:") and "probe" in label
+               for label in labels), labels
+    del gen
+
+
+def test_stored_receipt_emits_the_largest_sets_line(monkeypatch, caplog):
+    """On a stored receipt, the largest sets land on their own WARNING
+    line, so a "set+NN MB" byte classification gains a named owner in
+    durable storage."""
+    receipt = _receipt_with_readings(monkeypatch, [100, 130])
+    hoard = _SetHoard(300_000)
+    receipt.sample()  # baseline
+    with caplog.at_level(logging.WARNING, logger="parlay_bot.discord_app.memory_receipt"):
+        receipt.sample()  # grew_mb=30 -> stored at once
+    lines = [r.getMessage() for r in caplog.records
+             if r.getMessage().startswith("RivaL memory largest_sets")]
+    assert lines and "_SetHoard.big=" in lines[0], lines
+    del hoard

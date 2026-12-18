@@ -116,19 +116,30 @@ def parse_earnings_calendar(payload) -> set[str] | None:
     the ``data.earningsCalendar`` key the lane read from its first
     day does not exist in the payload, so every successful fetch
     parsed as an empty calendar). The legacy key is still accepted
-    as a defensive alternate. Returns None when the payload carries
-    no recognizable calendar: an unreadable shape is a failed fetch,
-    never an empty calendar -- an empty set is a claim about the
-    world and may only come from a calendar actually read.
+    as a defensive alternate. On days with no calendar at all
+    (weekends, holidays) the venue answers 200 with the full
+    envelope (``asOf``/``headers``) and ``rows: null`` -- that is a
+    calendar actually read, and it says nobody reports: an empty
+    set. Returns None only when the payload carries no recognizable
+    calendar (no ``rows`` key, no envelope): an unreadable shape is
+    a failed fetch, never an invented empty calendar.
     """
     if not isinstance(payload, dict):
         return None
     data = payload.get("data")
     if not isinstance(data, dict):
         return None
-    rows = data.get("rows")
-    if not isinstance(rows, list):
-        rows = data.get("earningsCalendar")
+    if "rows" in data:
+        rows = data["rows"]
+        if rows is None:
+            return set()
+        if isinstance(rows, list):
+            symbols = {str(r.get("symbol") or "").upper() for r in rows
+                       if isinstance(r, dict)}
+            symbols.discard("")
+            return symbols
+        return None
+    rows = data.get("earningsCalendar")
     if not isinstance(rows, list):
         return None
     symbols = {str(r.get("symbol") or "").upper() for r in rows

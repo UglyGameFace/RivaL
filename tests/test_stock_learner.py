@@ -8,7 +8,7 @@ an audit row per scope, fallback-reference rows never issue, pushes
 never teach, and the kill switch trips on a collapsed shadow score.
 """
 import json
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -285,6 +285,43 @@ async def test_capture_reference_earnings_timeout_passed(tmp_path):
     await learner.capture_reference(client, day=DAY)
     assert client.earnings_calls == 31
     assert client.earnings_timeouts == [10.0] * 31
+
+
+class _WeekendShapeClient(_FakeClient):
+    """Weekend/holiday dates answer with the venue's real
+    no-calendar shape (envelope present, rows null); NVDA reports
+    on day+7 only."""
+
+    async def get(self, url, params=None, headers=None, timeout=None):
+        if "calendar/earnings" in url:
+            self.earnings_calls += 1
+            self.earnings_timeouts.append(timeout)
+            target = date.fromisoformat(params["date"])
+            if target.weekday() >= 5:
+                return _FakeResponse({"data": {
+                    "asOf": target.isoformat(),
+                    "headers": {"symbol": "Symbol"}, "rows": None}})
+            if target == DAY + timedelta(days=7):
+                return _FakeResponse({"data": {"rows": [
+                    {"symbol": "NVDA"}]}})
+            return _FakeResponse({"data": {"rows": []}})
+        return await super().get(url, params=params, headers=headers,
+                                 timeout=timeout)
+
+
+async def test_capture_reference_sweep_crosses_weekends(tmp_path):
+    # Regression (2026-12-18): rows:null is the venue's legitimate
+    # no-calendar answer for weekends/holidays. Reading it as a
+    # failed fetch tripped the 2-failure circuit breaker on the
+    # first Saturday of every horizon, so the sweep never reached
+    # the dates where names actually report.
+    store = _store(tmp_path)
+    learner = StockLearner(store)
+    client = _WeekendShapeClient()
+    receipt = await learner.capture_reference(client, day=DAY)
+    assert client.earnings_calls == 31  # the full horizon completed
+    assert receipt["earnings"] == 1  # NVDA on day+7 was reached
+    assert learner._earnings_days("NVDA", DAY) == 7
 
 
 async def test_capture_reference_skips_sweep_when_fresh(tmp_path):

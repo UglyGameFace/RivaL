@@ -216,10 +216,26 @@ class _FakeResponse:
 
 
 class _FakeClient:
-    async def get(self, url, params=None, headers=None):
+    """Earnings outcomes scriptable per call: "ok" / "fail".
+
+    Once the plan is exhausted every earnings call succeeds.
+    """
+
+    def __init__(self, earnings_plan=()):
+        self._earnings_plan = list(earnings_plan)
+        self.earnings_calls = 0
+        self.earnings_timeouts = []
+
+    async def get(self, url, params=None, headers=None, timeout=None):
         if "cboe" in url:
             return _FakeResponse({"data": {"iv30": 18.0}})
         if "calendar/earnings" in url:
+            self.earnings_calls += 1
+            self.earnings_timeouts.append(timeout)
+            outcome = (self._earnings_plan.pop(0)
+                       if self._earnings_plan else "ok")
+            if outcome == "fail":
+                raise TimeoutError("nasdaq hung")
             return _FakeResponse({"data": {"earningsCalendar": [
                 {"symbol": "NVDA"}]}})
         return _FakeResponse({"chart": {"result": []}})
@@ -236,6 +252,59 @@ async def test_capture_reference_stores_iv_and_earnings(tmp_path):
     days = learner._earnings_days("NVDA", DAY)
     assert days is not None and 0 <= days <= 30
     assert learner._earnings_days("SPX", DAY) is None  # index: n/a
+
+
+async def test_capture_reference_earnings_fail_fast(tmp_path):
+    # Provider hanging on every date (2026-12-17): the sweep
+    # must stop after 2 consecutive failures instead of 31
+    # sequential timeouts, and bars/IV capture must proceed.
+    store = _store(tmp_path)
+    learner = StockLearner(store)
+    client = _FakeClient(earnings_plan=["fail"] * 31)
+    receipt = await learner.capture_reference(client, day=DAY)
+    assert client.earnings_calls == 2
+    assert receipt["earnings"] == 0
+    assert receipt["iv"] == 9
+
+
+async def test_capture_reference_single_failure_no_trip(tmp_path):
+    # One transient failure must not trip the breaker: the
+    # rest of the horizon still completes.
+    store = _store(tmp_path)
+    learner = StockLearner(store)
+    client = _FakeClient(earnings_plan=["ok", "fail", "ok"])
+    receipt = await learner.capture_reference(client, day=DAY)
+    assert client.earnings_calls == 31
+    assert receipt["earnings"] >= 1
+
+
+async def test_capture_reference_earnings_timeout_passed(tmp_path):
+    store = _store(tmp_path)
+    learner = StockLearner(store)
+    client = _FakeClient()
+    await learner.capture_reference(client, day=DAY)
+    assert client.earnings_calls == 31
+    assert client.earnings_timeouts == [10.0] * 31
+
+
+async def test_capture_reference_skips_sweep_when_fresh(tmp_path):
+    # A restart later the same ET day must not re-run the
+    # sweep when today's capture already stored rows.
+    store = _store(tmp_path)
+    learner = StockLearner(store)
+    learner.initialize()
+    today = datetime.now(ET).date()
+    with store.connect() as conn:
+        conn.execute(
+            "INSERT INTO rival_stock_earnings_dates"
+            " (underlying, earnings_date, fetched_at)"
+            " VALUES ('NVDA', ?, ?)",
+            (today.isoformat(),
+             datetime.now(UTC).isoformat()))
+    client = _FakeClient()
+    receipt = await learner.capture_reference(client, day=today)
+    assert client.earnings_calls == 0
+    assert receipt["iv"] == 9
 
 
 def test_vol_ratio_from_stored_bars(tmp_path):

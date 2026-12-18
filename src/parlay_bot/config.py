@@ -257,6 +257,16 @@ class Settings(BaseSettings):
     # longer presented as the call).
     rival_composed_engine_enabled: bool = Field(default=False)
     rival_composed_engine_callmaker: bool = Field(default=False)
+
+    # Workstream G stack sampler (2026-12-17): env-gated, OFF by
+    # default. While enabled, the bot samples thread and task stacks
+    # for ONE bounded window (max_samples captures, then it stops for
+    # the life of the process) and records the aggregate under the
+    # 'stack_sampler' runtime-diagnostics component. Diagnostic only;
+    # never spawned while off, never on the decision path.
+    rival_stack_sampler_enabled: bool = Field(default=False)
+    rival_stack_sampler_interval_seconds: int = Field(default=10, ge=2, le=120)
+    rival_stack_sampler_max_samples: int = Field(default=60, ge=5, le=600)
     polymarket_clob_api_key: SecretStr | None = Field(default=None)
     polymarket_clob_api_secret: SecretStr | None = Field(default=None)
     polymarket_clob_api_passphrase: SecretStr | None = Field(default=None)

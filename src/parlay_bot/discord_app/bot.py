@@ -326,6 +326,7 @@ class RivalDiscordClient(discord.Client):
         self._benefit_task: asyncio.Task[None] | None = None
         self._loop_watch_task: asyncio.Task[None] | None = None
         self._memory_task: asyncio.Task[None] | None = None
+        self._stack_sampler_task: asyncio.Task[None] | None = None
         self._container_census_task: asyncio.Task[None] | None = None
         self._board_receipt_task: asyncio.Task[None] | None = None
         self._context_task: asyncio.Task[None] | None = None
@@ -1736,6 +1737,14 @@ class RivalDiscordClient(discord.Client):
         if self._memory_task is None:
             self._memory_task = self._spawn_worker(
                 self._memory_receipt_loop(), name="rival-memory-receipt",
+            )
+        if (self._stack_sampler_task is None
+                and self.settings.rival_stack_sampler_enabled):
+            # Env-gated CPU-attribution sampler: bounded window, then
+            # it stops on its own. Deliberately NOT in the watchdog's
+            # restart list -- a finished sampler must stay finished.
+            self._stack_sampler_task = self._spawn_worker(
+                self._stack_sampler_loop(), name="rival-stack-sampler",
             )
         if self._container_census_task is None:
             self._container_census_task = self._spawn_worker(
@@ -5663,6 +5672,34 @@ class RivalDiscordClient(discord.Client):
             ),
         }
 
+    async def _stack_sampler_loop(self) -> None:
+        """One bounded stack-sampling window for CPU attribution.
+
+        Spawned only while RIVAL_STACK_SAMPLER_ENABLED is on. Samples
+        for the configured window, records the aggregate under the
+        'stack_sampler' diagnostics component, and ends; nothing
+        restarts it. Diagnostic only -- it reads stacks and writes one
+        diagnostics row, and touches nothing on the decision path.
+        """
+        from parlay_bot.discord_app.stack_sampler import run_stack_sampler
+
+        try:
+            payload = await run_stack_sampler(
+                self.store,
+                interval_seconds=float(
+                    self.settings.rival_stack_sampler_interval_seconds),
+                max_samples=int(self.settings.rival_stack_sampler_max_samples),
+                is_closed=self.is_closed)
+            _LOG.info(
+                "RivaL stack sampler window complete: samples=%s "
+                "status=%s; aggregate recorded under diagnostics "
+                "component 'stack_sampler'",
+                payload["samples"], payload["status"])
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - diagnostic only, never fatal
+            _LOG.warning("RivaL stack sampler unavailable", exc_info=True)
+
     async def _memory_receipt_loop(self) -> None:
         """Every 30 minutes, record what kinds of objects are accumulating."""
         from parlay_bot.discord_app.memory_receipt import MemoryReceipt
@@ -5857,6 +5894,7 @@ class RivalDiscordClient(discord.Client):
     )
     _AUXILIARY_TASK_ATTRS = (
         '_database_diagnostic_task', '_regression_task', '_acceptance_log_task',
+        '_stack_sampler_task',
     )
 
     async def close(self) -> None:

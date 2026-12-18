@@ -321,7 +321,9 @@ class _FlakyEarningsClient:
         self.calls += 1
         if self.calls <= self.failures:
             raise TimeoutError("read timed out")
-        return _EarningsResponse({"data": {"earningsCalendar": [
+        # The endpoint's real payload shape (measured 2026-12-18):
+        # rows live at data.rows.
+        return _EarningsResponse({"data": {"rows": [
             {"symbol": "NVDA"}, {"symbol": "abc"}]}})
 
 
@@ -353,3 +355,222 @@ async def test_earnings_fetch_failure_is_not_cached(tmp_path):
     client.failures = 3  # endpoint recovers on the next window's try
     assert await calls.fetch_earnings_symbols(client, DAY) == {
         "NVDA", "ABC"}
+
+
+# -- earnings calendar: parsing, persistence, prefetch (2026-12-18 fix) --
+
+
+def test_parse_earnings_calendar_shapes():
+    from parlay_bot.perpetuals.stock_thresholds import (
+        parse_earnings_calendar,
+    )
+    # The real payload shape: rows at data.rows.
+    assert parse_earnings_calendar({"data": {"rows": [
+        {"symbol": "nvda"}, {"symbol": "AAPL"}, {"symbol": ""},
+        {"name": "no symbol"}]}}) == {"NVDA", "AAPL"}
+    # A day with nobody reporting is an empty set, not a failure.
+    assert parse_earnings_calendar({"data": {"rows": []}}) == set()
+    # The legacy key is accepted as a defensive alternate.
+    assert parse_earnings_calendar({"data": {"earningsCalendar": [
+        {"symbol": "MSFT"}]}}) == {"MSFT"}
+    # Anything unreadable is a failed fetch (None), never an
+    # invented empty calendar.
+    assert parse_earnings_calendar({"data": {}}) is None
+    assert parse_earnings_calendar({"data": {"rows": None}}) is None
+    assert parse_earnings_calendar({"status": {"rCode": 400}}) is None
+    assert parse_earnings_calendar(None) is None
+    assert parse_earnings_calendar("not a dict") is None
+
+
+class _CalendarClient:
+    """Scriptable earnings endpoint; every other URL is an inert
+    Yahoo chart response (Yahoo was healthy on 2026-12-18 -- only
+    the Nasdaq endpoint was dead).
+
+    ``calendars`` maps ISO date -> symbols served for that date;
+    ``dead`` makes every earnings request raise (the Dec-18 shape:
+    the endpoint tarpits and no fetch succeeds all day).
+    """
+
+    def __init__(self, calendars=None, dead=False):
+        self.calendars = calendars or {}
+        self.dead = dead
+        self.earnings_calls = []  # (date, headers) per attempt
+
+    async def get(self, url, params=None, headers=None, timeout=None):
+        if "calendar/earnings" in url:
+            self.earnings_calls.append((params["date"], headers))
+            if self.dead:
+                raise TimeoutError("read timed out")
+            symbols = self.calendars.get(params["date"], [])
+            return _EarningsResponse({"data": {"rows": [
+                {"symbol": s} for s in symbols]}})
+        return _EarningsResponse({"chart": {"result": []}})
+
+
+async def test_earnings_fetch_sends_browser_headers(tmp_path):
+    # Nasdaq tarpits non-browser header shapes (measured
+    # 2026-12-18): the fix must keep sending the full browser set.
+    calls = StockCalls(_store(tmp_path))
+    client = _CalendarClient({DAY.isoformat(): ["NVDA"]})
+    assert await calls.fetch_earnings_symbols(client, DAY) == {"NVDA"}
+    _day, headers = client.earnings_calls[0]
+    assert "Chrome" in headers["User-Agent"]
+    assert headers["Sec-Fetch-Site"] == "same-origin"
+    assert headers["Sec-Fetch-Mode"] == "cors"
+    assert headers["Sec-Fetch-Dest"] == "empty"
+
+
+async def test_earnings_fetch_persists_calendar(tmp_path):
+    store = _store(tmp_path)
+    calls = StockCalls(store)
+    client = _CalendarClient({DAY.isoformat(): ["NVDA", "abc"]})
+    assert await calls.fetch_earnings_symbols(client, DAY) == {
+        "NVDA", "ABC"}
+    persisted = calls._read_persisted_earnings_calendar(DAY)
+    assert persisted is not None
+    symbols, fetched_at, source = persisted
+    assert symbols == {"NVDA", "ABC"}
+    assert fetched_at  # a real stamp, recorded at fetch time
+    assert source == "nasdaq"
+
+
+async def test_earnings_calendar_survives_restart_and_outage(tmp_path):
+    # The 2026-12-18 shape: the endpoint is dead all day and the
+    # container restarts (17:46Z) -- the in-memory cache is gone,
+    # so the persisted copy is the only thing standing between
+    # issuance and a burned day.
+    store = _store(tmp_path)
+    morning = StockCalls(store)
+    live = _CalendarClient({DAY.isoformat(): ["AAPL"]})
+    assert await morning.fetch_earnings_symbols(live, DAY) == {"AAPL"}
+    restarted = StockCalls(store)  # fresh instance, empty memory
+    dead = _CalendarClient(dead=True)
+    assert await restarted.fetch_earnings_symbols(dead, DAY) == {"AAPL"}
+
+
+async def test_earnings_failure_never_overwrites_persisted(tmp_path):
+    store = _store(tmp_path)
+    calls = StockCalls(store)
+    live = _CalendarClient({DAY.isoformat(): ["NVDA"]})
+    assert await calls.fetch_earnings_symbols(live, DAY) == {"NVDA"}
+    # Age the stored copy: a calendar fetched days earlier for
+    # this date is still the valid copy for the date.
+    with store.connect() as conn:
+        conn.execute(
+            "UPDATE rival_stock_earnings_calendar SET fetched_at=? "
+            "WHERE day=?", ("2026-11-28T12:00:00+00:00", DAY.isoformat()))
+    restarted = StockCalls(store)
+    dead = _CalendarClient(dead=True)
+    assert await restarted.fetch_earnings_symbols(dead, DAY) == {"NVDA"}
+    symbols, fetched_at, _source = \
+        restarted._read_persisted_earnings_calendar(DAY)
+    assert symbols == {"NVDA"}
+    assert fetched_at == "2026-11-28T12:00:00+00:00"  # untouched
+
+
+async def test_earnings_fail_closed_only_with_no_copy_anywhere(tmp_path):
+    store = _store(tmp_path)
+    calls = StockCalls(store)
+    dead = _CalendarClient(dead=True)
+    assert await calls.fetch_earnings_symbols(dead, DAY) is None
+    # And the failures wrote nothing: fail-closed stays honest.
+    assert calls._read_persisted_earnings_calendar(DAY) is None
+
+
+async def test_prefetch_populates_today_and_next_trading_day(tmp_path):
+    store = _store(tmp_path)
+    calls = StockCalls(store)
+    friday = date(2026, 12, 18)
+    monday = date(2026, 12, 21)
+    client = _CalendarClient({
+        friday.isoformat(): ["CCL"], monday.isoformat(): ["PAYX"]})
+    receipt = await calls.prefetch_earnings(client, day=friday)
+    # Friday's prefetch persists Monday's calendar too -- the
+    # weekend cannot strand Monday morning.
+    assert receipt == {friday.isoformat(): "fetched",
+                       monday.isoformat(): "fetched"}
+    assert calls._read_persisted_earnings_calendar(friday)[0] == {"CCL"}
+    assert calls._read_persisted_earnings_calendar(monday)[0] == {"PAYX"}
+    assert calls._read_persisted_earnings_calendar(
+        date(2026, 12, 19)) is None  # no weekend dates fetched
+    assert calls._read_persisted_earnings_calendar(
+        date(2026, 12, 20)) is None
+    # A second prefetch finds both copies and fetches nothing.
+    calls2 = StockCalls(store)
+    receipt = await calls2.prefetch_earnings(client, day=friday)
+    assert receipt == {friday.isoformat(): "persisted",
+                       monday.isoformat(): "persisted"}
+    assert len(client.earnings_calls) == 2
+
+
+async def test_prefetch_failure_is_a_receipt_not_a_crash(tmp_path):
+    calls = StockCalls(_store(tmp_path))
+    dead = _CalendarClient(dead=True)
+    receipt = await calls.prefetch_earnings(
+        dead, day=date(2026, 12, 18))
+    assert receipt == {"2026-12-18": "failed", "2026-12-21": "failed"}
+
+
+def _seed_kalshi_and_name(store):
+    _seed_kalshi(store)
+    recorder = StockThresholdsRecorder(store)
+    market = _poly_market()
+    row = poly_market_row("NVDA", "dud", "nvda-daily-up-down",
+                          _poly_event(market), market)
+    recorder.record_rows([row], snapshot_at=T1000)
+    recorder.record_underlyings(
+        [{"underlying": "NVDA", "level": 180.0, "source": "yahoo_chart"}],
+        snapshot_at=T0930)
+    return row
+
+
+async def test_issuance_after_restart_uses_persisted_calendar(tmp_path):
+    # Dec-18 replay: prior prefetch persisted today's calendar,
+    # the endpoint is dead all day, the container restarted --
+    # single names must still issue from the persisted copy.
+    store = _store(tmp_path)
+    row = _seed_kalshi_and_name(store)
+    before = StockCalls(store)
+    live = _CalendarClient({DAY.isoformat(): ["AAPL"]})
+    assert await before.fetch_earnings_symbols(live, DAY) == {"AAPL"}
+    restarted = StockCalls(store)
+    dead = _CalendarClient(dead=True)
+    receipt = await restarted.issue(
+        dead, now=T1000, earnings=None,
+        vols={"SPX": 0.01, "NVDA": 0.02})
+    assert receipt["issued"] == 2  # Kalshi SPX + NVDA
+    assert row["market_id"] not in receipt["skipped"]
+
+
+async def test_issuance_blackout_from_persisted_calendar(tmp_path):
+    # The persisted copy is a real calendar, not a rubber stamp:
+    # a name on it is still blacked out after a restart + outage.
+    store = _store(tmp_path)
+    row = _seed_kalshi_and_name(store)
+    before = StockCalls(store)
+    live = _CalendarClient({DAY.isoformat(): ["NVDA"]})
+    assert await before.fetch_earnings_symbols(live, DAY) == {"NVDA"}
+    restarted = StockCalls(store)
+    dead = _CalendarClient(dead=True)
+    receipt = await restarted.issue(
+        dead, now=T1000, earnings=None,
+        vols={"SPX": 0.01, "NVDA": 0.02})
+    assert receipt["issued"] == 1  # Kalshi SPX only
+    assert receipt["skipped"][row["market_id"]] == "earnings_blackout"
+
+
+async def test_issuance_fail_closed_with_dead_endpoint_and_no_copy(
+        tmp_path):
+    # The honest limit: endpoint dead AND nothing persisted --
+    # single names still fail closed, indices still issue.
+    store = _store(tmp_path)
+    row = _seed_kalshi_and_name(store)
+    calls = StockCalls(store)
+    dead = _CalendarClient(dead=True)
+    receipt = await calls.issue(
+        dead, now=T1000, earnings=None,
+        vols={"SPX": 0.01, "NVDA": 0.02})
+    assert receipt["issued"] == 1
+    assert receipt["skipped"][row["market_id"]] == \
+        "earnings_calendar_unavailable_fail_closed"

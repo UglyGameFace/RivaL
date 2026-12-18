@@ -387,9 +387,11 @@ class StockLearner:
 
         from parlay_bot.perpetuals.stock_thresholds import (
             NASDAQ_BASE,
+            NASDAQ_BROWSER_HEADERS,
             YAHOO_BASE,
             YAHOO_FALLBACK_BASE,
             YAHOO_UNDERLYINGS,
+            parse_earnings_calendar,
         )
 
         self.initialize()
@@ -441,7 +443,13 @@ class StockLearner:
         # per capture. Now: skip the sweep if today's capture
         # already stored rows, cap each request at 10 s, stop
         # after 2 consecutive failures keeping the partial
-        # horizon, and log one summary WARNING.
+        # horizon, and log one summary WARNING. The hang itself
+        # was Nasdaq's bot filter tarpitting the bare header
+        # shape (measured 2026-12-18): the sweep sends the full
+        # browser header set and parses data.rows via the shared
+        # parser -- do not "simplify" either; the old
+        # earningsCalendar key never existed in the payload, so
+        # this sweep stored nothing on its successful days.
         if await asyncio.to_thread(self._earnings_captured_on, day):
             _LOG.info("stock earnings sweep skipped day=%s"
                       " already captured", day)
@@ -455,11 +463,12 @@ class StockLearner:
                     response = await client.get(
                         NASDAQ_BASE + "/calendar/earnings",
                         params={"date": target.isoformat()},
-                        headers={"User-Agent": "Mozilla/5.0",
-                                 "Accept": "application/json"},
+                        headers=dict(NASDAQ_BROWSER_HEADERS),
                         timeout=10.0)
                     response.raise_for_status()
-                    payload = response.json()
+                    symbols = parse_earnings_calendar(response.json())
+                    if symbols is None:
+                        raise ValueError("unreadable earnings payload")
                 except Exception as exc:  # noqa: BLE001 - partial
                     consecutive_failures += 1
                     if first_error is None:
@@ -469,13 +478,9 @@ class StockLearner:
                     continue
                 consecutive_failures = 0
                 fetched += 1
-                rows = (payload.get("data") or {}).get(
-                    "earningsCalendar") or []
-                for row in rows:
-                    if isinstance(row, dict):
-                        symbol = str(row.get("symbol") or "").upper()
-                        if symbol in SINGLE_NAMES:
-                            names.add((symbol, target.isoformat()))
+                for symbol in symbols:
+                    if symbol in SINGLE_NAMES:
+                        names.add((symbol, target.isoformat()))
             if first_error is not None:
                 _LOG.warning(
                     "stock earnings horizon fetch incomplete"

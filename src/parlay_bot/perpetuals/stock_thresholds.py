@@ -86,6 +86,56 @@ YAHOO_FALLBACK_BASE = "https://query2.finance.yahoo.com/v8/finance/chart"
 NASDAQ_BASE = "https://api.nasdaq.com/api"
 ET = ZoneInfo("America/New_York")
 
+# Nasdaq's API sits behind a bot filter that tarpits requests whose
+# headers do not look like a real browser: the connection is accepted
+# and never answered (measured 2026-12-18 from inside the production
+# container: the bare shape -- User-Agent "Mozilla/5.0", Accept
+# application/json -- timed out on every attempt, while this full
+# browser set returned 200 in ~0.1s on every attempt; the load-bearing
+# pair is the full Chrome UA string plus the Sec-Fetch-* trio). Every
+# Nasdaq request the lane makes sends this set.
+NASDAQ_BROWSER_HEADERS: dict[str, str] = {
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                   "AppleWebKit/537.36 (KHTML, like Gecko) "
+                   "Chrome/131.0.0.0 Safari/537.36"),
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Accept-Encoding": "gzip, deflate, br",
+    "Referer": "https://api.nasdaq.com/market-activity/earnings",
+    "Origin": "https://api.nasdaq.com",
+    "Sec-Fetch-Site": "same-origin",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Dest": "empty",
+}
+
+
+def parse_earnings_calendar(payload) -> set[str] | None:
+    """Reporting symbols from a Nasdaq earnings-calendar payload.
+
+    The endpoint's rows live at ``data.rows`` (measured 2026-12-18;
+    the ``data.earningsCalendar`` key the lane read from its first
+    day does not exist in the payload, so every successful fetch
+    parsed as an empty calendar). The legacy key is still accepted
+    as a defensive alternate. Returns None when the payload carries
+    no recognizable calendar: an unreadable shape is a failed fetch,
+    never an empty calendar -- an empty set is a claim about the
+    world and may only come from a calendar actually read.
+    """
+    if not isinstance(payload, dict):
+        return None
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return None
+    rows = data.get("rows")
+    if not isinstance(rows, list):
+        rows = data.get("earningsCalendar")
+    if not isinstance(rows, list):
+        return None
+    symbols = {str(r.get("symbol") or "").upper() for r in rows
+               if isinstance(r, dict)}
+    symbols.discard("")
+    return symbols
+
 # ---------------------------------------------------------------------------
 # Trading-day calendar: static NYSE table (official hours & calendars page,
 # transcribed 2026-12-01; see RESEARCH-data-sources.md lane B2). The static

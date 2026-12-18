@@ -433,28 +433,54 @@ class StockLearner:
             if bars:
                 bars_by_symbol[symbol] = bars
         names: set[str] = set()
-        for offset in range(31):
-            target = day + timedelta(days=offset)
-            try:
-                response = await client.get(
-                    NASDAQ_BASE + "/calendar/earnings",
-                    params={"date": target.isoformat()},
-                    headers={"User-Agent": "Mozilla/5.0",
-                             "Accept": "application/json"})
-                response.raise_for_status()
-                payload = response.json()
-            except Exception as exc:  # noqa: BLE001 - partial horizon
-                _LOG.warning("stock earnings fetch failed date=%s"
-                             " error=%s", target,
-                             type(exc).__name__)
-                continue
-            rows = (payload.get("data") or {}).get(
-                "earningsCalendar") or []
-            for row in rows:
-                if isinstance(row, dict):
-                    symbol = str(row.get("symbol") or "").upper()
-                    if symbol in SINGLE_NAMES:
-                        names.add((symbol, target.isoformat()))
+        # Fail fast (2026-12-17): the Nasdaq endpoint hung with
+        # 0 bytes, and with no per-request timeout below the
+        # client's 30 s, no circuit-breaker, and one WARNING per
+        # date, each restart re-ran a full 31-date sweep --
+        # 31 warnings and up to ~15.5 min of stalled stock loop
+        # per capture. Now: skip the sweep if today's capture
+        # already stored rows, cap each request at 10 s, stop
+        # after 2 consecutive failures keeping the partial
+        # horizon, and log one summary WARNING.
+        if await asyncio.to_thread(self._earnings_captured_on, day):
+            _LOG.info("stock earnings sweep skipped day=%s"
+                      " already captured", day)
+        else:
+            fetched = 0
+            consecutive_failures = 0
+            first_error = None
+            for offset in range(31):
+                target = day + timedelta(days=offset)
+                try:
+                    response = await client.get(
+                        NASDAQ_BASE + "/calendar/earnings",
+                        params={"date": target.isoformat()},
+                        headers={"User-Agent": "Mozilla/5.0",
+                                 "Accept": "application/json"},
+                        timeout=10.0)
+                    response.raise_for_status()
+                    payload = response.json()
+                except Exception as exc:  # noqa: BLE001 - partial
+                    consecutive_failures += 1
+                    if first_error is None:
+                        first_error = type(exc).__name__
+                    if consecutive_failures >= 2:
+                        break
+                    continue
+                consecutive_failures = 0
+                fetched += 1
+                rows = (payload.get("data") or {}).get(
+                    "earningsCalendar") or []
+                for row in rows:
+                    if isinstance(row, dict):
+                        symbol = str(row.get("symbol") or "").upper()
+                        if symbol in SINGLE_NAMES:
+                            names.add((symbol, target.isoformat()))
+            if first_error is not None:
+                _LOG.warning(
+                    "stock earnings horizon fetch incomplete"
+                    " day=%s fetched=%d/31 error=%s",
+                    day, fetched, first_error)
         # (names are stored by _store_reference below)
         # Implied vol: Cboe delayed quotes iv30, one tiny request
         # per underlying (probe-verified keyless 2026-12-01; the
@@ -483,6 +509,24 @@ class StockLearner:
                 iv_rows[underlying] = float(iv30)
         return await asyncio.to_thread(
             self._store_reference, day, bars_by_symbol, names, iv_rows)
+
+    def _earnings_captured_on(self, day: date) -> bool:
+        """True if a capture already stored earnings rows today.
+
+        ``fetched_at`` is a UTC ISO stamp; compare against ET
+        midnight of ``day`` so a restart later the same ET day
+        does not re-run the 31-date sweep. Runs on a worker
+        thread (no-sync-DB-in-coroutines rule).
+        """
+        self.initialize()
+        day_start = _iso(datetime(day.year, day.month, day.day,
+                                  tzinfo=ET))
+        with self.store.connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM rival_stock_earnings_dates"
+                " WHERE fetched_at>=? LIMIT 1",
+                (day_start,)).fetchone()
+        return row is not None
 
     def _store_reference(self, day: date, bars_by_symbol: dict,
                          earnings: set, iv_rows: dict) -> dict:

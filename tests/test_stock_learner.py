@@ -236,7 +236,7 @@ class _FakeClient:
                        if self._earnings_plan else "ok")
             if outcome == "fail":
                 raise TimeoutError("nasdaq hung")
-            return _FakeResponse({"data": {"earningsCalendar": [
+            return _FakeResponse({"data": {"rows": [
                 {"symbol": "NVDA"}]}})
         return _FakeResponse({"chart": {"result": []}})
 

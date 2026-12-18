@@ -34,9 +34,22 @@ direction is yes when fair value >= 0.5, and the edge against the
 market is computed at grading time, not used as an issuance filter.
 
 Earnings blackout: no single-name issuance on that name's earnings
-date (Nasdaq public earnings calendar). If the calendar fetch fails,
-indices still issue and single names are skipped (fail closed for
-names, because the blackout state is unknown).
+date (Nasdaq public earnings calendar). The calendar is a persisted
+input, not a live dice roll: every successful fetch is written to
+``rival_stock_earnings_calendar`` (day -> symbol set, fetched_at,
+source), the day-roll step prefetches today and the next trading
+day, and issuance reads the persisted copy whenever the live fetch
+fails -- a day-long Nasdaq outage or a container restart can no
+longer burn a trading day (2026-12-17/18: the endpoint tarpitted
+the lane's bare header shape, the in-memory-only cache never
+populated, and 21 single-name calls were lost across the two days).
+The fetch sends a full browser header set and parses ``data.rows``:
+Nasdaq's bot filter hangs on non-browser headers, and the payload
+carries no ``earningsCalendar`` key (both measured 2026-12-18; the
+old parser read the missing key, so every successful fetch since
+day one parsed as an empty calendar). Fail closed for single names
+only when no persisted calendar exists for the date at all; indices
+always issue.
 
 Calls-only: no order is ever placed from this module.
 """
@@ -49,7 +62,7 @@ import json
 import logging
 import math
 import threading
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from urllib.parse import quote
 
 import httpx
@@ -57,9 +70,11 @@ import httpx
 from parlay_bot.perpetuals.stock_thresholds import (
     ET,
     NASDAQ_BASE,
+    NASDAQ_BROWSER_HEADERS,
     YAHOO_BASE,
     YAHOO_FALLBACK_BASE,
     is_trading_day,
+    parse_earnings_calendar,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -94,7 +109,16 @@ CREATE TABLE IF NOT EXISTS rival_stock_calls (
 );
 CREATE INDEX IF NOT EXISTS idx_stock_calls_market
     ON rival_stock_calls (market_key);
+CREATE TABLE IF NOT EXISTS rival_stock_earnings_calendar (
+    day TEXT PRIMARY KEY,
+    symbols TEXT NOT NULL,
+    fetched_at TEXT NOT NULL,
+    source TEXT NOT NULL
+);
 """
+
+# Provenance label written on persisted earnings-calendar rows.
+EARNINGS_SOURCE = "nasdaq"
 
 _CALL_COLUMNS = (
     "market_key", "model", "issued_at", "issued_window", "direction",
@@ -346,22 +370,28 @@ class StockCalls:
             self._vol_cache[key] = vol
         return vol
 
-    async def fetch_earnings_symbols(self, client: httpx.AsyncClient,
-                                     day: date) -> set[str] | None:
-        """Tickers reporting earnings on ``day``; None when fetch fails.
+    # -- earnings calendar: live fetch + persisted copy --------------------
+    #
+    # The calendar is read three ways, in order: the in-memory day
+    # cache, a live fetch (whose success is persisted to
+    # rival_stock_earnings_calendar), and the persisted copy. The
+    # persisted copy is what makes the input durable: it survives
+    # container restarts and day-long endpoint outages, and it is
+    # only ever written by a successful fetch, so a failure can
+    # never overwrite good data with nothing. Fail closed (None)
+    # only when no copy exists for the date at all.
 
-        The calendar for a day does not change intraday, so a
-        successful fetch is cached for the day: the 13:00 window must
-        never re-roll the network dice the 10:00 window already won
-        (2026-12-17: the morning fetch succeeded, the afternoon one
-        timed out, and the fail-closed posture burned all seven
-        single-name 13:00 calls). Failures are retried with backoff
-        and are never cached, so a later window can still succeed.
+    async def _fetch_earnings_live(self, client: httpx.AsyncClient,
+                                   day: date) -> set[str] | None:
+        """One day's calendar straight from Nasdaq; None on failure.
+
+        Sends the full browser header set (Nasdaq's bot filter
+        tarpits anything less -- measured 2026-12-18) and parses
+        ``data.rows`` via the shared parser; a payload with no
+        recognizable calendar counts as a failure, never as an
+        empty calendar. Retried with backoff; failures are never
+        cached or persisted.
         """
-        cached = self._earnings_cache.get(day)
-        if cached is not None:
-            return set(cached)
-        payload = None
         for attempt, backoff in enumerate((0.0, 2.0, 5.0)):
             if backoff:
                 await asyncio.sleep(backoff)
@@ -369,26 +399,132 @@ class StockCalls:
                 response = await client.get(
                     NASDAQ_BASE + "/calendar/earnings",
                     params={"date": day.isoformat()},
-                    headers={"User-Agent": "Mozilla/5.0",
-                             "Accept": "application/json"},
+                    headers=dict(NASDAQ_BROWSER_HEADERS),
                     timeout=20.0)
                 response.raise_for_status()
-                payload = response.json()
-                break
+                symbols = parse_earnings_calendar(response.json())
             except Exception as exc:  # noqa: BLE001 - caller decides
                 _LOG.warning(
                     "stock earnings calendar fetch failed day=%s "
                     "attempt=%s error=%s", day, attempt + 1,
                     type(exc).__name__)
                 continue
-        if payload is None:
+            if symbols is None:
+                _LOG.warning(
+                    "stock earnings calendar payload unreadable "
+                    "day=%s attempt=%s", day, attempt + 1)
+                continue
+            return symbols
+        return None
+
+    def _persist_earnings_calendar(self, day: date, symbols: set[str],
+                                   source: str) -> None:
+        """Store a successfully fetched calendar (worker thread)."""
+        self.initialize()
+        with self._lock, self.store.connect() as conn:
+            conn.execute(
+                "INSERT INTO rival_stock_earnings_calendar "
+                "(day, symbols, fetched_at, source) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(day) DO UPDATE SET symbols=excluded.symbols, "
+                "fetched_at=excluded.fetched_at, source=excluded.source",
+                (day.isoformat(), json.dumps(sorted(symbols)),
+                 _iso(datetime.now(UTC)), source))
+
+    def _read_persisted_earnings_calendar(
+            self, day: date) -> tuple[set[str], str, str] | None:
+        """(symbols, fetched_at, source) persisted for ``day``.
+
+        Runs on a worker thread. None when no copy exists (or the
+        stored row is unreadable -- a corrupt copy is no copy).
+        """
+        self.initialize()
+        with self.store.connect() as conn:
+            row = conn.execute(
+                "SELECT symbols, fetched_at, source FROM "
+                "rival_stock_earnings_calendar WHERE day=?",
+                (day.isoformat(),)).fetchone()
+        if row is None:
             return None
-        rows = (payload.get("data") or {}).get("earningsCalendar") or []
-        symbols = {str(r.get("symbol") or "").upper() for r in rows
-                   if isinstance(r, dict)}
-        symbols.discard("")
-        self._earnings_cache[day] = set(symbols)
-        return symbols
+        item = dict(row)
+        try:
+            symbols = {str(s).upper()
+                       for s in json.loads(item["symbols"])}
+        except (TypeError, ValueError):
+            return None
+        return symbols, str(item["fetched_at"]), str(item["source"])
+
+    async def fetch_earnings_symbols(self, client: httpx.AsyncClient,
+                                     day: date) -> set[str] | None:
+        """Tickers reporting earnings on ``day``; None when unknown.
+
+        Order: in-memory day cache, live fetch (persisted on
+        success), persisted copy. The 13:00 window must never
+        re-roll dice the 10:00 window already won, and a restart
+        or a day-long outage must never re-roll them either
+        (2026-12-17/18). None -- the fail-closed signal -- means
+        no calendar for the date exists anywhere.
+        """
+        cached = self._earnings_cache.get(day)
+        if cached is not None:
+            return set(cached)
+        symbols = await self._fetch_earnings_live(client, day)
+        if symbols is not None:
+            self._earnings_cache[day] = set(symbols)
+            await asyncio.to_thread(
+                self._persist_earnings_calendar, day, symbols,
+                EARNINGS_SOURCE)
+            return symbols
+        persisted = await asyncio.to_thread(
+            self._read_persisted_earnings_calendar, day)
+        if persisted is not None:
+            symbols, fetched_at, source = persisted
+            self._earnings_cache[day] = set(symbols)
+            _LOG.info(
+                "stock earnings calendar: live fetch failed day=%s, "
+                "using persisted copy fetched_at=%s source=%s",
+                day, fetched_at, source)
+            return set(symbols)
+        return None
+
+    async def prefetch_earnings(self, client: httpx.AsyncClient,
+                                *, day: date) -> dict:
+        """Persist the calendars for ``day`` and the next trading day.
+
+        Called once per ET day roll from the lane loop, hours
+        before the first issuance window, so the day's calendar is
+        already in the database before any window needs it -- and
+        tomorrow's is fetched while today is healthy (on Friday
+        this persists Monday's). Best effort throughout: a target
+        already cached or persisted is left untouched, a failed
+        fetch is reported in the receipt, never raised.
+        """
+        receipt: dict[str, str] = {}
+        targets = [day]
+        nxt = day + timedelta(days=1)
+        while not is_trading_day(nxt):
+            nxt += timedelta(days=1)
+        if nxt != day:
+            targets.append(nxt)
+        for target in targets:
+            label = target.isoformat()
+            if target in self._earnings_cache:
+                receipt[label] = "cached"
+                continue
+            persisted = await asyncio.to_thread(
+                self._read_persisted_earnings_calendar, target)
+            if persisted is not None:
+                receipt[label] = "persisted"
+                continue
+            symbols = await self._fetch_earnings_live(client, target)
+            if symbols is None:
+                receipt[label] = "failed"
+                continue
+            self._earnings_cache[target] = set(symbols)
+            await asyncio.to_thread(
+                self._persist_earnings_calendar, target, symbols,
+                EARNINGS_SOURCE)
+            receipt[label] = "fetched"
+        return receipt
 
     # -- issuance --------------------------------------------------------------
 

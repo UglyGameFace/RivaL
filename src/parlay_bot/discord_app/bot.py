@@ -2829,6 +2829,25 @@ class RivalDiscordClient(discord.Client):
                         except Exception:  # noqa: BLE001 - advisory only
                             _LOG.exception(
                                 "RivaL stock trading-day cross-check failed")
+                        if self.settings.rival_stock_issuance_enabled:
+                            # Earnings-calendar prefetch at the day
+                            # roll (hours before the first window):
+                            # persist today + the next trading day
+                            # so issuance never depends on a live
+                            # fetch at window time (2026-12-18 fix).
+                            try:
+                                preceipt = await \
+                                    self.stock_calls.prefetch_earnings(
+                                        client, day=day)
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:  # noqa: BLE001 - best effort
+                                _LOG.exception(
+                                    "RivaL stock earnings prefetch failed")
+                            else:
+                                _LOG.info(
+                                    "RivaL stock earnings prefetch "
+                                    "receipt=%s", preceipt)
                         if self.settings.rival_stock_learner_enabled:
                             try:
                                 rreceipt = await \

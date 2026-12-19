@@ -169,7 +169,7 @@ async def test_draftkings_assisted_menu_without_cdna_data(tmp_path):
         assert "Find My Coin" in labels
         assert "Check CDNA Quote" in labels
         assert "Independent AI" not in labels
-        assert "Open DraftKings Predictions" in labels
+        assert "DraftKings" in labels
         assert any(x.custom_id == "rival:guided:coin" for x in home.children)
         assert any(x.custom_id == "rival:guided:horizon" for x in home.children)
         assert home.cdna_personal is bot.cdna_personal

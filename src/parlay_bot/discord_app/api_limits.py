@@ -33,7 +33,7 @@ class ConfirmLimitView(discord.ui.View):
         )
         return False
 
-    @discord.ui.button(label="Confirm safety limit", style=discord.ButtonStyle.success)
+    @discord.ui.button(label="Confirm limit", style=discord.ButtonStyle.success)
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.defer()  # acknowledge before the database write
         try:
@@ -198,13 +198,13 @@ class OwnerLimitsView(discord.ui.View):
             LimitModal(provider="oddspapi", store=self.store, owner_id=self.owner_id)
         )
 
-    @discord.ui.button(label="SportsGameOdds limits", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="SportsGameOdds", style=discord.ButtonStyle.secondary)
     async def sportsgameodds(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.send_modal(
             LimitModal(provider="sportsgameodds", store=self.store, owner_id=self.owner_id)
         )
 
-    @discord.ui.button(label="Review saved settings", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="Saved settings", style=discord.ButtonStyle.secondary)
     async def review(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
@@ -216,7 +216,7 @@ class OwnerLimitsView(discord.ui.View):
             return
         await interaction.followup.send(embed=embed, ephemeral=True)
 
-    @discord.ui.button(label="Check provider usage", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="Provider usage", style=discord.ButtonStyle.secondary)
     async def usage(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         """Only an explicit owner click checks the providers' account endpoints."""
         await interaction.response.defer(ephemeral=True, thinking=True)

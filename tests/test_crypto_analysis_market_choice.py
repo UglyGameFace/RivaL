@@ -20,9 +20,9 @@ async def test_crypto_entry_starts_with_analysis_and_no_implicit_market(tmp_path
         assert home.page == "crypto-desk"
         assert home.live_source is None
         home._buttons()  # Real Discord receives a replacement view after navigation.
-        assert "View Contract Call" not in _labels(home)
+        assert "Contract Call" not in _labels(home)
         assert "Track Market" not in _labels(home)
-        assert "Get Exchange Forecast" not in _labels(home)
+        assert "Exchange Call" not in _labels(home)
         assert "Check Kalshi Contracts" not in _labels(home)
         market = next(
             item for item in home.children
@@ -64,9 +64,9 @@ async def test_source_choice_changes_calls_and_does_not_substitute_contracts(tmp
         home.navigate("crypto-desk")
         home.live_source = "exchange"
         home._buttons()
-        assert "Get Exchange Forecast" in _labels(home)
+        assert "Exchange Call" in _labels(home)
         assert "Follow Forecast" in _labels(home)
-        assert "View Contract Call" not in _labels(home)
+        assert "Contract Call" not in _labels(home)
         home.targets.follow = AsyncMock(return_value=(True, "Watching exchange forecast"))
         await home.act(_interaction(), "desk-track")
         home.targets.follow.assert_awaited_once()
@@ -92,9 +92,9 @@ async def test_selected_polymarket_tracks_only_explicit_contract(tmp_path):
         home.coin = "ETH"
         home.horizon = 15
         home._buttons()
-        assert "View Contract Call" in _labels(home)
+        assert "Contract Call" in _labels(home)
         assert "Track Market" in _labels(home)
-        assert "Get Exchange Forecast" not in _labels(home)
+        assert "Exchange Call" not in _labels(home)
         await home.act(_interaction(), "desk-track")
         tracker.start.assert_awaited_once()
         call = tracker.start.await_args
@@ -151,8 +151,8 @@ async def test_platform_choice_explains_perpetuals_and_draftkings_without_fake_c
             getattr(x, "url", None) == "https://predictions.draftkings.com/en"
             for x in home.children
         )
-        assert "View Contract Call" not in _labels(home)
-        assert "Get Exchange Forecast" not in _labels(home)
+        assert "Contract Call" not in _labels(home)
+        assert "Exchange Call" not in _labels(home)
         assert "Follow Forecast" not in _labels(home)
         assert any(x.custom_id == "rival:guided:coin" for x in home.children)
         assert any(x.custom_id == "rival:guided:horizon" for x in home.children)

@@ -442,7 +442,7 @@ async def test_advanced_tools_and_legacy_pages_do_not_duplicate_metrics(tmp_path
         labels = set(_labels(home))
         # More holds everything that isn't one of the five Home jobs. This
         # test bot has no research panel, so Detailed Research is absent.
-        assert {"Sports", "Help", "API Usage & Limits",
+        assert {"Sports", "Help", "API Limits",
                 "Manual Price Target"}.issubset(labels)
         assert "Bot Performance" not in labels        # it's a Home tile
         assert "Technical Research" not in labels     # one name: Detailed Research
@@ -529,7 +529,7 @@ async def test_live_mode_and_retired_shift_toggles_do_not_restart_spam(tmp_path)
         await home.act(interaction, "hunt")
         settings = interaction.edit_original_response.await_args.kwargs["view"]
         # Tracking hub (Nov 11 cleanup): one place for every follow.
-        assert {"Live Panel", "Follow a Forecast", "Stop All"}.issubset(set(_labels(settings)))
+        assert {"Live Panel", "Follow Forecast", "Stop All"}.issubset(set(_labels(settings)))
         assert "Changes ON" not in _labels(settings)
         assert "Changes OFF" not in _labels(settings)
         # Old live-shift buttons cannot reactivate notifications after retirement.

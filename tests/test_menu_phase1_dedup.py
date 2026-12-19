@@ -129,4 +129,4 @@ def test_learning_explainer_is_not_a_test_models_landing_field():
     # Its one home remains: the lineage detail topic still exists.
     from parlay_bot.discord_app.research_dashboard import ACCURACY_DETAIL_LABELS
 
-    assert ACCURACY_DETAIL_LABELS["lineage"] == "How is RivaL learning?"
+    assert ACCURACY_DETAIL_LABELS["lineage"] == "How it learns"

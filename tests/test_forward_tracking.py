@@ -149,7 +149,7 @@ async def test_tracking_controls_are_available_without_triggering_sessions(learn
         assert len(ids["rival:research:track-start"].options) == 19
         # Polymarket is the default platform; the exchange picker appears
         # only after switching to exchange futures.
-        assert ids["rival:research:track-platform"].label == "Platform: Polymarket"
+        assert ids["rival:research:track-platform"].label == "Polymarket"
         assert "rival:research:track-venue" not in ids
         polymarket = await panel.render()
         assert "Platform: Polymarket" in polymarket.fields[-1].value
@@ -181,8 +181,8 @@ async def test_bot_performance_has_direct_tracking_shortcut(tmp_path):
     home._buttons()
     try:
         labels = {child.label for child in home.children if hasattr(child, "label")}
-        assert "Track Next Predictions" in labels
-        assert "Detailed Research" in labels
+        assert "Track Next" in labels
+        assert "Research" in labels
     finally:
         home.stop()
         await bot.zip_resolver.aclose()

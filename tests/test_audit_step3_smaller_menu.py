@@ -220,10 +220,10 @@ async def test_detail_button_opens_its_topic_and_back_returns(monkeypatch):
         names = [f.name for f in interaction.embed.fields]
         assert "Forward 5-minute evaluation" in names
         assert "Forward 15-minute evaluation" not in names
-        assert "**5-minute predictions**" in interaction.embed.description
+        assert "**5-min predictions**" in interaction.embed.description
 
         back = _control(dashboard, "rival:research:detail:back")
-        assert back.label == "← Back to Accuracy details"
+        assert back.label == "← Back"
         assert back.row == 2
         interaction = _Interaction()
         await back.callback(interaction)

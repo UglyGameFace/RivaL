@@ -319,6 +319,15 @@ class TriggerLearnerMeasurement:
                                 "UPDATE rival_poly_trigger_learner_reads "
                                 "SET strike_source=? WHERE id=?",
                                 (value, row["id"]))
+                # Build only after older ledgers gain provenance. Replay
+                # needs the model, recorded time and slug. Coverage groups
+                # the same model by provenance. Keeping those four fields
+                # together lets both scans skip the wide evidence rows.
+                conn.execute(
+                    """CREATE INDEX IF NOT EXISTS
+                           idx_poly_trigger_learner_reads_cover
+                       ON rival_poly_trigger_learner_reads
+                          (trigger_model, recorded_at, provenance, slug)""")
             self._initialized = True
 
     def record_for_fire(self, *, fire: dict, notice=None,

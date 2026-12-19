@@ -1,8 +1,15 @@
 # RivaL ACTIVE_TASK — canonical execution plan
 
-Updated 2026-12-08. This is a repository checkpoint, not a global task lock; prior details remain in Git history. The current user-directed priority below supersedes older next-action lists.
+Updated 2026-12-19. This checkpoint preserves independent work and its history.
 
-## Current user-directed priority — model measurement integrity
+## December 19 · Composed replay and qualification
+
+- PR #1065 on `fix/reads-covering-index-compose-coverage` covers the two expensive reads with one index. The live replay checked 19,235 reads for zero pending decisions in 4.78 s. The provenance count scanned the same wide ledger. The two settlement queries use separate tables. Shared resource contention remains possible.
+- The legacy upgrade failed on both PostgreSQL and SQLite when index creation preceded the provenance migration. Build the index after that migration, preserve the original query text and verify the backfill and repeated startup. Both backend upgrade tests and the focused 37-test run passed locally.
+- Release verification requires the deployed tree, an index-only plan for each read, and fresh decision and reconciliation counts. Retire the branch only after confirming the merge. No qualification rules or calls changed.
+- The tournament started December 19 with at most 17 paired settlements over one UTC day per challenger and scope at the check. It requires at least 150 and seven days alongside the remaining tests. The older pooled record is separate. The December 17 lab refill opened 11 new designs, all still at zero results because the December 12 retirement blocks lab issuance. Reopening requires an owner decision. Keep #6 and #299 open.
+
+## Earlier checkpoint — model measurement integrity
 
 - Objective: repair the demonstrated G-D evidence-unit and signed-reporting defects before expanding model designs. The owner authorized implementation on 2026-11-25 after the model-quality diagnosis.
 - Branch: `fix/model-evidence-integrity-20261125`; base `main@2300c54f`. Existing overlapping board PRs #777/#778/#779 are merged and retained. No competing open PR was returned at task start.

@@ -552,6 +552,43 @@ def test_grading_writes_in_batches_not_per_row(tmp_path):
     assert all(row["net"] is not None for row in graded)
 
 
+def test_grading_update_casts_float_case_arms(tmp_path):
+    """Regression for the 2026-12-19 production failure: on Postgres
+    an untyped parameter inside CASE resolves the CASE to text, and
+    assigning it to the DOUBLE PRECISION fee/net columns raised
+    DatatypeMismatch on every tournament sweep (SQLite never raises
+    it, so the batching tests above could not see it). The grading
+    UPDATE must CAST its fee/net THEN arms; the text outcome arm
+    stays plain."""
+    store, challenger, _engine, tournament = _store(tmp_path)
+    _call(challenger, slug=_slug(start=WS), start=WS)
+    tournament.record_pending()
+    _outcome(store, slug=_slug(start=WS), direction="UP")
+    statements: list = []
+
+    class _CapturingConn(_CountingConn):
+        def execute(self, sql, params=()):
+            if sql.lstrip().upper().startswith("UPDATE") \
+                    and "rival_poly_tournament_rows" in sql:
+                statements.append(sql)
+            return super().execute(sql, params)
+
+    real_connect = store.connect
+    store.connect = lambda *a, **k: _CapturingConn(
+        real_connect(*a, **k), {})
+    try:
+        counts = {"graded": 0}
+        tournament._grade_pending(counts, 10)
+    finally:
+        store.connect = real_connect
+    assert counts["graded"] == 1
+    assert statements, "grading wrote no UPDATE"
+    sql = statements[0]
+    assert "fee = CASE id WHEN ? THEN CAST(? AS DOUBLE PRECISION)" in sql
+    assert "net = CASE id WHEN ? THEN CAST(? AS DOUBLE PRECISION)" in sql
+    assert "outcome = CASE id WHEN ? THEN ?" in sql
+
+
 def test_pending_grading_index_exists(tmp_path):
     store, _challenger, _engine, _tournament = _store(tmp_path)
     with store.connect() as conn:

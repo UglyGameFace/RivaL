@@ -315,7 +315,7 @@ class StockLearner:
         self.initialize()
         with self.store.connect() as conn:
             rows = conn.execute(
-                "SELECT c.*, m.venue, m.underlying, m.family"
+                "SELECT c.*, m.venue, m.underlying, m.family, m.close_at"
                 " FROM rival_stock_calls c"
                 " JOIN rival_stock_markets m"
                 "   ON m.market_key = c.market_key"
@@ -670,6 +670,23 @@ class StockLearner:
             def skip(reason: str, _k=market_key) -> None:
                 receipt["skipped"][_k] = reason
 
+            # Issuance guard (2026-12-19): never mirror a call once
+            # its market has closed. The baseline carries the same
+            # refusal in StockCalls.issue(); this keeps the shadow
+            # lane from stamping a post-close issued_at onto a mirror
+            # of a legitimate in-window call after a restart replay.
+            try:
+                close_at = datetime.fromisoformat(str(base["close_at"]))
+            except (KeyError, TypeError, ValueError):
+                close_at = None
+            if close_at is not None and close_at.utcoffset() is not None \
+                    and now >= close_at.astimezone(UTC):
+                _LOG.error(
+                    "stock learner issuance refused: market already "
+                    "closed market_key=%s close_at=%s now=%s window=%s",
+                    market_key, base["close_at"], _iso(now), window_label)
+                skip("market_closed")
+                continue
             try:
                 base_features = json.loads(base["features_json"] or "{}")
             except (TypeError, ValueError):

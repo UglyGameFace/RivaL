@@ -9,7 +9,7 @@ the underlying level at the day's first snapshot stamp -- pinned here
 so the approximation can never silently change.
 """
 import math
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -22,6 +22,7 @@ from parlay_bot.perpetuals.stock_calls import (
     prior_close_from_bars,
     realized_vol_from_closes,
 )
+from parlay_bot.perpetuals.stock_outcomes import StockOutcomeSettler
 from parlay_bot.perpetuals.stock_thresholds import (
     KALSHI_SERIES,
     StockThresholdsRecorder,
@@ -581,3 +582,127 @@ async def test_issuance_fail_closed_with_dead_endpoint_and_no_copy(
     assert receipt["issued"] == 1
     assert receipt["skipped"][row["market_id"]] == \
         "earnings_calendar_unavailable_fail_closed"
+
+
+# -- issuance guard: never issue on a closed / settled market (2026-12-19) --
+#
+# The 2026-12-18 shape: the lane loop's window bookkeeping is
+# in-memory, so the earnings-fix deploy restart at 23:37Z replayed
+# both of the day's windows 2h37m after the 21:00Z close. Earnings
+# (freshly persisted by the same deploy) no longer failed closed,
+# and issue() priced the settled markets off their final snapshots
+# (0.001/0.999) with zero hours-to-close: 14 degenerate calls,
+# probability 1.0, all graded as wins. These tests pin the guard in
+# issue() itself: closed, settled, and extreme-priced markets are
+# refused on every entry point, and normal windows are untouched.
+
+T2100 = datetime(2026, 12, 1, 21, 0, tzinfo=UTC)
+T1837 = datetime(2026, 12, 1, 18, 37, tzinfo=ET).astimezone(UTC)
+
+
+def _seed_poly_name(store, *, snapshot_at=T1000, **market_overrides):
+    recorder = StockThresholdsRecorder(store)
+    market = _poly_market(**market_overrides)
+    row = poly_market_row("NVDA", "dud", "nvda-daily-up-down",
+                          _poly_event(market), market)
+    recorder.record_rows([row], snapshot_at=snapshot_at)
+    recorder.record_underlyings(
+        [{"underlying": "NVDA", "level": 180.0, "source": "yahoo_chart"}],
+        snapshot_at=T0930)
+    return recorder, row
+
+
+async def test_issue_refuses_closed_markets_on_restart_replay(tmp_path):
+    store = _store(tmp_path)
+    recorder = _seed_kalshi(store)
+    # Final close stamps carry the settled prices, as on 2026-12-18.
+    recorder.record_rows(
+        [kalshi_market_row(KALSHI_SPEC["KXINXDUD"], _kalshi_market(
+            yes_bid_dollars="0.9990", yes_ask_dollars="1.0000",
+            last_price_dollars="0.9990"))],
+        snapshot_at=T2100)
+    poly_recorder, _poly_row = _seed_poly_name(store)
+    poly_recorder.record_rows(
+        [poly_market_row("NVDA", "dud", "nvda-daily-up-down",
+                         _poly_event(_poly_market(
+                             bestBid=0.998, bestAsk=1.0,
+                             lastTradePrice=0.999)),
+                         _poly_market(bestBid=0.998, bestAsk=1.0,
+                                      lastTradePrice=0.999))],
+        snapshot_at=T2100)
+    calls = StockCalls(store)
+    # The restart replay fires BOTH windows after the close; the
+    # earnings calendar is available (persisted), so nothing else
+    # can save the batch -- the close guard has to.
+    for window in (time(10, 0), time(13, 0)):
+        receipt = await calls.issue(
+            None, now=T1837, window=window, earnings=set(),
+            vols={"SPX": 0.01, "NVDA": 0.02})
+        assert receipt["issued"] == 0
+        assert set(receipt["skipped"].values()) == {"market_closed"}
+    assert calls.calls() == []
+
+
+async def test_issue_refuses_market_at_its_close_instant(tmp_path):
+    store = _store(tmp_path)
+    _seed_kalshi(store)
+    calls = StockCalls(store)
+    receipt = await calls.issue(None, now=T2100, earnings=set(),
+                                vols={"SPX": 0.01})
+    assert receipt["issued"] == 0
+    assert list(receipt["skipped"].values()) == ["market_closed"]
+    assert calls.calls() == []
+
+
+async def test_issue_refuses_settled_market_before_close(tmp_path):
+    store = _store(tmp_path)
+    _seed_kalshi(store)
+    StockOutcomeSettler(store).initialize()
+    with store.connect() as conn:
+        market_key = conn.execute(
+            "SELECT market_key FROM rival_stock_markets").fetchone()[0]
+        conn.execute(
+            "INSERT INTO rival_stock_grades (call_id, market_key,"
+            " graded_at, venue_result, outcome, outcome_value) VALUES"
+            " (1, ?, '2026-12-01T22:00:00+00:00', 'yes', 'win', 1.0)",
+            (market_key,))
+    calls = StockCalls(store)
+    receipt = await calls.issue(None, now=T1000, earnings=set(),
+                                vols={"SPX": 0.01})
+    assert receipt["issued"] == 0
+    assert list(receipt["skipped"].values()) == ["market_settled"]
+    assert calls.calls() == []
+
+
+async def test_issue_refuses_extreme_prices_before_close(tmp_path):
+    # High extreme: a settled-looking 0.999 mid during live hours.
+    store = _store(tmp_path)
+    _seed_poly_name(store, bestBid=0.998, bestAsk=1.0,
+                    lastTradePrice=0.999)
+    calls = StockCalls(store)
+    receipt = await calls.issue(None, now=T1000, earnings=set(),
+                                vols={"NVDA": 0.02})
+    assert receipt["issued"] == 0
+    assert list(receipt["skipped"].values()) == ["market_price_extreme"]
+    # Low extreme: a 0.001 mid is the other side of the same corpse.
+    store = _store(tmp_path)
+    _seed_poly_name(store, bestBid=0.0, bestAsk=0.002,
+                    lastTradePrice=0.001)
+    calls = StockCalls(store)
+    receipt = await calls.issue(None, now=T1000, earnings=set(),
+                                vols={"NVDA": 0.02})
+    assert receipt["issued"] == 0
+    assert list(receipt["skipped"].values()) == ["market_price_extreme"]
+    assert calls.calls() == []
+
+
+async def test_issue_just_inside_extremes_still_issues(tmp_path):
+    # 0.998 is a lopsided but live price late in a session; the guard
+    # must not eat legitimate deep-ITM issuance.
+    store = _store(tmp_path)
+    _seed_poly_name(store, bestBid=0.996, bestAsk=1.0,
+                    lastTradePrice=0.998)
+    calls = StockCalls(store)
+    receipt = await calls.issue(None, now=T1000, earnings=set(),
+                                vols={"NVDA": 0.02})
+    assert receipt["issued"] == 1

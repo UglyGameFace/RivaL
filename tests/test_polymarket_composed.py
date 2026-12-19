@@ -294,7 +294,7 @@ def test_compose_pending_replays_the_backlog_once(tmp_path):
           learner_direction=None, probability=None)
     counts = engine.compose_pending()
     assert counts == {"agree": 1, "veto": 1, "skip": 0, "cold": 0,
-                      "unavailable": 1, "composed": 3}
+                      "unavailable": 1, "capped": 0, "composed": 3}
     assert engine.compose_pending()["composed"] == 0
     coverage = engine.coverage()
     assert coverage["composed_decisions"] == 3
@@ -337,6 +337,8 @@ def test_flags_default_to_shadow_only():
     fields = Settings.model_fields
     assert fields["rival_composed_engine_enabled"].default is False
     assert fields["rival_composed_engine_callmaker"].default is False
+    assert fields["rival_composed_entry_price_cap_enabled"].default \
+        is False
 
 
 def test_decide_skip_semantics():
@@ -572,6 +574,121 @@ def test_summary_brier_pairs_engine_and_market_on_identical_rows(
     assert summary["agreed_market_baseline_brier"] == \
         pytest.approx((0.625 - 1.0) ** 2)
     assert summary["agreed_direction_error_rate"] == pytest.approx(0.0)
+
+
+def test_decide_price_cap_semantics():
+    # The cap refuses only cleared agreements priced above $0.75,
+    # and only while enabled. An entry at exactly the cap stands.
+    assert decide(learner_state="ok", learner_direction="UP",
+                  trigger_direction="UP", edge=0.20, entry_price=0.70,
+                  price_cap_enabled=True) == "agree"
+    assert decide(learner_state="ok", learner_direction="UP",
+                  trigger_direction="UP", edge=0.20, entry_price=0.75,
+                  price_cap_enabled=True) == "agree"
+    assert decide(learner_state="ok", learner_direction="UP",
+                  trigger_direction="UP", edge=0.14, entry_price=0.76,
+                  price_cap_enabled=True) == "capped"
+    assert decide(learner_state="ok", learner_direction="UP",
+                  trigger_direction="UP", edge=0.14, entry_price=0.80,
+                  price_cap_enabled=True) == "capped"
+    # Cap off: the same agreement stands, exactly as before the cap.
+    assert decide(learner_state="ok", learner_direction="UP",
+                  trigger_direction="UP", edge=0.14, entry_price=0.80,
+                  price_cap_enabled=False) == "agree"
+    # No recorded entry price: never capped.
+    assert decide(learner_state="ok", learner_direction="UP",
+                  trigger_direction="UP", edge=0.14, entry_price=None,
+                  price_cap_enabled=True) == "agree"
+    # The skip rule judges first: a negative-edge agreement above
+    # the cap is a skip, so a capped row is always a would-be agree
+    # refused on price alone.
+    assert decide(learner_state="ok", learner_direction="UP",
+                  trigger_direction="UP", edge=-0.01, entry_price=0.90,
+                  price_cap_enabled=True) == "skip"
+    # The cap judges agreements only: opposition stays a veto at
+    # any price, and a cold read stays cold.
+    assert decide(learner_state="ok", learner_direction="DOWN",
+                  trigger_direction="UP", entry_price=0.90,
+                  price_cap_enabled=True) == "veto"
+    assert decide(learner_state="cold", learner_direction="UP",
+                  trigger_direction="UP", entry_price=0.90,
+                  price_cap_enabled=True) == "cold"
+
+
+def _capped_store(tmp_path):
+    store, challenger, _engine = _store(tmp_path)
+    engine = PolymarketComposedEngine(store, entry_price_cap_enabled=True)
+    engine.initialize()
+    return store, challenger, engine
+
+
+def test_price_cap_records_capped_and_grades_it(tmp_path):
+    import json as _json
+
+    from parlay_bot.perpetuals.polymarket_composed import presents
+
+    store, challenger, engine = _capped_store(tmp_path)
+    # Below the cap: a cleared agreement still issues as a call.
+    slug_low = _call(challenger, slug=_slug("BTC", 900), entry=0.70)
+    _read(store, slug=slug_low, probability=0.90, entry=0.70)
+    # At exactly the cap: the boundary entry still issues.
+    slug_edge = _call(challenger, slug=_slug("ETH", 900), asset="ETH",
+                      entry=0.75)
+    _read(store, slug=slug_edge, probability=0.95, entry=0.75,
+          asset="ETH")
+    # Above the cap: a cleared agreement is refused on price alone.
+    slug_high = _call(challenger, slug=_slug("SOL", 900), asset="SOL",
+                      entry=0.80)
+    _read(store, slug=slug_high, probability=0.95, entry=0.80,
+          asset="SOL")
+    assert engine.compose_for_slug(slug_low) == "agree"
+    assert engine.compose_for_slug(slug_edge) == "agree"
+    assert engine.compose_for_slug(slug_high) == "capped"
+    rows = {row["slug"]: row for row in _decisions(store)}
+    assert rows[slug_high]["decision"] == "capped"
+    assert rows[slug_high]["entry_price"] == pytest.approx(0.80)
+    # A capped decision is simply not a call, on every surface.
+    assert presents(rows[slug_high]["decision"]) is False
+    assert presents(rows[slug_low]["decision"]) is True
+    found = engine.decision_for_window(
+        asset="SOL", horizon=15, window_start=WS)
+    assert found["decision"] == "capped"
+    # The row's evidence names the cap it was refused under.
+    evidence = _json.loads(rows[slug_high]["evidence_json"])
+    assert evidence["entry_price_cap"] == pytest.approx(0.75)
+    assert evidence["entry_price_cap_enabled"] is True
+    # The refused call grades as evidence, like a skip: the summary
+    # carries its would-be net beside the kept agreements.
+    _outcome(store, slug=slug_low, direction="UP")
+    _outcome(store, slug=slug_edge, direction="UP")
+    _outcome(store, slug=slug_high, direction="UP")
+    summary = engine.summary()
+    assert summary["agrees"] == 2
+    assert summary["capped"] == 1
+    assert summary["by_decision"]["capped"] == 1
+    assert summary["capped_graded"] == 1
+    rate = polymarket_scheduled_fee_rate(
+        asset="SOL", horizon=15, issued_at=ISSUED)
+    expected_capped = (1.0 - 0.80 - polymarket_fee(0.80, rate)) * 100
+    assert summary["capped_would_be_after_fee_mean_net_cents"] == \
+        pytest.approx(expected_capped)
+    sol = summary["by_scope"]["SOL:15"]
+    assert sol["by_decision"]["capped"] == 1
+    assert sol["capped_graded"] == 1
+    assert sol["capped_would_be_after_fee_mean_net_cents"] == \
+        pytest.approx(expected_capped)
+
+
+def test_price_cap_off_by_default_composes_uncapped(tmp_path):
+    # The engine as every existing caller builds it (no cap wired)
+    # agrees above $0.75 exactly as it did before the cap existed.
+    store, challenger, engine = _store(tmp_path)
+    slug = _call(challenger, entry=0.80)
+    _read(store, slug=slug, probability=0.95, entry=0.80)
+    assert engine.compose_for_slug(slug) == "agree"
+    summary = engine.summary()
+    assert summary["agrees"] == 1
+    assert summary["capped"] == 0
 
 
 def test_gate_calibration_leg_reads_probability_brier_only():

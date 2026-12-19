@@ -40,13 +40,34 @@ edge, and an agreement whose edge cannot be computed (missing
 probability or entry) stays an ``agree`` with the absence visible in
 its evidence, never a fabricated skip.
 
+The entry-price cap (adopted 2026-12-18): an agreement that clears
+every rule above is still not automatically a call while the cap is
+enabled — when its entry price is above ``COMPOSED_ENTRY_PRICE_CAP``
+($0.75) the decision is recorded as ``capped`` instead of ``agree``:
+a first-class row in this ledger, part of the denominator, carrying
+the entry price and the cap in its evidence, and paper-graded
+against settlement exactly like a skip (what the refused call would
+have netted). The threshold and the rule were frozen by a
+pre-registered shadow test (2026-12-16); its first prospective read
+(2026-12-18, 751 settled agrees) passed all four bar legs — the
+capped set (entry <= $0.75) netted +0.99¢/call and +$4.67 total
+against −0.05¢/call and −$0.36 for all agrees. The cap judges only
+agreements that already cleared the skip rule, so a ``capped`` row
+is exactly a would-be agree refused on price alone; an agreement
+with no recorded entry price is never capped. The cap is governed
+by ``RIVAL_COMPOSED_ENTRY_PRICE_CAP_ENABLED``; while it is off,
+composition is exactly what it was before the cap existed.
+
 This module writes its own table, graded on
 ``rival_polymarket_ai_outcomes`` exactly like the trigger challenger
 (market price at issuance is the baseline; RivaL's scheduled fee).
-``promoted`` is always False. Two flags govern it (Settings):
+``promoted`` is always False. Three flags govern it (Settings):
 
 - ``RIVAL_COMPOSED_ENGINE_ENABLED`` — the kill switch for shadow
   composition itself (the bot records nothing while it is off).
+- ``RIVAL_COMPOSED_ENTRY_PRICE_CAP_ENABLED`` — the entry-price
+  cap: while True, agreements priced above $0.75 are recorded as
+  ``capped``, never presented as calls.
 - ``RIVAL_COMPOSED_ENGINE_CALLMAKER`` — the S6 cutover. While False
   (all of S5) the engine is shadow only: it is never wired into
   ``selected()`` or any presented call and its decisions suppress
@@ -104,7 +125,7 @@ from parlay_bot.storage.query_scope import no_parallel_queries
 _LOG = logging.getLogger(__name__)
 
 MODEL = "polymarket-composed-engine-v1"
-DECISIONS = ("agree", "veto", "skip", "cold", "unavailable")
+DECISIONS = ("agree", "veto", "skip", "cold", "unavailable", "capped")
 
 # Rows per fetchmany chunk when summary() stream-folds the decisions
 # ledger (the house chunk size for streamed reads).
@@ -178,9 +199,19 @@ UNAVAILABLE_STREAK_ALERT = 3
 # this constant to smuggle in.
 COMPOSED_SKIP_MIN_EDGE = 0.0
 
+# The entry-price cap: an agreement whose entry price is above this
+# is refused — recorded as a ``capped`` decision, never an agree —
+# while the cap is enabled. Frozen at $0.75 by the pre-registered
+# shadow test (2026-12-16) whose first prospective read passed all
+# four bar legs on 2026-12-18; the threshold is the tested rule,
+# not a tuning knob.
+COMPOSED_ENTRY_PRICE_CAP = 0.75
+
 
 def decide(*, learner_state: str, learner_direction,
-           trigger_direction: str, edge: float | None = None) -> str:
+           trigger_direction: str, edge: float | None = None,
+           entry_price: float | None = None,
+           price_cap_enabled: bool = False) -> str:
     """The composition rule as a pure function of one S2 read.
 
     Only an ``ok`` read decides: same direction as the proposal is an
@@ -189,13 +220,21 @@ def decide(*, learner_state: str, learner_direction,
     ``COMPOSED_SKIP_MIN_EDGE`` is a ``skip`` instead — the engine
     declining a call its own model prices as a loser. ``edge=None``
     (not computable from the recorded read/call) leaves the agreement
-    standing. A ``cold`` read is recorded as ``cold`` — no agreement,
-    no veto, no skip. Every other state is ``unavailable``."""
+    standing. An agreement that clears the skip rule is a ``capped``
+    decision instead while the entry-price cap is enabled and its
+    ``entry_price`` is above ``COMPOSED_ENTRY_PRICE_CAP`` — the
+    engine refusing a call on price alone; an entry at exactly the
+    cap stands, and a missing entry price is never capped. A ``cold``
+    read is recorded as ``cold`` — no agreement, no veto, no skip.
+    Every other state is ``unavailable``."""
     if learner_state == "ok":
         if learner_direction != trigger_direction:
             return "veto"
         if edge is not None and edge <= COMPOSED_SKIP_MIN_EDGE:
             return "skip"
+        if (price_cap_enabled and entry_price is not None
+                and entry_price > COMPOSED_ENTRY_PRICE_CAP):
+            return "capped"
         return "agree"
     if learner_state == "cold":
         return "cold"
@@ -237,8 +276,12 @@ class PolymarketComposedEngine:
     """The composed engine's own ledger: one decision per base-variant
     trigger fire, derived from that fire's S2 learner read."""
 
-    def __init__(self, store):
+    def __init__(self, store, *, entry_price_cap_enabled: bool = False):
         self.store = store
+        # The entry-price cap's live state for this instance, wired
+        # from Settings by the bot; False (the default) composes
+        # exactly as the engine did before the cap existed.
+        self._entry_price_cap_enabled = bool(entry_price_cap_enabled)
         self._lock = threading.RLock()
         self._initialized = False
         self._standing_cache: tuple[float, dict] | None = None
@@ -366,6 +409,9 @@ class PolymarketComposedEngine:
         # The skip rule judges agreements only: price the would-be
         # agreement with the learner's own probability before the
         # composition rule runs, and let decide() apply the threshold.
+        # The entry-price cap rides the same call: decide() sees the
+        # proposal's own entry price and this instance's cap state,
+        # and refuses a cleared agreement priced above the cap.
         # While a calibration promotion record stands, the pricing
         # probability is the calibrated one (the self-improvement
         # loop's one consult point); the ledger row still stores the
@@ -390,7 +436,9 @@ class PolymarketComposedEngine:
         decision = decide(
             learner_state=read["learner_state"],
             learner_direction=read["learner_direction"],
-            trigger_direction=call["direction"], edge=edge)
+            trigger_direction=call["direction"], edge=edge,
+            entry_price=call["entry_price"],
+            price_cap_enabled=self._entry_price_cap_enabled)
         # Reads written before provenance existed are fire-moment
         # reads by construction (the observer was the only writer).
         try:
@@ -428,6 +476,8 @@ class PolymarketComposedEngine:
             "skip_edge": edge,
             "skip_fee": fee,
             "skip_min_edge": COMPOSED_SKIP_MIN_EDGE,
+            "entry_price_cap": COMPOSED_ENTRY_PRICE_CAP,
+            "entry_price_cap_enabled": self._entry_price_cap_enabled,
             "edge_probability_up": edge_probability_up,
             "calibration_promoted": calibration_promoted,
         })
@@ -532,7 +582,7 @@ class PolymarketComposedEngine:
         """Count consecutive unavailable decisions per stream and
         warn into the problem log at every multiple of
         UNAVAILABLE_STREAK_ALERT. Any decided window (agree, veto,
-        skip, cold) resets the stream's count. Only decisions this
+        skip, cold, capped) resets the stream's count. Only decisions this
         instance actually wrote count — a replayed duplicate is not
         a new silent window."""
         key = (asset, int(horizon))
@@ -906,6 +956,9 @@ class PolymarketComposedEngine:
         grade the same way — the would-be net of the agreement the
         engine declined — so the skip rule accumulates its own proof
         record next to the kept agreements it is compared against.
+        Capped candidates grade the same way again — the would-be
+        net of the agreement the entry-price cap refused — so the
+        cap accumulates its own proof record too.
         ``by_scope`` carries the same breakdown per (asset, horizon):
         skipped count and would-be mean net beside the kept-agree
         mean net, per scope, never pooled."""
@@ -1042,6 +1095,7 @@ class PolymarketComposedEngine:
         agreed_grade = _grade(folds.get("agree", _new_fold()))
         vetoed_grade = _grade(folds.get("veto", _new_fold()))
         skipped_grade = _grade(folds.get("skip", _new_fold()))
+        capped_grade = _grade(folds.get("capped", _new_fold()))
 
         def scope_block(scope):
             """One scope's own record: its decisions and, side by
@@ -1051,6 +1105,7 @@ class PolymarketComposedEngine:
             s_agreed = _grade(scope["folds"].get("agree", _new_fold()))
             s_vetoed = _grade(scope["folds"].get("veto", _new_fold()))
             s_skipped = _grade(scope["folds"].get("skip", _new_fold()))
+            s_capped = _grade(scope["folds"].get("capped", _new_fold()))
             return {
                 "decisions": scope["total"],
                 "by_decision": scope["counts"],
@@ -1063,6 +1118,9 @@ class PolymarketComposedEngine:
                 "skipped_graded": s_skipped["graded"],
                 "skipped_would_be_after_fee_mean_net_cents":
                     s_skipped["after_fee_mean_net_cents"],
+                "capped_graded": s_capped["graded"],
+                "capped_would_be_after_fee_mean_net_cents":
+                    s_capped["after_fee_mean_net_cents"],
             }
 
         by_scope = {
@@ -1125,6 +1183,11 @@ class PolymarketComposedEngine:
             "skipped_pending": skipped_grade["pending"],
             "skipped_would_be_after_fee_mean_net_cents":
                 skipped_grade["after_fee_mean_net_cents"],
+            "capped": folds.get("capped", _new_fold())["total"],
+            "capped_graded": capped_grade["graded"],
+            "capped_pending": capped_grade["pending"],
+            "capped_would_be_after_fee_mean_net_cents":
+                capped_grade["after_fee_mean_net_cents"],
             "by_scope": by_scope,
             "agreed_recent_window": recent_window,
             "improvement": self._improvement_summary(),

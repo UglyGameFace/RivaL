@@ -3707,11 +3707,18 @@ class RivalDiscordClient(discord.Client):
         prospective record and the learner race's forward pairs,
         and writes the promotion / demotion / verdict records the
         decision path consults. It touches no thresholds — it only
-        keeps the standing states fresh and logs transitions."""
+        keeps the standing states fresh and logs transitions.
+
+        Per-scope since Phase 2 (2026-12-19): the evaluation is
+        the per-scope loop — every scope's calibration and race
+        judged on that scope's own rows, transitions logged per
+        scope, and the consult reads the per-scope records. The
+        pooled loop is no longer the live judge."""
         from parlay_bot.perpetuals import (
-            polymarket_improvement as _improvement,
+            polymarket_scope_calibration as _scope_improvement,
         )
-        improvement = _improvement.ImprovementLoop(composed.store)
+        improvement = _scope_improvement.ScopeImprovementLoop(
+            composed.store)
         last_improvement_at = 0.0
         while not self.is_closed():
             try:
@@ -3762,11 +3769,14 @@ class RivalDiscordClient(discord.Client):
                 try:
                     verdicts = await asyncio.to_thread(
                         improvement.evaluate_once)
+                    promoted = sorted(
+                        key for key, subjects in verdicts.items()
+                        if (subjects.get("calibration") or {}).get(
+                            "status") == "promoted")
                     _LOG.info(
-                        "RivaL composed improvement evaluation "
-                        "calibration=%s learner_race=%s",
-                        (verdicts.get("calibration") or {}).get("status"),
-                        (verdicts.get("learner_race") or {}).get("status"))
+                        "RivaL per-scope improvement evaluation "
+                        "scopes=%d promoted_scopes=%s",
+                        len(verdicts), promoted)
                 except Exception:  # noqa: BLE001 - evaluation never fatal
                     _LOG.exception(
                         "RivaL composed improvement evaluation failed")

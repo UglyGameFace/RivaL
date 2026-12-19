@@ -501,7 +501,8 @@ class LearnerRaceRecorder:
 
     # ---- the comparison read ------------------------------------------
 
-    def summary(self, *, forward_since: datetime | None = None) -> dict:
+    def summary(self, *, forward_since: datetime | None = None,
+                scope: tuple | None = None) -> dict:
         """The race read. Pairs only: every figure is computed over
         race rows — one window, both sides — over the subset where
         both sides were ``ok`` AND the window has settled. Per-call
@@ -522,7 +523,13 @@ class LearnerRaceRecorder:
         passes the last revert stamp so a reverted learner is
         re-judged only on its own post-revert decisions, never on
         the evidence that already triggered a revert. The verdict
-        bar itself is untouched; only the judged window moves."""
+        bar itself is untouched; only the judged window moves.
+
+        ``scope`` (Phase 2 per-scope calibration, 2026-12-19)
+        restricts every fold to one (asset, horizon) scope's rows:
+        the per-scope loop judges the race scope by scope, and a
+        scope's verdict never reads another scope's pairs. The
+        default (None) is the pooled read, unchanged."""
         self.initialize()
         freeze = self.freeze_status()
         frozen_at = None
@@ -621,6 +628,10 @@ class LearnerRaceRecorder:
                 if not chunk:
                     break
                 for row in chunk:
+                    if scope is not None and (
+                            row["asset"] != scope[0]
+                            or int(row["horizon"]) != int(scope[1])):
+                        continue
                     total += 1
                     by_frozen_state[row["frozen_state"]] = \
                         by_frozen_state.get(row["frozen_state"], 0) + 1
@@ -646,6 +657,8 @@ class LearnerRaceRecorder:
             "freeze": freeze,
             "forward_since": (forward_since.isoformat()
                               if forward_since is not None else None),
+            "scope": ({"asset": scope[0], "horizon": int(scope[1])}
+                      if scope is not None else None),
             "rows": total,
             "by_frozen_state": by_frozen_state,
             **_block(forward_fold),

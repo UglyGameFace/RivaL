@@ -331,13 +331,19 @@ class ImprovementLoop:
 
     # ---- the learner-race revert wire ----------------------------------
 
-    def _verified_freeze(self) -> tuple[str | None, list | None, str | None]:
+    def _verified_freeze(self, *, scope: tuple | None = None
+                         ) -> tuple[str | None, list | None, str | None]:
         """Load the race freeze and verify EVERY row the way
         ``frozen_read`` verifies a single row: weights parse, are
         finite, and hash to the fingerprint they were frozen
         under. Returns (freeze_id, rows, None) on success and
         (None, None, reason) on any failure — the caller fails
-        closed on a reason."""
+        closed on a reason.
+
+        ``scope`` (Phase 2, 2026-12-19) restricts the load to one
+        (asset, horizon) scope's freeze rows — the per-scope
+        revert verifies and uses only its own scope's rows. The
+        default (None) is every row, unchanged."""
         with self.store.connect() as conn:
             rows = conn.execute(
                 """SELECT freeze_id, asset, horizon, resolution_source,
@@ -350,6 +356,12 @@ class ImprovementLoop:
             ).fetchall()
         if not rows:
             return None, None, "no_freeze"
+        if scope is not None:
+            rows = [row for row in rows
+                    if row["asset"] == scope[0]
+                    and int(row["horizon"]) == int(scope[1])]
+            if not rows:
+                return None, None, "no_freeze_in_scope"
         freeze_ids = {row["freeze_id"] for row in rows}
         if len(freeze_ids) != 1:
             return None, None, "freeze_not_single"
@@ -380,7 +392,19 @@ class ImprovementLoop:
             })
         return rows[0]["freeze_id"], verified, None
 
-    def _revert_live_weights_to_freeze(self, stamp: datetime) -> dict:
+    def revert_live_weights_to_freeze(
+            self, stamp: datetime, *, scope: tuple | None = None
+            ) -> dict:
+        """Public entry to the revert action, for the per-scope
+        loop (Phase 2): with ``scope`` set, only that (asset,
+        horizon) scope's weight rows are backed up, reverted, and
+        verified — every other scope's live weights are reported
+        under ``untouched_live_scopes`` and never written."""
+        return self._revert_live_weights_to_freeze(stamp, scope=scope)
+
+    def _revert_live_weights_to_freeze(
+            self, stamp: datetime, *, scope: tuple | None = None
+            ) -> dict:
         """The revert action. Verify the freeze, snapshot the
         current live weights to the append-only backup table,
         then write the frozen weights into the live table as the
@@ -391,7 +415,7 @@ class ImprovementLoop:
         reports failure. Any failure before the write leaves the
         live weights untouched."""
         self.initialize()
-        freeze_id, frozen, reason = self._verified_freeze()
+        freeze_id, frozen, reason = self._verified_freeze(scope=scope)
         if frozen is None:
             return {"fired": False, "reason": reason}
         stamp_iso = stamp.isoformat()
@@ -407,14 +431,22 @@ class ImprovementLoop:
             live_by_scope = {
                 (row["asset"], int(row["horizon"]),
                  row["resolution_source"]): row for row in live}
+            # A scoped revert backs up and (on a failed post-write
+            # verification) restores ONLY its scope's rows; the
+            # unscoped path covers every live row, as before.
+            live_in_scope = [
+                row for row in live
+                if scope is None or (
+                    row["asset"] == scope[0]
+                    and int(row["horizon"]) == int(scope[1]))]
             backup_id = hashlib.sha256(canonical({
                 "at": stamp_iso, "freeze_id": freeze_id,
                 "scopes": sorted(
                     [row["asset"], int(row["horizon"]),
                      row["resolution_source"], row["weights_sha256"]]
-                    for row in live),
+                    for row in live_in_scope),
             }).encode()).hexdigest()
-            for row in live:
+            for row in live_in_scope:
                 conn.execute(
                     """INSERT INTO rival_poly_fullctx_weight_backups
                        (backup_id,backed_up_at,reason,freeze_id,asset,
@@ -481,7 +513,7 @@ class ImprovementLoop:
             if bad:
                 # Restore the backup taken above, scope by scope —
                 # a half-applied revert must never stand.
-                for brow in live:
+                for brow in live_in_scope:
                     conn.execute(
                         """UPDATE rival_poly_fullctx_weights
                            SET weights_json=?,weights_sha256=?,

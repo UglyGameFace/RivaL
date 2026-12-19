@@ -305,6 +305,14 @@ class PolymarketComposedEngine:
         # exactly as before the loop existed.
         self._improvement = None
         self._improvement_cache: tuple[float, dict | None] | None = None
+        # Per-scope calibration (Phase 2, 2026-12-19): the consult
+        # state the agreement pricing actually reads — the pooled
+        # loop above is kept as the record of the pooled era, but
+        # promotion is judged and consulted PER SCOPE now. Lazily
+        # built; the standing check is cached per scope.
+        self._scope_improvement = None
+        self._scope_improvement_cache: dict = {}
+        self._scope_calibration_shadow = None
 
     def initialize(self):
         if self._initialized:
@@ -423,7 +431,8 @@ class PolymarketComposedEngine:
         if (read["learner_state"] == "ok"
                 and read["learner_direction"] == call["direction"]):
             calibrated = self._calibrated_probability(
-                read["probability_up"], call["direction"])
+                read["probability_up"], call["direction"],
+                asset=read["asset"], horizon=int(read["horizon"]))
             if calibrated is not None:
                 edge_probability_up = calibrated
                 calibration_promoted = True
@@ -539,32 +548,67 @@ class PolymarketComposedEngine:
             _LOG.exception(
                 "RivaL calibration shadow record failed slug=%s",
                 read["slug"])
-
-    def _calibrated_probability(self, probability_up, direction):
-        """The self-improvement consult: the calibrated
-        probability_up for one would-be agreement while a fresh
-        calibration promotion record stands, else None (price on
-        the raw probability — the pre-loop behaviour). The pinned
-        mapping rides in the promotion record itself; the standing
-        check is cached for ``_STANDING_TTL_SECONDS`` like the
-        other standing reads, and every failure fails safe to
-        None."""
+        # The per-scope shadow row (Phase 2): the same decision
+        # recorded against its own scope's fit, on the per-scope
+        # recorder's tables. Separately guarded — a scope-shadow
+        # failure never reaches the decision either.
         try:
+            if self._scope_calibration_shadow is None:
+                from parlay_bot.perpetuals.polymarket_scope_calibration import (
+                    ScopeCalibrationShadowRecorder,
+                )
+                self._scope_calibration_shadow = \
+                    ScopeCalibrationShadowRecorder(self.store)
+            from parlay_bot.perpetuals.polymarket_tournament import (
+                scope_key,
+            )
+            self._scope_calibration_shadow.record(
+                key=scope_key(read["asset"], int(read["horizon"])),
+                trigger_model=read["trigger_model"], slug=read["slug"],
+                decision=decision, decided_at=stamp.isoformat(),
+                trigger_direction=call["direction"],
+                probability_up=read["probability_up"])
+        except Exception:  # noqa: BLE001 - shadow only, never fatal
+            _LOG.exception(
+                "RivaL scope calibration shadow record failed slug=%s",
+                read["slug"])
+
+    def _calibrated_probability(self, probability_up, direction,
+                                *, asset=None, horizon=None):
+        """The self-improvement consult, PER SCOPE (Phase 2,
+        2026-12-19): the calibrated probability_up for one would-be
+        agreement while a fresh calibration promotion record
+        stands IN THE DECISION'S OWN SCOPE, else None (price on
+        the raw probability). A promotion in another scope never
+        prices this decision; a decision whose scope is unknown
+        prices raw. The pinned mapping rides in the scope's
+        promotion record itself; the standing check is cached per
+        scope for ``_STANDING_TTL_SECONDS``, and every failure
+        fails safe to None."""
+        try:
+            if asset is None or horizon is None:
+                return None
+            from parlay_bot.perpetuals.polymarket_tournament import (
+                scope_key,
+            )
+            key = scope_key(asset, int(horizon))
             now = time.monotonic()
-            cached = self._improvement_cache
+            cached = self._scope_improvement_cache.get(key)
             if cached is None \
                     or now - cached[0] >= _STANDING_TTL_SECONDS:
                 mapping = None
-                if self._improvement is None:
-                    from parlay_bot.perpetuals.polymarket_improvement import (
-                        ImprovementLoop,
+                if self._scope_improvement is None:
+                    from parlay_bot.perpetuals.polymarket_scope_calibration import (
+                        ScopeImprovementLoop,
                     )
-                    self._improvement = ImprovementLoop(self.store)
-                record = self._improvement.calibration_promotion()
+                    self._scope_improvement = ScopeImprovementLoop(
+                        self.store)
+                record = self._scope_improvement.calibration_promotion(
+                    key)
                 if record is not None:
                     mapping = record["evidence"].get("mapping")
                 cached = (now, mapping)
-                self._improvement_cache = cached
+                self._scope_improvement_cache[key] = cached
             if not cached[1]:
                 return None
             from parlay_bot.perpetuals.polymarket_calibration import (
@@ -573,7 +617,7 @@ class PolymarketComposedEngine:
             return calibrate_up(cached[1], probability_up, direction)
         except Exception:  # noqa: BLE001 - consult never blocks a decision
             _LOG.exception(
-                "RivaL composed improvement consult failed; "
+                "RivaL composed scope improvement consult failed; "
                 "pricing on the raw probability")
             return None
 
@@ -698,16 +742,30 @@ class PolymarketComposedEngine:
         return dict(row) if row is not None else None
 
     def _improvement_summary(self) -> dict | None:
-        """The self-improvement loop's standing states, for the
-        summary and the gate read. Guarded: an unreadable loop
-        state reads as None, never as a promotion."""
+        """The improvement loops' standing states, for the
+        summary and the gate read. Phase 2: the headline is the
+        PER-SCOPE loop's summary (per-scope states, nothing
+        pooled); the pooled loop's summary rides under ``pooled``
+        as the record of the pooled era. Guarded: an unreadable
+        loop state reads as None, never as a promotion."""
         try:
-            if self._improvement is None:
-                from parlay_bot.perpetuals.polymarket_improvement import (
-                    ImprovementLoop,
+            if self._scope_improvement is None:
+                from parlay_bot.perpetuals.polymarket_scope_calibration import (
+                    ScopeImprovementLoop,
                 )
-                self._improvement = ImprovementLoop(self.store)
-            return self._improvement.summary()
+                self._scope_improvement = ScopeImprovementLoop(
+                    self.store)
+            summary = self._scope_improvement.summary()
+            try:
+                if self._improvement is None:
+                    from parlay_bot.perpetuals.polymarket_improvement import (
+                        ImprovementLoop,
+                    )
+                    self._improvement = ImprovementLoop(self.store)
+                summary["pooled"] = self._improvement.summary()
+            except Exception:  # noqa: BLE001 - pooled record only
+                summary["pooled"] = None
+            return summary
         except Exception:  # noqa: BLE001 - a read must not fail the record
             _LOG.exception(
                 "RivaL composed improvement summary unreadable")

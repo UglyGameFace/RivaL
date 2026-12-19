@@ -3548,6 +3548,7 @@ class RivalDiscordClient(discord.Client):
         from parlay_bot.perpetuals import (
             polymarket_learner_race as _learner_race,
         )
+        from parlay_bot.perpetuals import polymarket_tournament as _tournament
         from parlay_bot.perpetuals import polymarket_trigger as _trigger
         from parlay_bot.perpetuals import (
             polymarket_trigger_measurement as _measurement,
@@ -3556,6 +3557,7 @@ class RivalDiscordClient(discord.Client):
 
         challenger = _trigger.PolymarketTriggerChallenger(self.store)
         measurement = _measurement.TriggerLearnerMeasurement(self.store)
+        tournament = _tournament.PolymarketTournamentRecorder(self.store)
         composed = _composed.PolymarketComposedEngine(
             self.store,
             entry_price_cap_enabled=bool(
@@ -3575,6 +3577,7 @@ class RivalDiscordClient(discord.Client):
         try:
             await asyncio.to_thread(challenger.initialize)
             await asyncio.to_thread(measurement.initialize)
+            await asyncio.to_thread(tournament.initialize)
             await asyncio.to_thread(composed.initialize)
             await asyncio.to_thread(race.initialize)
             await asyncio.to_thread(parity.initialize)
@@ -3607,7 +3610,7 @@ class RivalDiscordClient(discord.Client):
                 self._composed_sweep_loop(composed, race),
                 name="composed-engine-sweep")
         self._spawn_worker(
-            self._trigger_read_sweep_loop(measurement),
+            self._trigger_read_sweep_loop(measurement, tournament),
             name="trigger-read-sweep")
         _LOG.info(
             "RivaL trigger challenger live (shadow) variants=%s scopes=%d: %s",
@@ -3769,7 +3772,8 @@ class RivalDiscordClient(discord.Client):
                         "RivaL composed improvement evaluation failed")
             await asyncio.sleep(120)
 
-    async def _trigger_read_sweep_loop(self, measurement) -> None:
+    async def _trigger_read_sweep_loop(self, measurement,
+                                       tournament=None) -> None:
         """Slice S5b read sweep: every trigger call eventually
         carries a learner read. Fires whose fire-moment read never
         landed — Virginia-watcher-origin fires (the S2 observer runs
@@ -3780,7 +3784,14 @@ class RivalDiscordClient(discord.Client):
         before the fire, and never a fabricated fire-moment scoring.
         The composed sweep then composes those reads like any other.
         Measurement is unconditional shadow work, so this sweep is
-        not behind the composed engine's flag."""
+        not behind the composed engine's flag.
+
+        The per-slot tournament projection rides this sweep
+        (Phase 1, 2026-12-19): the registry's unified rows are
+        projected from the source ledgers on the same cadence —
+        the same class of unconditional shadow recording, and
+        sequential within this loop rather than phase-aligned
+        with the composed sweep's own anti-joins."""
         while not self.is_closed():
             try:
                 self._note_loop_health(
@@ -3802,6 +3813,31 @@ class RivalDiscordClient(discord.Client):
                 self._note_loop_health(
                     "read_sweep", "record_missing_reads",
                     error=f"{type(exc).__name__}: {exc}")
+            if tournament is not None:
+                try:
+                    self._note_loop_health(
+                        "tournament_sweep", "record_pending",
+                        action="projecting tournament rows")
+                    t_counts = await asyncio.to_thread(
+                        tournament.record_pending)
+                    self._note_loop_health(
+                        "tournament_sweep", "record_pending",
+                        action=f"counts={t_counts}")
+                    if t_counts.get("projected") or t_counts.get("graded"):
+                        _LOG.info(
+                            "RivaL tournament sweep projected=%s "
+                            "graded=%s incumbent=%s trigger_fired=%s "
+                            "trigger_no_fire=%s learner_direction=%s",
+                            t_counts["projected"], t_counts["graded"],
+                            t_counts["incumbent"],
+                            t_counts["trigger_fired"],
+                            t_counts["trigger_no_fire"],
+                            t_counts["learner_direction"])
+                except Exception as exc:  # noqa: BLE001 - shadow only
+                    _LOG.exception("RivaL tournament sweep failed")
+                    self._note_loop_health(
+                        "tournament_sweep", "record_pending",
+                        error=f"{type(exc).__name__}: {exc}")
             await asyncio.sleep(120)
 
     async def _measure_trigger_fire(self, measurement, fire) -> None:

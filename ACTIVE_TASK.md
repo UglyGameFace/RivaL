@@ -13,6 +13,12 @@ Updated 2026-12-08. This is a repository checkpoint, not a global task lock; pri
 - Production validation and cleanup: update this checkpoint with the PR, actual checks, deployed source/receipt evidence and safe branch retirement. Keep #299/#6 open: a measurement repair does not resolve model quality. Preserve the independent #347/#554 reliability work and all unrelated work.
 - Research focus: pause expansion, complete current frozen tests, then consider only a registered Polymarket BTC 15m proposal after the standing price-first requirement is met. Use its issuance-time market price and executable costs; one changed input family, untouched future outcomes, no holdout mining. Existing broader recorders/tests continue. Trial issuance was resumed 2026-11-25 on the owner's direct order (decision below); no live gate is relaxed — issuance only lets evidence accrue again. Details: [MODEL_EVIDENCE_INTEGRITY.md](docs/MODEL_EVIDENCE_INTEGRITY.md).
 
+## December 19 · Forward path settlement
+
+- Branch `fix/settlement-queue-reads-20261219` addresses the five-minute backlog independently of composed replay in #1065. The production five-minute lookup rejected 78,366 longer-horizon rows and read 27,465 blocks to return no candidates in 4.41 seconds.
+- Index only pending paths by horizon and target time. Keep the time-ordered index for the combined 15/60 queue. PostgreSQL replay on 800,000 synthetic rows preserved all four ordered selections and reduced shared blocks for the empty five-minute backlog from 39,903 to two. The focused SQLite and PostgreSQL run passed 125 tests. Verify the deployed plan and queue counts after rollout before retiring the branch.
+- The shadow-model batch uses different tables. The tested alternative changed nine tied keys at the 240-row cutoff. Leave it out and retain all rows with missing labels. No changes to issuance, grading or qualification. Keep #6 and #299 open.
+
 ## Objective and immutable gates
 Recover authenticated, chronologically eligible XMarket history; maintain independent prospective shadows; prove source-baseline and executable after-cost performance before promotion; verify Discord next-target and settlement behavior. No real orders, retroactive forecasts, holdout mining, recurring historical retraining, or relaxed gates (>=150 independent forward targets, >=21 UTC days, >=80% matched quotes, positive robust after-cost versus baseline).
 

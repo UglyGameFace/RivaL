@@ -391,6 +391,13 @@ class ProspectivePathLedger:
             );
             CREATE INDEX IF NOT EXISTS idx_rival_forward_paths_pending
                 ON rival_forward_paths(state,target_opened_at);
+            -- The five-minute reserve searches one horizon across both
+            -- age queues. The time-first scan above serves the combined
+            -- 15/60 queue but must walk every longer path to prove the
+            -- five-minute backlog empty. Keep this index pending-only.
+            CREATE INDEX IF NOT EXISTS idx_rival_forward_paths_pending_horizon
+                ON rival_forward_paths(horizon_minutes,target_opened_at)
+                WHERE state='pending';
             CREATE INDEX IF NOT EXISTS idx_rival_forward_paths_score
                 ON rival_forward_paths(asset,horizon_minutes,side,issued_at);
             CREATE TABLE IF NOT EXISTS rival_forward_path_targets (

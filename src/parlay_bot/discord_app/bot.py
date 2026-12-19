@@ -873,7 +873,6 @@ class RivalDiscordClient(discord.Client):
         self._retention_task: asyncio.Task[None] | None = None
         self._poly_research_task: asyncio.Task[None] | None = None
         self._poly_trigger_task: asyncio.Task[None] | None = None
-        self._desk_feed_task: asyncio.Task[None] | None = None
         # Locked test of the Up/Down price formula vs Polymarket's price.
         from parlay_bot.perpetuals.polymarket_formula_test import FormulaTest
         from parlay_bot.perpetuals.spot_reference import SpotReference
@@ -1864,10 +1863,6 @@ class RivalDiscordClient(discord.Client):
         if self._poly_trigger_task is None:
             self._poly_trigger_task = self._spawn_worker(
                 self._poly_trigger_loop(), name="rival-polymarket-desk-trigger",
-            )
-        if self._desk_feed_task is None:
-            self._desk_feed_task = self._spawn_worker(
-                self._desk_feed_loop(), name="rival-desk-feed-relay",
             )
         if self._formula_task is None:
             self._formula_task = self._spawn_worker(
@@ -3768,113 +3763,6 @@ class RivalDiscordClient(discord.Client):
                     _LOG.exception(
                         "RivaL composed improvement evaluation failed")
             await asyncio.sleep(120)
-
-    async def _desk_feed_loop(self) -> None:
-        """Desk feed relay: DM each new Trading Desk btc-15m-live call
-        to the users who opted in (one pick in Track Next
-        Predictions). Relayed calls are the Desk's own record — this
-        loop never re-decides, re-grades, or re-times them, it DMs
-        nobody who has not subscribed, and it fails soft: a relay
-        problem never blocks the bot."""
-        await self.wait_until_ready()
-        if not os.environ.get("RIVAL_WATCHER_INGEST_SECRET", ""):
-            _LOG.info(
-                "RivaL Desk feed relay idle: ingest secret not configured")
-            return
-        from parlay_bot.perpetuals import desk_feed as _desk_feed
-
-        relay = _desk_feed.DeskRelayStore(self.store)
-        try:
-            await asyncio.to_thread(relay.initialize)
-        except Exception:  # noqa: BLE001 - relay never blocks startup
-            _LOG.exception("RivaL Desk feed relay initialization failed")
-            return
-        _LOG.info("RivaL Desk feed relay live (lane=%s, label=%s)",
-                  _desk_feed.LANE, _desk_feed.LABEL)
-        while not self.is_closed():
-            try:
-                await self._desk_feed_notify_once(relay)
-            except Exception:  # noqa: BLE001 - one bad cycle is contained
-                _LOG.exception("RivaL Desk feed notify cycle failed")
-            await asyncio.sleep(30)
-
-    async def _desk_feed_notify_once(self, relay) -> None:
-        from parlay_bot.perpetuals import desk_feed as _desk_feed
-
-        now = int(datetime.now(UTC).timestamp())
-        pending = await asyncio.to_thread(relay.pending_calls)
-        if not pending:
-            return
-        subscribers = await asyncio.to_thread(relay.subscribed_user_ids)
-        for call in pending:
-            if call["lane"] != _desk_feed.LANE:
-                # The other relayed lanes are panel-store only: the
-                # live panel's own pings notify their trackers. This
-                # subscription DM is the btc-15m-live feed only, and
-                # its formatter speaks for that one lane.
-                await asyncio.to_thread(
-                    relay.set_notify_state, call["call_id"], "skipped")
-                continue
-            if call["replay"] or int(call["window_end"]) <= now:
-                # Stored for the record, never DM'd: a backfill or a
-                # late arrival must not spam subscribers with a call
-                # whose window is already over.
-                await asyncio.to_thread(
-                    relay.set_notify_state, call["call_id"], "skipped")
-                continue
-            proving = None
-            if self.settings.rival_composed_engine_callmaker:
-                # S6 cutover: the composed engine makes the calls
-                # now. An agreed call is DM'd with the engine's
-                # PROVING standing line; a decided non-agree is
-                # closed as skipped and never DM'd; no decision yet
-                # leaves the call pending for the next cycle (the
-                # window-end rule above closes it if the decision
-                # never lands in time). The relay record is untouched.
-                engine = getattr(self, "_composed_engine", None)
-                if engine is None:
-                    continue
-                action, proving = await asyncio.to_thread(
-                    _desk_feed.callmaker_gate, engine, call)
-                if action == "skip":
-                    await asyncio.to_thread(
-                        relay.set_notify_state, call["call_id"], "skipped")
-                    _LOG.info(
-                        "RivaL Desk feed callmaker gate skipped call=%s",
-                        call["call_id"])
-                    continue
-                if action == "wait":
-                    continue
-            if not subscribers:
-                continue
-            already = await asyncio.to_thread(
-                relay.notified_user_ids, call["call_id"])
-            text = _desk_feed.format_desk_call_message(call, proving=proving)
-            for user_id in subscribers:
-                if user_id in already:
-                    continue
-                try:
-                    user = self.get_user(int(user_id)) or \
-                        await self.fetch_user(int(user_id))
-                    channel = user.dm_channel or await asyncio.wait_for(
-                        user.create_dm(), timeout=5)
-                    message = await asyncio.wait_for(
-                        channel.send(text), timeout=8)
-                except Exception:  # noqa: BLE001 - one user, contained
-                    _LOG.warning(
-                        "RivaL Desk feed DM failed user=%s call=%s",
-                        user_id, call["call_id"], exc_info=True)
-                    continue
-                await asyncio.to_thread(
-                    relay.record_notification, call["call_id"], user_id,
-                    str(channel.id), str(message.id))
-                _LOG.info("RivaL Desk feed DM sent call=%s user=%s",
-                          call["call_id"], user_id)
-            done = await asyncio.to_thread(
-                relay.notified_user_ids, call["call_id"])
-            if all(uid in done for uid in subscribers):
-                await asyncio.to_thread(
-                    relay.set_notify_state, call["call_id"], "sent")
 
     async def _trigger_read_sweep_loop(self, measurement) -> None:
         """Slice S5b read sweep: every trigger call eventually

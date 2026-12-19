@@ -6,11 +6,11 @@ presented calls, never what is recorded and never the gate:
 
 - the composed engine gains presentation reads (decision_for_window,
   standing, proving_note) and a pure gate (presents);
-- the Desk relay's presentation paths — the subscriber DM loop's
-  gate (desk_feed.callmaker_gate + format_desk_call_message) and the
-  live panel's headline call and ping — present a relayed call only
-  when the engine's decision for its window is an agree, labeled
-  PROVING with the engine's standing;
+- the Desk relay's presentation path — the live panel's headline
+  call and ping — presents a relayed call only when the engine's
+  decision for its window is an agree, labeled PROVING with the
+  engine's standing (the subscriber DM loop that once shared this
+  gate was retired on 2026-12-18 with the closed btc-15m-live lane);
 - the v3-era contract forecast (Auto-Hunt annotation + completion
   edit) is still recorded by observe() but no longer presented as a
   contract's call.
@@ -19,7 +19,6 @@ With the flag off, every surface behaves exactly as before; the
 flag-off assertions below pin that.
 """
 import hashlib
-import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -41,8 +40,6 @@ from parlay_bot.discord_app.polymarket_watch import (
 from parlay_bot.perpetuals.desk_feed import (
     DeskRelayStore,
     apply_signed_desk_records,
-    callmaker_gate,
-    format_desk_call_message,
 )
 from parlay_bot.perpetuals.model_checkpoints import canonical
 from parlay_bot.perpetuals.polymarket_composed import (
@@ -197,7 +194,7 @@ def test_decision_for_window_veto_skip_and_missing(tmp_path):
         asset="BTC", horizon=15, window_start=WS + 900) is None
 
 
-# ---- Desk relay gate + DM text -----------------------------------------
+# ---- Shared fake engine (the panel tests' decision source) -------------
 
 
 class _FakeEngine:
@@ -211,45 +208,6 @@ class _FakeEngine:
 
     def proving_note(self):
         return "PROVING-LINE"
-
-
-def _relay_call(**overrides):
-    call = {
-        "call_id": "btc-15m-live-1", "lane": "btc-15m-live",
-        "asset": "BTC", "window_start": WS, "window_end": WS + 900,
-        "direction": "Up", "entry_price": 0.77, "replay": 0,
-        "payload": json.dumps(
-            {"trigger": {"elapsed_at_trigger_s": 130}}),
-    }
-    call.update(overrides)
-    return call
-
-
-def test_callmaker_gate_actions():
-    call = _relay_call()
-    engine = _FakeEngine({"decision": "agree"})
-    assert callmaker_gate(engine, call) == ("send", "PROVING-LINE")
-    assert engine.seen == ("BTC", 15, WS)
-    for decision in ("veto", "skip", "cold", "unavailable"):
-        engine = _FakeEngine({"decision": decision})
-        assert callmaker_gate(engine, call) == ("skip", None)
-    engine = _FakeEngine(None)
-    assert callmaker_gate(engine, call) == ("wait", None)
-
-
-def test_desk_message_proving_line_is_additive():
-    call = _relay_call()
-    legacy = format_desk_call_message(call)
-    # The call-reporting rule binds in both shapes.
-    assert "Bitcoin (BTC), 15-minute window" in legacy
-    assert "**Up** at entry price **0.77**" in legacy
-    assert "Not a RivaL model call" in legacy
-    assert "PROVING-LINE" not in legacy
-    gated = format_desk_call_message(call, proving="PROVING-LINE")
-    assert "Bitcoin (BTC), 15-minute window" in gated
-    assert "PROVING-LINE" in gated
-    assert "composed engine" in gated
-    assert "Not a RivaL model call" not in gated
 
 
 # ---- Live panel ----------------------------------------------------------

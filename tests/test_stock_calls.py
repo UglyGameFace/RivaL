@@ -370,13 +370,20 @@ def test_parse_earnings_calendar_shapes():
         {"name": "no symbol"}]}}) == {"NVDA", "AAPL"}
     # A day with nobody reporting is an empty set, not a failure.
     assert parse_earnings_calendar({"data": {"rows": []}}) == set()
+    # The venue's no-calendar shape (weekends/holidays, measured
+    # 2026-12-18): full envelope, rows null -- a calendar actually
+    # read, saying nobody reports.
+    assert parse_earnings_calendar({"data": {
+        "asOf": "Sat, Dec 19, 2026", "headers": {"symbol": "Symbol"},
+        "rows": None}}) == set()
     # The legacy key is accepted as a defensive alternate.
     assert parse_earnings_calendar({"data": {"earningsCalendar": [
         {"symbol": "MSFT"}]}}) == {"MSFT"}
     # Anything unreadable is a failed fetch (None), never an
     # invented empty calendar.
     assert parse_earnings_calendar({"data": {}}) is None
-    assert parse_earnings_calendar({"data": {"rows": None}}) is None
+    assert parse_earnings_calendar({"data": None}) is None
+    assert parse_earnings_calendar({"data": {"rows": "oops"}}) is None
     assert parse_earnings_calendar({"status": {"rCode": 400}}) is None
     assert parse_earnings_calendar(None) is None
     assert parse_earnings_calendar("not a dict") is None

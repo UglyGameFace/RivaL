@@ -79,6 +79,8 @@ class PerpetualColdArchiveService:
                 );
                 CREATE INDEX IF NOT EXISTS idx_perp_archive_cold_candidates
                     ON perp_market_candles (closed_at,venue,contract,quote,interval_minutes,opened_at);
+                CREATE INDEX IF NOT EXISTS idx_perp_candles_retention
+                    ON perp_market_candles (opened_at);
                 """
             )
         self._initialized = True

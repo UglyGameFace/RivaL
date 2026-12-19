@@ -92,6 +92,8 @@ class FamilyQuoteShadow:
             );
             CREATE INDEX IF NOT EXISTS idx_rival_family_quote_exit
               ON rival_family_quote_shadow(state,target_close_at);
+            CREATE INDEX IF NOT EXISTS idx_rival_family_quote_retention
+              ON rival_family_quote_shadow(state,issued_at);
             CREATE INDEX IF NOT EXISTS idx_rival_family_quote_source
               ON rival_family_quote_shadow(asset,venue,contract,quote,
                   horizon_minutes,family,target_close_at);

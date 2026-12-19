@@ -106,6 +106,17 @@ GRADING_BASES = ("call", "would_have_been", "none")
 # rejections from being frozen as its terminal record.
 NO_FIRE_GRACE_S = 300
 
+# Batched-write chunk sizes. The compatibility connection exposes
+# only execute (no executemany), so batching is multi-row VALUES /
+# CASE statements through plain execute — the house pattern. Chunk
+# sizes keep every statement below SQLite's minimum variable limit
+# (999): an insert row carries 20 parameters, an update row 7.
+_INSERT_CHUNK = 40
+_UPDATE_CHUNK = 100
+# Candidate slugs per batched rejection lookup in the no-fire
+# projection (2 + n parameters per statement).
+_REJECTION_LOOKUP_CHUNK = 200
+
 _TRIGGER_ENGINE_IDS = {
     "polymarket-desk-trigger-v1": "trigger-base",
     "polymarket-desk-trigger-early60-v1": "trigger-early60",
@@ -358,6 +369,10 @@ class PolymarketTournamentRecorder:
                     CREATE INDEX IF NOT EXISTS
                         idx_poly_tournament_rows_slug
                         ON rival_poly_tournament_rows(slug);
+                    CREATE INDEX IF NOT EXISTS
+                        idx_poly_tournament_rows_pending
+                        ON rival_poly_tournament_rows(id)
+                        WHERE outcome IS NULL;
                 """)
                 stamp = datetime.now(UTC).isoformat()
                 for key, engine in registrations():
@@ -430,31 +445,49 @@ class PolymarketTournamentRecorder:
             + counts["trigger_no_fire"] + counts["learner_direction"])
         return counts
 
-    def _insert_row(self, conn, *, engine_id, asset, horizon, slug,
+    @staticmethod
+    def _row_params(*, engine_id, asset, horizon, slug,
                     condition_id, window_start, decided_at, state,
                     state_detail, direction, entry_price,
                     probability_up, market_probability_up,
                     call_issued_at, grading_basis, source_ref,
-                    evidence, projected_at) -> bool:
+                    evidence, projected_at) -> tuple:
         digest = hashlib.sha256(canonical(evidence).encode()).hexdigest()
-        cur = conn.execute(
-            """INSERT INTO rival_poly_tournament_rows
-               (engine_id, scope_key, asset, horizon, slug,
-                condition_id, window_start, decided_at, state,
-                state_detail, direction, entry_price, probability_up,
-                market_probability_up, call_issued_at, grading_basis,
-                source_ref, evidence_sha256, evidence_json,
+        return (engine_id, scope_key(asset, horizon), asset,
+                int(horizon), slug, condition_id, int(window_start),
+                decided_at, state, state_detail, direction, entry_price,
+                probability_up, market_probability_up, call_issued_at,
+                grading_basis, source_ref, digest, canonical(evidence),
                 projected_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-               ON CONFLICT(engine_id, slug) DO NOTHING""",
-            (engine_id, scope_key(asset, horizon), asset,
-             int(horizon), slug, condition_id, int(window_start),
-             decided_at, state, state_detail, direction, entry_price,
-             probability_up, market_probability_up, call_issued_at,
-             grading_basis, source_ref, digest, canonical(evidence),
-             projected_at),
-        )
-        return cur.rowcount > 0
+
+    @staticmethod
+    def _insert_rows(conn, rows) -> int:
+        """Insert projected rows in bounded multi-row VALUES chunks.
+
+        One statement per chunk replaces one statement per row: the
+        sweep no longer holds its connection across thousands of
+        single-row round trips (the connection-held warnings of
+        2026-12-19). ON CONFLICT DO NOTHING semantics are unchanged;
+        the return is the number of rows actually written, exactly
+        what the per-row rowcount sum used to report."""
+        written = 0
+        slots = "(" + ",".join("?" for _ in range(20)) + ")"
+        for offset in range(0, len(rows), _INSERT_CHUNK):
+            chunk = rows[offset:offset + _INSERT_CHUNK]
+            cur = conn.execute(
+                """INSERT INTO rival_poly_tournament_rows
+                   (engine_id, scope_key, asset, horizon, slug,
+                    condition_id, window_start, decided_at, state,
+                    state_detail, direction, entry_price, probability_up,
+                    market_probability_up, call_issued_at, grading_basis,
+                    source_ref, evidence_sha256, evidence_json,
+                    projected_at)
+                   VALUES """ + ",".join(slots for _ in chunk)
+                + " ON CONFLICT(engine_id, slug) DO NOTHING",
+                tuple(value for row in chunk for value in row),
+            )
+            written += cur.rowcount
+        return written
 
     def _project_incumbent(self, counts, limit, projected_at):
         engine = ENGINES_BY_ID[INCUMBENT_ENGINE_ID]
@@ -484,37 +517,37 @@ class PolymarketTournamentRecorder:
                    LIMIT ?""",
                 (engine.engine_id, int(limit)),
             ).fetchall()
+        rows = []
+        for row in pairs:
+            state, basis, state_detail = _incumbent_state(
+                row["decision"])
+            if state_detail is None:
+                state_detail = row["state_detail"]
+            evidence = {
+                "engine": engine.engine_id,
+                "scope": scope_key(row["asset"], int(row["horizon"])),
+                "decision": row["decision"],
+                "learner_state": row["learner_state"],
+                "decision_evidence_sha256": row["decision_evidence"],
+                "call_evidence_sha256": row["call_evidence"],
+                "source_ref": "composed_decisions",
+            }
+            rows.append(self._row_params(
+                engine_id=engine.engine_id,
+                asset=row["asset"], horizon=int(row["horizon"]),
+                slug=row["slug"], condition_id=row["condition_id"],
+                window_start=_window_start_of(row),
+                decided_at=str(row["decided_at"]), state=state,
+                state_detail=state_detail,
+                direction=row["trigger_direction"],
+                entry_price=row["entry_price"],
+                probability_up=row["probability_up"],
+                market_probability_up=row["call_baseline"],
+                call_issued_at=_as_text(row["call_issued_at"]),
+                grading_basis=basis, source_ref="composed_decisions",
+                evidence=evidence, projected_at=projected_at))
         with self._lock, self.store.connect() as conn:
-            for row in pairs:
-                state, basis, state_detail = _incumbent_state(
-                    row["decision"])
-                if state_detail is None:
-                    state_detail = row["state_detail"]
-                evidence = {
-                    "engine": engine.engine_id,
-                    "scope": scope_key(row["asset"], int(row["horizon"])),
-                    "decision": row["decision"],
-                    "learner_state": row["learner_state"],
-                    "decision_evidence_sha256": row["decision_evidence"],
-                    "call_evidence_sha256": row["call_evidence"],
-                    "source_ref": "composed_decisions",
-                }
-                written = self._insert_row(
-                    conn,
-                    engine_id=engine.engine_id,
-                    asset=row["asset"], horizon=int(row["horizon"]),
-                    slug=row["slug"], condition_id=row["condition_id"],
-                    window_start=_window_start_of(row),
-                    decided_at=str(row["decided_at"]), state=state,
-                    state_detail=state_detail,
-                    direction=row["trigger_direction"],
-                    entry_price=row["entry_price"],
-                    probability_up=row["probability_up"],
-                    market_probability_up=row["call_baseline"],
-                    call_issued_at=_as_text(row["call_issued_at"]),
-                    grading_basis=basis, source_ref="composed_decisions",
-                    evidence=evidence, projected_at=projected_at)
-                counts["incumbent"] += int(written)
+            counts["incumbent"] += self._insert_rows(conn, rows)
 
     def _project_trigger_fired(self, counts, engine, limit, projected_at):
         with self.store.connect() as conn:
@@ -536,31 +569,31 @@ class PolymarketTournamentRecorder:
                    LIMIT ?""",
                 (engine.engine_id, engine.source_model, int(limit)),
             ).fetchall()
+        rows = []
+        for row in calls:
+            evidence = {
+                "engine": engine.engine_id,
+                "scope": scope_key(row["asset"], int(row["horizon"])),
+                "model": engine.source_model,
+                "variant": engine.constants_json,
+                "call_evidence_sha256": row["call_evidence"],
+                "source_ref": "trigger_calls",
+            }
+            rows.append(self._row_params(
+                engine_id=engine.engine_id,
+                asset=row["asset"], horizon=int(row["horizon"]),
+                slug=row["slug"], condition_id=row["condition_id"],
+                window_start=int(row["window_start"]),
+                decided_at=str(row["issued_at"]), state="fired",
+                state_detail=None, direction=row["direction"],
+                entry_price=row["entry_price"],
+                probability_up=None,
+                market_probability_up=row["market_baseline"],
+                call_issued_at=_as_text(row["issued_at"]),
+                grading_basis="call", source_ref="trigger_calls",
+                evidence=evidence, projected_at=projected_at))
         with self._lock, self.store.connect() as conn:
-            for row in calls:
-                evidence = {
-                    "engine": engine.engine_id,
-                    "scope": scope_key(row["asset"], int(row["horizon"])),
-                    "model": engine.source_model,
-                    "variant": engine.constants_json,
-                    "call_evidence_sha256": row["call_evidence"],
-                    "source_ref": "trigger_calls",
-                }
-                written = self._insert_row(
-                    conn,
-                    engine_id=engine.engine_id,
-                    asset=row["asset"], horizon=int(row["horizon"]),
-                    slug=row["slug"], condition_id=row["condition_id"],
-                    window_start=int(row["window_start"]),
-                    decided_at=str(row["issued_at"]), state="fired",
-                    state_detail=None, direction=row["direction"],
-                    entry_price=row["entry_price"],
-                    probability_up=None,
-                    market_probability_up=row["market_baseline"],
-                    call_issued_at=_as_text(row["issued_at"]),
-                    grading_basis="call", source_ref="trigger_calls",
-                    evidence=evidence, projected_at=projected_at)
-                counts["trigger_fired"] += int(written)
+            counts["trigger_fired"] += self._insert_rows(conn, rows)
 
     def _project_trigger_no_fire(self, counts, engine, limit,
                                  projected_at, now_epoch):
@@ -580,65 +613,82 @@ class PolymarketTournamentRecorder:
                    LIMIT ?""",
                 (engine.engine_id, engine.source_model, int(limit)),
             ).fetchall()
-        with self._lock, self.store.connect() as conn:
-            for candidate in candidates:
-                slug = candidate["slug"]
-                if slug in self._unscopable:
-                    continue
-                parsed = parse_scope_slug(slug)
-                if parsed is None \
-                        or parsed[2] != int(candidate["window_start"]):
-                    self._unscopable.add(slug)
-                    counts["unscopable"] += 1
-                    continue
-                asset, horizon, window_start = parsed
-                if window_start + horizon * 60 + NO_FIRE_GRACE_S \
-                        > now_epoch:
-                    continue  # window open; a later pass takes it
-                rejections = conn.execute(
-                    """SELECT recorded_at, direction, reject_reason,
-                              mid_price, trigger_json
+        eligible = []
+        for candidate in candidates:
+            slug = candidate["slug"]
+            if slug in self._unscopable:
+                continue
+            parsed = parse_scope_slug(slug)
+            if parsed is None \
+                    or parsed[2] != int(candidate["window_start"]):
+                self._unscopable.add(slug)
+                counts["unscopable"] += 1
+                continue
+            asset, horizon, window_start = parsed
+            if window_start + horizon * 60 + NO_FIRE_GRACE_S \
+                    > now_epoch:
+                continue  # window open; a later pass takes it
+            eligible.append((slug, asset, horizon, window_start))
+        # One batched lookup per chunk of eligible slugs replaces the
+        # per-candidate SELECT that used to run on the write
+        # connection inside the insert loop.
+        rejections_by_slug: dict = {}
+        with self.store.connect() as conn:
+            for offset in range(0, len(eligible),
+                                _REJECTION_LOOKUP_CHUNK):
+                chunk = eligible[offset:offset + _REJECTION_LOOKUP_CHUNK]
+                placeholders = ",".join("?" for _ in chunk)
+                found = conn.execute(
+                    f"""SELECT slug, recorded_at, direction,
+                              reject_reason, mid_price, trigger_json
                        FROM rival_poly_trigger_rejections
-                       WHERE model=? AND slug=?
-                       ORDER BY recorded_at""",
-                    (engine.source_model, slug),
+                       WHERE model=? AND slug IN ({placeholders})
+                       ORDER BY slug, recorded_at""",
+                    (engine.source_model,
+                     *(item[0] for item in chunk)),
                 ).fetchall()
-                if not rejections:
-                    continue
-                terminal = None
-                for rejection in rejections:
-                    if str(rejection["reject_reason"]).startswith(
-                            "no_trigger"):
-                        terminal = rejection  # at most one, by dedupe
-                if terminal is not None:
-                    reason = "no_trigger"
-                else:
-                    terminal = rejections[-1]
-                    reason = "triggered_but_rejected"
-                evidence = {
-                    "engine": engine.engine_id,
-                    "scope": scope_key(asset, horizon),
-                    "model": engine.source_model,
-                    "reason": reason,
-                    "reject_reason": terminal["reject_reason"],
-                    "rejections": len(rejections),
-                    "mid_price": terminal["mid_price"],
-                    "source_ref": "trigger_rejections",
-                }
-                written = self._insert_row(
-                    conn,
-                    engine_id=engine.engine_id,
-                    asset=asset, horizon=horizon, slug=slug,
-                    condition_id=None, window_start=window_start,
-                    decided_at=str(terminal["recorded_at"]),
-                    state="no_fire", state_detail=reason,
-                    direction=terminal["direction"],
-                    entry_price=None, probability_up=None,
-                    market_probability_up=None, call_issued_at=None,
-                    grading_basis="none",
-                    source_ref="trigger_rejections",
-                    evidence=evidence, projected_at=projected_at)
-                counts["trigger_no_fire"] += int(written)
+                for rejection in found:
+                    rejections_by_slug.setdefault(
+                        rejection["slug"], []).append(rejection)
+        rows = []
+        for slug, asset, horizon, window_start in eligible:
+            rejections = rejections_by_slug.get(slug)
+            if not rejections:
+                continue
+            terminal = None
+            for rejection in rejections:
+                if str(rejection["reject_reason"]).startswith(
+                        "no_trigger"):
+                    terminal = rejection  # at most one, by dedupe
+            if terminal is not None:
+                reason = "no_trigger"
+            else:
+                terminal = rejections[-1]
+                reason = "triggered_but_rejected"
+            evidence = {
+                "engine": engine.engine_id,
+                "scope": scope_key(asset, horizon),
+                "model": engine.source_model,
+                "reason": reason,
+                "reject_reason": terminal["reject_reason"],
+                "rejections": len(rejections),
+                "mid_price": terminal["mid_price"],
+                "source_ref": "trigger_rejections",
+            }
+            rows.append(self._row_params(
+                engine_id=engine.engine_id,
+                asset=asset, horizon=horizon, slug=slug,
+                condition_id=None, window_start=window_start,
+                decided_at=str(terminal["recorded_at"]),
+                state="no_fire", state_detail=reason,
+                direction=terminal["direction"],
+                entry_price=None, probability_up=None,
+                market_probability_up=None, call_issued_at=None,
+                grading_basis="none",
+                source_ref="trigger_rejections",
+                evidence=evidence, projected_at=projected_at))
+        with self._lock, self.store.connect() as conn:
+            counts["trigger_no_fire"] += self._insert_rows(conn, rows)
 
     def _project_learner_direction(self, counts, limit, projected_at):
         engine = ENGINES_BY_ID[LEARNER_DIRECTION_ENGINE_ID]
@@ -668,46 +718,46 @@ class PolymarketTournamentRecorder:
                    LIMIT ?""",
                 (engine.engine_id, BASE_TRIGGER_MODEL, int(limit)),
             ).fetchall()
+        rows = []
+        for row in pairs:
+            direction = row["learner_direction"]
+            entry = None
+            if direction == "UP":
+                entry = row["up_ask"]
+            elif direction == "DOWN":
+                entry = row["down_ask"]
+            state, basis, detail = learner_direction_state(
+                horizon=int(row["horizon"]),
+                learner_state=row["learner_state"],
+                learner_direction=direction, entry_price=entry)
+            evidence = {
+                "engine": engine.engine_id,
+                "scope": scope_key(row["asset"], int(row["horizon"])),
+                "proposer_model": BASE_TRIGGER_MODEL,
+                "learner_state": row["learner_state"],
+                "side_ask": entry,
+                "entry_band": list(ENTRY_BAND),
+                "entry_price_cap": ENTRY_PRICE_CAP,
+                "read_evidence_sha256": row["read_evidence"],
+                "call_evidence_sha256": row["call_evidence"],
+                "source_ref": "learner_read",
+            }
+            rows.append(self._row_params(
+                engine_id=engine.engine_id,
+                asset=row["asset"], horizon=int(row["horizon"]),
+                slug=row["slug"], condition_id=row["condition_id"],
+                window_start=int(row["window_start"]),
+                decided_at=str(row["read_recorded_at"]),
+                state=state, state_detail=detail,
+                direction=direction,
+                entry_price=entry,
+                probability_up=row["read_probability_up"],
+                market_probability_up=row["call_baseline"],
+                call_issued_at=_as_text(row["call_issued_at"]),
+                grading_basis=basis, source_ref="learner_read",
+                evidence=evidence, projected_at=projected_at))
         with self._lock, self.store.connect() as conn:
-            for row in pairs:
-                direction = row["learner_direction"]
-                entry = None
-                if direction == "UP":
-                    entry = row["up_ask"]
-                elif direction == "DOWN":
-                    entry = row["down_ask"]
-                state, basis, detail = learner_direction_state(
-                    horizon=int(row["horizon"]),
-                    learner_state=row["learner_state"],
-                    learner_direction=direction, entry_price=entry)
-                evidence = {
-                    "engine": engine.engine_id,
-                    "scope": scope_key(row["asset"], int(row["horizon"])),
-                    "proposer_model": BASE_TRIGGER_MODEL,
-                    "learner_state": row["learner_state"],
-                    "side_ask": entry,
-                    "entry_band": list(ENTRY_BAND),
-                    "entry_price_cap": ENTRY_PRICE_CAP,
-                    "read_evidence_sha256": row["read_evidence"],
-                    "call_evidence_sha256": row["call_evidence"],
-                    "source_ref": "learner_read",
-                }
-                written = self._insert_row(
-                    conn,
-                    engine_id=engine.engine_id,
-                    asset=row["asset"], horizon=int(row["horizon"]),
-                    slug=row["slug"], condition_id=row["condition_id"],
-                    window_start=int(row["window_start"]),
-                    decided_at=str(row["read_recorded_at"]),
-                    state=state, state_detail=detail,
-                    direction=direction,
-                    entry_price=entry,
-                    probability_up=row["read_probability_up"],
-                    market_probability_up=row["call_baseline"],
-                    call_issued_at=_as_text(row["call_issued_at"]),
-                    grading_basis=basis, source_ref="learner_read",
-                    evidence=evidence, projected_at=projected_at)
-                counts["learner_direction"] += int(written)
+            counts["learner_direction"] += self._insert_rows(conn, rows)
 
     def _grade_pending(self, counts, limit):
         """Fill outcome (and net, where the row grades) on rows
@@ -737,34 +787,52 @@ class PolymarketTournamentRecorder:
                 tuple(slugs),
             ).fetchall()
         by_slug = {row["slug"]: row for row in outcomes}
+        updates = []
+        for row in pending:
+            outcome_row = by_slug.get(row["slug"])
+            if outcome_row is None:
+                continue
+            if row["condition_id"] is not None \
+                    and outcome_row["condition_id"] is not None \
+                    and str(outcome_row["condition_id"]) \
+                    != str(row["condition_id"]):
+                continue
+            outcome = outcome_row["direction"]
+            if outcome not in ("UP", "DOWN"):
+                continue
+            net, fee = (None, None)
+            if row["grading_basis"] in ("call", "would_have_been"):
+                net, fee = _net_and_fee(
+                    direction=row["direction"],
+                    entry_price=row["entry_price"],
+                    asset=row["asset"], horizon=int(row["horizon"]),
+                    call_issued_at=row["call_issued_at"],
+                    outcome=outcome)
+            updates.append((row["id"], outcome, fee, net))
+        # One CASE statement per chunk replaces one UPDATE per row:
+        # the grading fill no longer holds its connection across
+        # thousands of single-row round trips. The outcome IS NULL
+        # guard is unchanged, so the summed rowcount is exactly what
+        # the per-row loop used to count.
         with self._lock, self.store.connect() as conn:
-            for row in pending:
-                outcome_row = by_slug.get(row["slug"])
-                if outcome_row is None:
-                    continue
-                if row["condition_id"] is not None \
-                        and outcome_row["condition_id"] is not None \
-                        and str(outcome_row["condition_id"]) \
-                        != str(row["condition_id"]):
-                    continue
-                outcome = outcome_row["direction"]
-                if outcome not in ("UP", "DOWN"):
-                    continue
-                net, fee = (None, None)
-                if row["grading_basis"] in ("call", "would_have_been"):
-                    net, fee = _net_and_fee(
-                        direction=row["direction"],
-                        entry_price=row["entry_price"],
-                        asset=row["asset"], horizon=int(row["horizon"]),
-                        call_issued_at=row["call_issued_at"],
-                        outcome=outcome)
+            for offset in range(0, len(updates), _UPDATE_CHUNK):
+                chunk = updates[offset:offset + _UPDATE_CHUNK]
+                whens = " ".join("WHEN ? THEN ?" for _ in chunk)
+                ids = ",".join("?" for _ in chunk)
+                params: list = []
+                for column in (1, 2, 3):
+                    for item in chunk:
+                        params.extend((item[0], item[column]))
+                params.extend(item[0] for item in chunk)
                 cur = conn.execute(
-                    """UPDATE rival_poly_tournament_rows
-                       SET outcome=?, fee=?, net=?
-                       WHERE id=? AND outcome IS NULL""",
-                    (outcome, fee, net, row["id"]),
+                    f"""UPDATE rival_poly_tournament_rows
+                       SET outcome = CASE id {whens} END,
+                           fee = CASE id {whens} END,
+                           net = CASE id {whens} END
+                       WHERE id IN ({ids}) AND outcome IS NULL""",
+                    tuple(params),
                 )
-                counts["graded"] += int(cur.rowcount > 0)
+                counts["graded"] += cur.rowcount
 
     # ---- per-scope reads (never pooled) ------------------------------
 

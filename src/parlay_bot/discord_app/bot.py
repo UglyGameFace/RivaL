@@ -3549,6 +3549,9 @@ class RivalDiscordClient(discord.Client):
             polymarket_learner_race as _learner_race,
         )
         from parlay_bot.perpetuals import polymarket_tournament as _tournament
+        from parlay_bot.perpetuals import (
+            polymarket_tournament_slots as _tournament_slots,
+        )
         from parlay_bot.perpetuals import polymarket_trigger as _trigger
         from parlay_bot.perpetuals import (
             polymarket_trigger_measurement as _measurement,
@@ -3558,6 +3561,7 @@ class RivalDiscordClient(discord.Client):
         challenger = _trigger.PolymarketTriggerChallenger(self.store)
         measurement = _measurement.TriggerLearnerMeasurement(self.store)
         tournament = _tournament.PolymarketTournamentRecorder(self.store)
+        tournament_slots = _tournament_slots.ScopeTournament(self.store)
         composed = _composed.PolymarketComposedEngine(
             self.store,
             entry_price_cap_enabled=bool(
@@ -3578,6 +3582,7 @@ class RivalDiscordClient(discord.Client):
             await asyncio.to_thread(challenger.initialize)
             await asyncio.to_thread(measurement.initialize)
             await asyncio.to_thread(tournament.initialize)
+            await asyncio.to_thread(tournament_slots.initialize)
             await asyncio.to_thread(composed.initialize)
             await asyncio.to_thread(race.initialize)
             await asyncio.to_thread(parity.initialize)
@@ -3610,7 +3615,8 @@ class RivalDiscordClient(discord.Client):
                 self._composed_sweep_loop(composed, race),
                 name="composed-engine-sweep")
         self._spawn_worker(
-            self._trigger_read_sweep_loop(measurement, tournament),
+            self._trigger_read_sweep_loop(
+                measurement, tournament, tournament_slots),
             name="trigger-read-sweep")
         _LOG.info(
             "RivaL trigger challenger live (shadow) variants=%s scopes=%d: %s",
@@ -3783,7 +3789,8 @@ class RivalDiscordClient(discord.Client):
             await asyncio.sleep(120)
 
     async def _trigger_read_sweep_loop(self, measurement,
-                                       tournament=None) -> None:
+                                       tournament=None,
+                                       tournament_slots=None) -> None:
         """Slice S5b read sweep: every trigger call eventually
         carries a learner read. Fires whose fire-moment read never
         landed — Virginia-watcher-origin fires (the S2 observer runs
@@ -3801,7 +3808,18 @@ class RivalDiscordClient(discord.Client):
         projected from the source ledgers on the same cadence —
         the same class of unconditional shadow recording, and
         sequential within this loop rather than phase-aligned
-        with the composed sweep's own anti-joins."""
+        with the composed sweep's own anti-joins.
+
+        The LIVE tournament evaluation rides it too (Phase 3,
+        2026-12-19), throttled to 600 s like the improvement
+        evaluation: after the projection, each scope's slot is
+        judged on its paired prospective record — kills,
+        promotions, decay — and any holder change is logged with
+        its evidence in the slot log. The composed engine's own
+        composition and presentation paths are untouched; the
+        slot state is the read model for whose calls are live
+        in a scope."""
+        last_slot_evaluation_at = 0.0
         while not self.is_closed():
             try:
                 self._note_loop_health(
@@ -3847,6 +3865,32 @@ class RivalDiscordClient(discord.Client):
                     _LOG.exception("RivaL tournament sweep failed")
                     self._note_loop_health(
                         "tournament_sweep", "record_pending",
+                        error=f"{type(exc).__name__}: {exc}")
+            if tournament_slots is not None and (
+                    time.monotonic() - last_slot_evaluation_at >= 600):
+                last_slot_evaluation_at = time.monotonic()
+                try:
+                    self._note_loop_health(
+                        "tournament_slots", "evaluate_once",
+                        action="judging per-scope slots")
+                    results = await asyncio.to_thread(
+                        tournament_slots.evaluate_once)
+                    self._note_loop_health(
+                        "tournament_slots", "evaluate_once",
+                        action=f"scopes={len(results)}")
+                    transitions = {
+                        scope: result["transition"]
+                        for scope, result in results.items()
+                        if result.get("transition")}
+                    if transitions:
+                        _LOG.warning(
+                            "RivaL tournament slot transitions: %s",
+                            transitions)
+                except Exception as exc:  # noqa: BLE001 - never fatal
+                    _LOG.exception(
+                        "RivaL tournament slot evaluation failed")
+                    self._note_loop_health(
+                        "tournament_slots", "evaluate_once",
                         error=f"{type(exc).__name__}: {exc}")
             await asyncio.sleep(120)
 

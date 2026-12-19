@@ -721,7 +721,7 @@ class PolymarketTournamentRecorder:
                           entry_price, asset, horizon,
                           call_issued_at, grading_basis
                    FROM rival_poly_tournament_rows
-                   WHERE outcome IS NULL AND direction IS NOT NULL
+                   WHERE outcome IS NULL
                    ORDER BY id
                    LIMIT ?""",
                 (int(limit),),

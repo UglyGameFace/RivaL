@@ -145,8 +145,10 @@ async def test_tracking_controls_are_available_without_triggering_sessions(learn
         assert "tracker" not in dict(_SECTIONS["accuracy"])
         ids = {child.custom_id: child for child in panel.children}
         assert "rival:research:track-start" in ids
-        # 18 RivaL tracking cohorts + 1 Trading Desk feed opt-in.
-        assert len(ids["rival:research:track-start"].options) == 19
+        # 18 RivaL tracking cohorts. (The Trading Desk feed opt-in
+        # that made 19 was retired 2026-12-18 with the closed
+        # btc-15m-live lane's DM relay.)
+        assert len(ids["rival:research:track-start"].options) == 18
         # Polymarket is the default platform; the exchange picker appears
         # only after switching to exchange futures.
         assert ids["rival:research:track-platform"].label == "Polymarket"

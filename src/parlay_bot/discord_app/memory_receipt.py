@@ -361,6 +361,52 @@ def _frame_locals_index(deadline: float) -> dict[int, str]:
     return index
 
 
+def _object_attr_owner(ref, target) -> str | None:
+    """Name ``Type.attr`` when a plain object holds ``target`` in an
+    attribute -- through its ``__dict__`` or any ``__slots__`` entry
+    across its MRO.
+
+    The one referrer class the dict/container walks cannot see: a
+    ``__slots__`` holder has no ``__dict__`` to enter the owner map,
+    and it is not a container to recurse into. The 2026-12-17/18 live
+    chain (set <- cell <- list <- object) dead-ended exactly there,
+    one hop short of the holder's name (Workstream B, section 4; this
+    is the v9 follow-up it specified). Names and attribute names
+    only, never values. Fail-safe per object: some live objects raise
+    on any getattr, and an unset slot raises AttributeError.
+    """
+    import types as _types
+
+    if isinstance(ref, (dict, list, tuple, set, frozenset, type,
+                        _types.ModuleType, _types.FrameType,
+                        _types.CellType)):
+        return None
+    obj_type = type(ref)
+    namespace = None
+    with suppress(Exception):
+        namespace = getattr(ref, "__dict__", None)
+    if isinstance(namespace, dict):
+        for key, value in list(namespace.items()):
+            if value is target:
+                return f"{obj_type.__name__}.{key}"
+    seen: set[str] = set()
+    for klass in obj_type.__mro__:
+        slots = vars(klass).get("__slots__")
+        if slots is None:
+            continue
+        names = (slots,) if isinstance(slots, str) else slots
+        for name in names:
+            if name in seen or name in ("__dict__", "__weakref__"):
+                continue
+            seen.add(name)
+            value = None
+            with suppress(Exception):
+                value = getattr(ref, name)
+            if value is target:
+                return f"{obj_type.__name__}.{name}"
+    return None
+
+
 def _object_owner(target, dict_owners: dict[int, str],
                   depth: int = 0, shared: dict | None = None) -> str | None:
     """Name what holds ``target`` when the direct checks cannot.
@@ -404,6 +450,15 @@ def _object_owner(target, dict_owners: dict[int, str],
                 if target in ref:
                     return f"{owner}<key>"
                 return f"{owner}[]"
+    # A plain-object holder (v9): a __slots__ object never enters
+    # dict_owners and is not a container, so without this pass the
+    # walk dead-ends one hop short of its name.
+    for ref in referrers[:256]:
+        owner = _object_attr_owner(ref, target)
+        if owner is not None:
+            return owner
+        if time.monotonic() > deadline:
+            return None
     if depth < 2:
         for ref in referrers[:256]:
             if isinstance(ref, (list, tuple, set, frozenset)):
@@ -619,6 +674,12 @@ def _set_owner(target, dict_owners: dict[int, str],
             if not weak:
                 weak = f"in {type(ref).__name__}"
             continue
+        # A plain-object holder (v9): a set held directly in a
+        # __slots__ attribute has no __dict__ referrer for the walks
+        # above to name -- the last unnamed referrer class.
+        owner = _object_attr_owner(ref, target)
+        if owner is not None:
+            return owner
     return weak or "unknown"
 
 
@@ -981,10 +1042,16 @@ class MemoryReceipt:
                 # after the first -- a second giant set (the byte
                 # census's "set+128" steps imply one) never reached
                 # durable storage at all.
+                # The rank is baked into the format string itself
+                # (v9): as a %-argument it left every rank on ONE
+                # rollup template, so the problem log kept a single
+                # text per hour for all ranks and merged their counts
+                # (Workstream B, section 4). The holders loop above
+                # already formats its rank in; this line now matches.
                 for rank, (label, size, n) in enumerate(big_sets, start=1):
                     _LOG.warning(
-                        "RivaL memory largest_sets #%d: %s=%dMB/%d",
-                        rank, label, size // MIB, n)
+                        f"RivaL memory largest_sets #{rank}: %s=%dMB/%d",
+                        label, size // MIB, n)
         return line
 
 

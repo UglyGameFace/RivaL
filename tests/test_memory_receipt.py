@@ -869,6 +869,75 @@ def test_stored_receipt_emits_per_rank_largest_sets_lines(monkeypatch, caplog):
     del hoard
 
 
+class _SlotsCellHoard:
+    """The 2026-12-17/18 production holder shape, one hop further:
+    the list of closure cells lives in a __slots__ attribute, so the
+    holder has no __dict__ for the owner map and is not a container
+    to recurse into -- v8 dead-ended here (Workstream B, section 4).
+    """
+
+    __slots__ = ("cells",)
+
+    def __init__(self, cells):
+        self.cells = cells
+
+
+def test_largest_sets_names_a_slots_holder_of_a_cell_list():
+    from parlay_bot.discord_app.memory_receipt import largest_sets
+
+    hoard = _SlotsCellHoard(_orphan_cells(300_000))
+    try:
+        found_list = largest_sets(top=50)
+    finally:
+        del hoard
+    labels = [label for label, _size, _n in found_list]
+    assert any("_SlotsCellHoard.cells" in label for label in labels), labels
+
+
+class _DirectSlotsHoard:
+    __slots__ = ("big",)
+
+    def __init__(self, n):
+        self.big = set(range(n))
+
+
+def test_largest_sets_names_a_direct_slots_attribute_set():
+    from parlay_bot.discord_app.memory_receipt import largest_sets
+
+    hoard = _DirectSlotsHoard(300_000)
+    try:
+        found = {label: (size, n) for label, size, n in largest_sets(top=50)}
+    finally:
+        del hoard
+    label = next((k for k in found if "_DirectSlotsHoard.big" in k), None)
+    assert label is not None, found
+    assert found[label][1] == 300_000
+
+
+def test_stored_receipt_largest_sets_rank_templates_are_distinct(
+        monkeypatch, caplog):
+    """v9: the rank is baked into the stored line's format string, so
+    each rank is its own problem-log rollup template. As a %-argument
+    (v8) every rank shared one template and the rollup merged their
+    counts into a single stored text per hour."""
+    receipt = _receipt_with_readings(monkeypatch, [100, 130])
+    hoard = _SetHoard(300_000)
+    receipt.sample()  # baseline
+    with caplog.at_level(logging.WARNING, logger="parlay_bot.discord_app.memory_receipt"):
+        receipt.sample()  # grew_mb=30 -> stored at once
+    rank_records = [r for r in caplog.records
+                    if r.getMessage().startswith("RivaL memory largest_sets #")]
+    assert rank_records, [r.getMessage() for r in caplog.records]
+    for record in rank_records:
+        # The rank digit is literal text inside msg itself, not an arg.
+        assert record.msg.startswith("RivaL memory largest_sets #"), record.msg
+        rank_text = record.msg.split("#", 1)[1].split(":", 1)[0]
+        assert rank_text.isdigit(), record.msg
+    templates = [r.msg for r in rank_records]
+    assert len(templates) == len(set(templates)), templates
+    del hoard
+
+
 def test_stored_receipt_emits_the_largest_sets_line(monkeypatch, caplog):
     """On a stored receipt, the largest sets land on their own WARNING
     line, so a "set+NN MB" byte classification gains a named owner in

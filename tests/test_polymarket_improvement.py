@@ -121,9 +121,14 @@ def _evidence(store, slug):
 
 
 def _promote(store, *, now, status="promoted"):
-    loop = ImprovementLoop(store)
+    # Phase 2: the consult reads the PER-SCOPE loop's record for
+    # the decision's own scope — the fixture's reads are BTC/15.
+    from parlay_bot.perpetuals.polymarket_scope_calibration import (
+        ScopeImprovementLoop,
+    )
+    loop = ScopeImprovementLoop(store)
     loop._upsert_state(
-        CALIBRATION_SUBJECT, status,
+        "BTC:15", CALIBRATION_SUBJECT, status,
         {"mapping": MAPPING, "promoted_at": now.isoformat()},
         now=now)
     return loop

@@ -814,10 +814,23 @@ class PolymarketTournamentRecorder:
         # thousands of single-row round trips. The outcome IS NULL
         # guard is unchanged, so the summed rowcount is exactly what
         # the per-row loop used to count.
+        #
+        # The fee/net arms CAST their THEN parameter: on Postgres an
+        # untyped parameter inside CASE resolves the whole CASE to
+        # text, and assigning that text expression to a DOUBLE
+        # PRECISION column raises DatatypeMismatch -- measured live
+        # 2026-12-19, when every tournament sweep after the batched
+        # grading deploy failed on exactly this (SQLite's loose
+        # typing never raises it, so the local tests could not see
+        # it). The CAST is the house pattern for CASE arms
+        # (okx_history_recovery.py) and is a no-op on SQLite.
         with self._lock, self.store.connect() as conn:
             for offset in range(0, len(updates), _UPDATE_CHUNK):
                 chunk = updates[offset:offset + _UPDATE_CHUNK]
                 whens = " ".join("WHEN ? THEN ?" for _ in chunk)
+                float_whens = " ".join(
+                    "WHEN ? THEN CAST(? AS DOUBLE PRECISION)"
+                    for _ in chunk)
                 ids = ",".join("?" for _ in chunk)
                 params: list = []
                 for column in (1, 2, 3):
@@ -827,8 +840,8 @@ class PolymarketTournamentRecorder:
                 cur = conn.execute(
                     f"""UPDATE rival_poly_tournament_rows
                        SET outcome = CASE id {whens} END,
-                           fee = CASE id {whens} END,
-                           net = CASE id {whens} END
+                           fee = CASE id {float_whens} END,
+                           net = CASE id {float_whens} END
                        WHERE id IN ({ids}) AND outcome IS NULL""",
                     tuple(params),
                 )

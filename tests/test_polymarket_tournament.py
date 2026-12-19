@@ -507,7 +507,7 @@ def _counting(store):
 
 
 def test_projection_writes_in_batches_not_per_row(tmp_path):
-    store, challenger, engine, tournament = _store(tmp_path)
+    store, challenger, _engine, tournament = _store(tmp_path)
     n = 300
     for i in range(n):
         _call(challenger, slug=_slug(start=WS + i * 900),
@@ -526,7 +526,7 @@ def test_projection_writes_in_batches_not_per_row(tmp_path):
 
 
 def test_grading_writes_in_batches_not_per_row(tmp_path):
-    store, challenger, engine, tournament = _store(tmp_path)
+    store, challenger, _engine, tournament = _store(tmp_path)
     n = 250
     for i in range(n):
         _call(challenger, slug=_slug(start=WS + i * 900),
@@ -553,7 +553,7 @@ def test_grading_writes_in_batches_not_per_row(tmp_path):
 
 
 def test_pending_grading_index_exists(tmp_path):
-    store, challenger, engine, tournament = _store(tmp_path)
+    store, _challenger, _engine, _tournament = _store(tmp_path)
     with store.connect() as conn:
         names = {row["name"] for row in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='index' "

@@ -306,6 +306,29 @@ def test_trigger_challenger_fired_and_terminal_no_fire(tmp_path):
     assert rows[rejected]["direction"] == "DOWN"
 
 
+def test_directionless_no_fire_row_still_takes_the_outcome(tmp_path):
+    _unused, challenger, _engine, tournament = _store(tmp_path)
+    start = int(time.time()) - 10_000
+    slug = _slug("ETH", 300, start)
+    challenger.record_rejection(
+        slug=slug, window_start=start,
+        recorded_at=datetime.fromtimestamp(start + 100, UTC),
+        direction=None, reject_reason="no_trigger_mid_out_of_band",
+        mid_price=0.5, trigger_meta={})
+    _outcome(_unused, slug=slug, direction="DOWN")
+    counts = tournament.record_pending()
+    assert counts["trigger_no_fire"] == 1
+    summary = tournament.scope_summary("ETH:5", "trigger-base")
+    assert summary["by_state"]["no_fire"] == 1
+    with _unused.connect() as conn:
+        row = conn.execute(
+            "SELECT outcome, net FROM rival_poly_tournament_rows "
+            "WHERE engine_id='trigger-base' AND slug=?",
+            (slug,)).fetchone()
+    assert row["outcome"] == "DOWN"
+    assert row["net"] is None
+
+
 def test_no_fire_waits_for_window_close(tmp_path):
     _unused, challenger, _engine, tournament = _store(tmp_path)
     start = int(time.time()) - 100

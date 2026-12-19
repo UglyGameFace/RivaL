@@ -635,6 +635,47 @@ def _ready_key_list(paths):
         for p in paths]
 
 
+def test_pending_horizon_index_preserves_all_four_queues(learning_store):
+    """Compare exact selected paths, including ties, across a populated upgrade."""
+    ledger = ProspectivePathLedger(learning_store)
+    now = _build_starved_fixture(ledger, learning_store)
+    index = "idx_rival_forward_paths_pending_horizon"
+
+    def selected(conn, stamp):
+        return {
+            (current, horizons): _ready_key_list(ledger._ready_paths(
+                conn, stamp=stamp, current=current, horizons=horizons, limit=17))
+            for current in (False, True) for horizons in ((5,), (15, 60))
+        }
+
+    # Moving the read clock ages the same five-minute paths into backlog.
+    later = now + timedelta(hours=3)
+    with learning_store.connect() as conn:
+        conn.execute(f"DROP INDEX {index}")
+        before = selected(conn, now)
+        aged = selected(conn, later)
+    assert not before[False, (5,)]
+    assert len(before[True, (5,)]) == len(aged[False, (5,)]) == 17
+    assert len(before[False, (15, 60)]) == len(before[True, (15, 60)]) == 17
+    ledger.initialize()
+    ledger.initialize()
+    with learning_store.connect() as conn:
+        if learning_store.database.backend == "postgres":
+            row = conn.execute(
+                """SELECT indexdef AS ddl FROM pg_indexes
+                   WHERE schemaname=current_schema() AND indexname=?""",
+                (index,)).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT sql AS ddl FROM sqlite_master WHERE type='index' AND name=?",
+                (index,)).fetchone()
+        ddl = "".join(row["ddl"].lower().split())
+        assert "(horizon_minutes,target_opened_at)" in ddl
+        assert "where" in ddl and "state='pending'" in ddl
+        assert selected(conn, now) == before
+        assert selected(conn, later) == aged
+
+
 def test_ready_paths_chunking_does_not_change_selection(
         learning_store, monkeypatch):
     """Counting in tiny chunks selects the same keys as one big chunk.

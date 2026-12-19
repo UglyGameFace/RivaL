@@ -4,10 +4,12 @@ presentation off-ramp and the named gate leg.
 Two mechanisms on top of the S6 callmaker wiring:
 
 - ``PolymarketComposedEngine.presentation_state`` is the single
-  standing check both presentation surfaces consult: presentation
-  is on only while the running mean net on the last 150 settled
-  agreements is not negative, and it fails closed — fewer than 150
-  settled, or an unreadable ledger, reads as off.
+  standing check the presentation surface (the live panel) consults:
+  presentation is on only while the running mean net on the last 150
+  settled agreements is not negative, and it fails closed — fewer
+  than 150 settled, or an unreadable ledger, reads as off. (The
+  subscriber DM surface that also consulted it was retired on
+  2026-12-18 with the closed btc-15m-live lane.)
 - The standing note names the gate leg the engine has not passed,
   derived from the summary's own fields (settled outcomes, then
   calibration, then after-cost net).
@@ -16,7 +18,6 @@ With the callmaker flag off, neither mechanism is consulted and
 every surface behaves exactly as before.
 """
 import hashlib
-import json
 import logging
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -31,7 +32,6 @@ from parlay_bot.discord_app.polymarket_live_board import (
 from parlay_bot.discord_app.polymarket_watch import PolymarketListedWindow
 from parlay_bot.perpetuals.desk_feed import (
     apply_signed_desk_records,
-    callmaker_gate,
 )
 from parlay_bot.perpetuals.model_checkpoints import canonical
 from parlay_bot.perpetuals.polymarket_composed import (
@@ -297,40 +297,6 @@ class _GuardedFakeEngine:
     def presentation_state(self):
         return {"on": self.on, "reason": "ok" if self.on
                 else "negative_window_mean"}
-
-
-def _relay_call(**overrides):
-    call = {
-        "call_id": "btc-15m-live-1", "lane": "btc-15m-live",
-        "asset": "BTC", "window_start": WS0, "window_end": WS0 + 900,
-        "direction": "Up", "entry_price": 0.77, "replay": 0,
-        "payload": json.dumps(
-            {"trigger": {"elapsed_at_trigger_s": 130}}),
-    }
-    call.update(overrides)
-    return call
-
-
-def test_callmaker_gate_honors_the_off_ramp():
-    call = _relay_call()
-    engine = _GuardedFakeEngine({"decision": "agree"}, on=False)
-    assert callmaker_gate(engine, call) == ("skip", None)
-    engine = _GuardedFakeEngine({"decision": "agree"}, on=True)
-    assert callmaker_gate(engine, call) == ("send", "PROVING-LINE")
-
-
-def test_callmaker_gate_real_engine_off_ramp_blocks_an_agree(tmp_path):
-    store, challenger, engine = _store(tmp_path)
-    slug = _seed_agree(store, challenger, engine, 0, won=False,
-                       resolved_offset_min=0)
-    _seed_batch(store, challenger, engine, 1, 149, won=False)
-    # The engine's decision for the seeded window IS an agree — the
-    # off-ramp alone turns the gate to skip.
-    found = engine.decision_for_window(
-        asset="BTC", horizon=15, window_start=WS0)
-    assert found["decision"] == "agree"
-    assert found["slug"] == slug
-    assert callmaker_gate(engine, _relay_call()) == ("skip", None)
 
 
 def _board_setup(tmp_path, *, callmaker=False):

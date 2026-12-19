@@ -1,7 +1,8 @@
-"""Desk feed relay — the Trading Desk's btc-15m-live calls land in
+"""Desk feed relay store — the Trading Desk's relayed calls land in
 their own labeled store exactly once, HMAC-verified with the S4
-scheme, are never written into the bot's own ledgers, and format into
-the plain-words DM the operator reads. The Desk sender
+scheme, and are never written into the bot's own ledgers. (The
+subscriber DM relay that once read this store was retired on
+2026-12-18 with the closed btc-15m-live lane.) The Desk sender
 (trading-desk/runner/desk_feed_sync.py) is pinned to the same signing
 test vector asserted here, so both sides implement one scheme."""
 import json
@@ -11,7 +12,6 @@ import pytest
 from parlay_bot.perpetuals.desk_feed import (
     DeskRelayStore,
     apply_signed_desk_records,
-    format_desk_call_message,
     validate_desk_payload,
 )
 from parlay_bot.perpetuals.polymarket_trigger_ingest import signed_line
@@ -127,32 +127,6 @@ def test_relay_never_writes_bot_ledgers(tmp_path):
                    for name in tables)
 
 
-def test_subscription_toggle_roundtrip(tmp_path):
-    _, relay = _relay(tmp_path)
-    assert relay.subscribed_user_ids() == []
-    assert relay.toggle_subscription("42") is True
-    assert relay.is_subscribed("42")
-    assert relay.subscribed_user_ids() == ["42"]
-    assert relay.toggle_subscription("42") is False
-    assert not relay.is_subscribed("42")
-    assert relay.subscribed_user_ids() == []
-
-
-def test_message_is_plain_words_with_label(tmp_path):
-    _, relay = _relay(tmp_path)
-    apply_signed_desk_records([signed_line(KEY, _payload())], relay, **KW)
-    text = format_desk_call_message(
-        relay.get_call("btc-15m-live-1796364900-down"))
-    assert "Trading Desk trigger lane" in text
-    assert "Bitcoin (BTC), 15-minute window" in text
-    assert "1:15 AM – 1:30 AM ET" in text
-    assert "**Down**" in text
-    assert "entry price **0.58**" in text
-    assert "2 minutes into the window" in text
-    assert "Not a RivaL model call" in text
-    assert "btc-15m-live" not in text  # never only a lane code
-
-
 def _lane_payload(lane, asset, ws, seconds, **over):
     payload = {
         "kind": "desk_call",
@@ -224,12 +198,3 @@ def test_validation_rejects_lane_mismatches():
         validate_desk_payload(_lane_payload("btc-5m-live2", "BTC", WS, 900))
     with pytest.raises(ValueError):
         validate_desk_payload(_lane_payload("btc-15m-frozen", "BTC", WS, 900))
-
-
-def test_message_marks_replays(tmp_path):
-    _, relay = _relay(tmp_path)
-    apply_signed_desk_records(
-        [signed_line(KEY, _payload(replay=True))], relay, **KW)
-    text = format_desk_call_message(
-        relay.get_call("btc-15m-live-1796364900-down"))
-    assert "replay" in text.lower()

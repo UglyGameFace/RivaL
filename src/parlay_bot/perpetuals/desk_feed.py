@@ -1,13 +1,22 @@
-"""Desk feed relay — the Trading Desk's btc-15m-live calls in RivaL.
+"""Desk feed relay store — the Trading Desk's relayed calls in RivaL.
 
-Operator order (2026-12-04): the Trading Desk's Bitcoin 15-minute live
-trigger lane is giving better calls than the bot's own lanes, so its
-calls are relayed into the bot as a labeled, separate feed — tracked
-predictions plus, for anyone who opts in with one pick in the bot's
-existing Track Next Predictions menu, a DM per live call — and the
-operator trades them manually, outside the bot. CALLS ONLY: this
-module relays records; it
-places no orders, holds no execution path, and prepares no trades.
+Operator order (2026-12-04): the Trading Desk's live trigger lanes
+were giving better calls than the bot's own lanes, so their calls
+were relayed into the bot as a labeled, separate feed — tracked
+predictions in this store, read by the live panel — and the operator
+trades them manually, outside the bot.
+
+The Desk lanes closed on 2026-12-12 and the composed engine
+(``polymarket-composed-engine-v1``) is the call-maker now: its calls
+headline the panel from the engine's own decision rows, never from
+this store. The subscriber DM relay that once carried btc-15m-live
+calls out of this store was retired on 2026-12-18 — its only source
+was the closed lane, and composed-engine calls have no equivalent
+on this transport (they are native decision rows, not relayed
+records). What remains here is the record itself: the signed ingest
+receiver and the labeled store the panel reads. CALLS ONLY: this
+module relays records; it places no orders, holds no execution
+path, and prepares no trades.
 
 Origin and truth: the Desk ledger (the Trading Desk workspace's
 ``logs/lanes/btc-15m-live/calls.jsonl``, fed exactly-once by the Desk's
@@ -43,7 +52,6 @@ import hmac
 import json
 import logging
 from datetime import UTC, datetime
-from zoneinfo import ZoneInfo
 
 from parlay_bot.perpetuals.polymarket_trigger_ingest import (
     record_id_for,
@@ -54,24 +62,15 @@ from parlay_bot.perpetuals.polymarket_trigger_ingest import (
 __all__ = [
     "EARLIEST_FIRE_S",
     "ENTRY_BAND",
-    "LABEL",
-    "LANE",
     "LANES",
     "PANEL_SOURCE",
-    "WINDOW_SECONDS",
     "DeskRelayStore",
     "apply_signed_desk_records",
-    "format_desk_call_message",
     "summarize",
     "validate_desk_payload",
 ]
 
 _LOG = logging.getLogger("parlay_bot.desk_feed")
-
-LANE = "btc-15m-live"
-LABEL = "Trading Desk trigger lane"
-WINDOW_SECONDS = 900
-_ET = ZoneInfo("America/New_York")
 
 # ---- The relayed lanes (owner correction 2026-12-05: Live 2 is the
 # winner — the panel and its pings carry THESE calls, never RivaL's
@@ -144,20 +143,6 @@ CREATE TABLE IF NOT EXISTS rival_desk_feed_ingest_seen (
     record_id TEXT PRIMARY KEY,
     call_id TEXT,
     applied_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS rival_desk_relay_notifications (
-    call_id TEXT NOT NULL,
-    user_id TEXT NOT NULL,
-    channel_id TEXT,
-    message_id TEXT,
-    notified_at TEXT NOT NULL,
-    PRIMARY KEY (call_id, user_id)
-);
-CREATE TABLE IF NOT EXISTS rival_desk_feed_subscriptions (
-    user_id TEXT PRIMARY KEY,
-    lane TEXT NOT NULL,
-    active INTEGER NOT NULL DEFAULT 1,
-    updated_at TEXT NOT NULL
 );
 """
 
@@ -279,66 +264,6 @@ class DeskRelayStore:
                 (limit,)).fetchall()
         return [_row_dict(row) for row in rows]
 
-    def pending_calls(self) -> list[dict]:
-        with self.store.connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM rival_desk_relay_calls "
-                "WHERE notify_state='pending' "
-                "ORDER BY window_start ASC").fetchall()
-        return [_row_dict(row) for row in rows]
-
-    def set_notify_state(self, call_id: str, state: str) -> None:
-        with self.store.connect() as conn:
-            conn.execute(
-                "UPDATE rival_desk_relay_calls SET notify_state=? "
-                "WHERE call_id=?", (state, call_id))
-
-    def record_notification(self, call_id: str, user_id: str,
-                            channel_id: str | None,
-                            message_id: str | None) -> None:
-        with self.store.connect() as conn:
-            conn.execute(
-                "INSERT INTO rival_desk_relay_notifications "
-                "(call_id, user_id, channel_id, message_id, "
-                "notified_at) VALUES (?,?,?,?,?) "
-                "ON CONFLICT(call_id, user_id) DO NOTHING",
-                (call_id, user_id, channel_id, message_id, _now_iso()))
-
-    def notified_user_ids(self, call_id: str) -> set[str]:
-        with self.store.connect() as conn:
-            rows = conn.execute(
-                "SELECT user_id FROM rival_desk_relay_notifications "
-                "WHERE call_id=?", (call_id,)).fetchall()
-        return {str(row["user_id"]) for row in rows}
-
-    # -- subscriptions (the one-tap opt-in) ----------------------------
-    def is_subscribed(self, user_id: str) -> bool:
-        with self.store.connect() as conn:
-            row = conn.execute(
-                "SELECT active FROM rival_desk_feed_subscriptions "
-                "WHERE user_id=?", (str(user_id),)).fetchone()
-        return row is not None and bool(row["active"])
-
-    def toggle_subscription(self, user_id: str) -> bool:
-        """Flip one user's Desk-feed subscription; returns the new
-        state (True = call DMs on)."""
-        active = not self.is_subscribed(user_id)
-        with self.store.connect() as conn:
-            conn.execute(
-                "INSERT INTO rival_desk_feed_subscriptions "
-                "(user_id, lane, active, updated_at) VALUES (?,?,?,?) "
-                "ON CONFLICT(user_id) DO UPDATE SET active=excluded.active, "
-                "updated_at=excluded.updated_at",
-                (str(user_id), LANE, 1 if active else 0, _now_iso()))
-        return active
-
-    def subscribed_user_ids(self) -> list[str]:
-        with self.store.connect() as conn:
-            rows = conn.execute(
-                "SELECT user_id FROM rival_desk_feed_subscriptions "
-                "WHERE active=1 ORDER BY user_id").fetchall()
-        return [str(row["user_id"]) for row in rows]
-
 
 def _row_dict(row) -> dict:
     # Both hot-store backends yield name-addressable rows (dict_row on
@@ -450,111 +375,3 @@ def apply_signed_desk_records(lines, relay: DeskRelayStore, *,
         results.append({"status": "inserted" if inserted else "duplicate",
                         "call_id": call["call_id"]})
     return results
-
-
-def callmaker_gate(engine, call: dict) -> tuple[str, str | None]:
-    """The S6 gate for one relayed call, as (action, proving_note).
-
-    ``send`` — the composed engine's decision for the call's window
-    is an agree; present it, with the engine's PROVING standing note.
-    ``skip`` — a decision exists and is not an agree (veto / skip /
-    cold / unavailable): never present this call. ``wait`` — no
-    decision yet: leave the call pending, because composition may
-    still land inside the window.
-
-    Correction 2's off-ramp rides in front of the per-call gate:
-    while the engine's presentation state is off (its running mean
-    net on the last 150 settled outcomes turned negative, or the
-    standing cannot be read), every call reads as ``skip`` — nothing
-    is presented at all. An engine without a presentation read (a
-    test double) is judged by the per-call gate alone.
-
-    The engine is duck-typed (``decision_for_window`` /
-    ``proving_note``, the composed engine's presentation reads) so
-    this module keeps no import of it. Recording is never gated
-    here: relayed calls land in the store exactly as they do with
-    the callmaker flag off; only presentation consults the gate."""
-    presentation_state = getattr(engine, "presentation_state", None)
-    if callable(presentation_state):
-        try:
-            standing = presentation_state()
-        except Exception:  # noqa: BLE001 - unreadable standing is off
-            return "skip", None
-        if not standing.get("on"):
-            return "skip", None
-    info = LANES.get(str(call.get("lane") or ""))
-    if info is None:
-        return "skip", None
-    found = engine.decision_for_window(
-        asset=str(call["asset"]), horizon=int(info["horizon"]),
-        window_start=int(call["window_start"]))
-    if found is None:
-        return "wait", None
-    if found.get("decision") != "agree":
-        return "skip", None
-    return "send", engine.proving_note()
-
-
-def _et(epoch: int) -> str:
-    return datetime.fromtimestamp(epoch, UTC).astimezone(_ET).strftime(
-        "%I:%M %p").lstrip("0")
-
-
-def _price(value: float) -> str:
-    return f"{float(value):g}"
-
-
-def format_desk_call_message(call: dict, *,
-                             proving: str | None = None) -> str:
-    """The operator-facing DM text for one relayed Desk call. The
-    call-reporting rule binds: coin, window length, the window's clock
-    times, direction, and entry price in plain words, under the Desk
-    lane's label — never only a lane code, never dressed as a RivaL
-    model call.
-
-    ``proving`` is the S6 callmaker's standing line: it is passed
-    only when the composed engine agreed with this call and is
-    therefore the reason the call is presented at all, and the
-    closing line says exactly that instead of the relay-only one."""
-    start = _et(int(call["window_start"]))
-    end = _et(int(call["window_end"]))
-    direction = str(call["direction"])
-    arrow = "📈" if direction == "Up" else "📉"
-    lines = [
-        f"{arrow} **Bitcoin 15-minute call — {LABEL}**",
-        (f"Bitcoin (BTC), 15-minute window **{start} – {end} ET**: "
-         f"**{direction}** at entry price **{_price(call['entry_price'])}**."),
-    ]
-    payload = call.get("payload")
-    trigger = {}
-    if isinstance(payload, str) and payload:
-        try:
-            trigger = json.loads(payload).get("trigger") or {}
-        except ValueError:
-            trigger = {}
-    elif isinstance(call.get("trigger"), dict):
-        trigger = call["trigger"]
-    elapsed = trigger.get("elapsed_at_trigger_s")
-    if isinstance(elapsed, (int, float)) and elapsed >= 60:
-        lines.append(
-            f"Fired by the Desk's live trigger "
-            f"{int(elapsed // 60)} minutes into the window.")
-    elif isinstance(elapsed, (int, float)):
-        lines.append(
-            f"Fired by the Desk's live trigger "
-            f"{int(elapsed)} seconds into the window.")
-    if call.get("replay"):
-        lines.append(
-            "This call's window had already ended when the relay "
-            "carried it — relayed for the record (replay).")
-    if proving is not None:
-        lines.append(proving)
-        lines.append(
-            "Relayed by RivaL from the Trading Desk's live trigger "
-            "lane and presented because RivaL's composed engine "
-            "agreed with it. Paper call — no order was placed.")
-    else:
-        lines.append(
-            "Relayed by RivaL from the Trading Desk's live trigger lane. "
-            "Not a RivaL model call. Paper call — no order was placed.")
-    return "\n".join(lines)

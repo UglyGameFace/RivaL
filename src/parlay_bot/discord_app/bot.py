@@ -3561,7 +3561,10 @@ class RivalDiscordClient(discord.Client):
 
         challenger = _trigger.PolymarketTriggerChallenger(self.store)
         measurement = _measurement.TriggerLearnerMeasurement(self.store)
-        composed = _composed.PolymarketComposedEngine(self.store)
+        composed = _composed.PolymarketComposedEngine(
+            self.store,
+            entry_price_cap_enabled=bool(
+                self.settings.rival_composed_entry_price_cap_enabled))
         race = _learner_race.LearnerRaceRecorder(self.store)
         parity = _trigger_ws.TriggerParityRecorder(self.store)
         # Loop health record (2026-12-15): the durable in-loop
@@ -3599,9 +3602,10 @@ class RivalDiscordClient(discord.Client):
             self.settings.rival_composed_engine_enabled)
         _LOG.info(
             "RivaL composed engine (shadow) enabled=%s callmaker=%s "
-            "model=%s proposer=%s",
+            "entry_price_cap=%s model=%s proposer=%s",
             self._composed_enabled,
             bool(self.settings.rival_composed_engine_callmaker),
+            bool(self.settings.rival_composed_entry_price_cap_enabled),
             _composed.MODEL, _composed.PROPOSER_MODEL)
         if self._composed_enabled:
             self._spawn_worker(
@@ -3725,7 +3729,8 @@ class RivalDiscordClient(discord.Client):
                         "RivaL composed engine sweep composed=%s "
                         "by_decision=%s", counts["composed"],
                         {key: counts[key] for key in
-                         ("agree", "veto", "skip", "cold", "unavailable")})
+                         ("agree", "veto", "skip", "cold", "unavailable",
+                          "capped")})
             except Exception as exc:  # noqa: BLE001 - shadow only, never fatal
                 _LOG.exception("RivaL composed engine sweep failed")
                 self._note_loop_health(

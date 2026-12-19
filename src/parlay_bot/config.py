@@ -257,6 +257,13 @@ class Settings(BaseSettings):
     # longer presented as the call).
     rival_composed_engine_enabled: bool = Field(default=False)
     rival_composed_engine_callmaker: bool = Field(default=False)
+    # Entry-price cap (2026-12-18): while True, the composed engine
+    # refuses agreements whose entry price is above $0.75, recording
+    # them as capped decisions instead of agrees (pre-registered
+    # shadow test 2026-12-16; its first prospective read passed all
+    # four bar legs on 2026-12-18). Recording is otherwise identical;
+    # turning it off restores uncapped composition exactly.
+    rival_composed_entry_price_cap_enabled: bool = Field(default=False)
 
     # Workstream G stack sampler (2026-12-17): env-gated, OFF by
     # default. While enabled, the bot samples thread and task stacks

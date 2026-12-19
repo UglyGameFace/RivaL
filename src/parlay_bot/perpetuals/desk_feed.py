@@ -458,7 +458,7 @@ def callmaker_gate(engine, call: dict) -> tuple[str, str | None]:
     ``send`` — the composed engine's decision for the call's window
     is an agree; present it, with the engine's PROVING standing note.
     ``skip`` — a decision exists and is not an agree (veto / skip /
-    cold / unavailable): never present this call. ``wait`` — no
+    cold / unavailable / capped): never present this call. ``wait`` — no
     decision yet: leave the call pending, because composition may
     still land inside the window.
 

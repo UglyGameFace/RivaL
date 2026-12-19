@@ -288,6 +288,8 @@ _DESK_STATE_LINES = {
             "vetoed the trigger's call for this window.",
     "skip": "No call this contract — the composed engine reviewed "
             "the trigger's move and did not take it.",
+    "capped": "No call this contract — the composed engine refused "
+              "the entry: its price was above the $0.75 cap.",
     "cold": "No call this contract — the composed engine is still "
             "warming up on this stream.",
     "unavailable": "No call this contract — the composed engine's "
@@ -649,9 +651,9 @@ class LivePolymarketBoardService:
         decision itself (the relay has been silent since the Desk
         lanes closed on 2026-12-12, so a relay-only source would
         headline nothing forever while the engine keeps deciding).
-        A veto, skip, cold or unavailable decision, no decision yet,
-        or an unreadable engine all read as no call; a non-agree
-        decision is remembered in _desk_state_cache so the card can
+        A veto, skip, cold, unavailable or capped decision, no
+        decision yet, or an unreadable engine all read as no call;
+        a non-agree decision is remembered in _desk_state_cache so the card can
         say the window was decided instead of looking undecided.
         Correction 2's off-ramp rides in front of the per-window
         gate: while the engine's presentation state is off, no call

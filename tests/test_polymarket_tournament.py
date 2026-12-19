@@ -463,3 +463,99 @@ def test_scope_summaries_never_pool(tmp_path):
     assert not hasattr(tournament, "summary")
     empty = tournament.scope_summary("SOL:60", INCUMBENT_ENGINE_ID)
     assert empty["rows"] == 0
+
+
+# ---- batched writes (2026-12-19 cleanup) -------------------------------
+
+
+class _CountingConn:
+    """Connection proxy counting INSERT/UPDATE statements against
+    the tournament rows table — the repro instrument for the
+    connection-held defect (one statement per row before the fix)."""
+
+    def __init__(self, inner, counter):
+        self._inner = inner
+        self._counter = counter
+
+    def execute(self, sql, params=()):
+        head = sql.lstrip().split(None, 1)[0].upper() if sql.strip() else ""
+        if head in ("INSERT", "UPDATE") \
+                and "rival_poly_tournament_rows" in sql:
+            self._counter[head] = self._counter.get(head, 0) + 1
+        return self._inner.execute(sql, params)
+
+    def executescript(self, script):
+        return self._inner.executescript(script)
+
+    def __enter__(self):
+        self._inner.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        return self._inner.__exit__(*exc)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def _counting(store):
+    counter: dict = {}
+    real_connect = store.connect
+    store.connect = lambda *a, **k: _CountingConn(
+        real_connect(*a, **k), counter)
+    return counter, real_connect
+
+
+def test_projection_writes_in_batches_not_per_row(tmp_path):
+    store, challenger, _engine, tournament = _store(tmp_path)
+    n = 300
+    for i in range(n):
+        _call(challenger, slug=_slug(start=WS + i * 900),
+              start=WS + i * 900)
+    counter, real_connect = _counting(store)
+    try:
+        counts = tournament.record_pending()
+    finally:
+        store.connect = real_connect
+    assert counts["trigger_fired"] == n
+    # 300 rows through the 40-row insert chunk = 8 statements for
+    # the base engine (plus the learner-direction pass over the
+    # same calls, also chunked) — never one statement per row.
+    assert 0 < counter["INSERT"] <= 2 * -(-n // 40)
+    assert len(_rows(store, "trigger-base")) == n
+
+
+def test_grading_writes_in_batches_not_per_row(tmp_path):
+    store, challenger, _engine, tournament = _store(tmp_path)
+    n = 250
+    for i in range(n):
+        _call(challenger, slug=_slug(start=WS + i * 900),
+              start=WS + i * 900)
+    tournament.record_pending()
+    for i in range(n):
+        _outcome(store, slug=_slug(start=WS + i * 900), direction="UP")
+    counter, real_connect = _counting(store)
+    try:
+        counts = {"graded": 0}
+        tournament._grade_pending(counts, n)
+    finally:
+        store.connect = real_connect
+    # Only the trigger-base rows carry a 'call' grade in this seed
+    # (the incumbent/learner passes projected none — no reads), so
+    # the graded set is exactly the base rows; allow the full
+    # pending set as the bound either way.
+    assert counts["graded"] >= n
+    assert 0 < counter["UPDATE"] <= -(-counts["graded"] // 100) + 1
+    graded = [row for row in _rows(store, "trigger-base")
+              if row["outcome"] == "UP"]
+    assert len(graded) == n
+    assert all(row["net"] is not None for row in graded)
+
+
+def test_pending_grading_index_exists(tmp_path):
+    store, _challenger, _engine, _tournament = _store(tmp_path)
+    with store.connect() as conn:
+        names = {row["name"] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' "
+            "AND tbl_name='rival_poly_tournament_rows'").fetchall()}
+    assert "idx_poly_tournament_rows_pending" in names

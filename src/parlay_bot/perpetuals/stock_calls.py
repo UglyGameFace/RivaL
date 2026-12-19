@@ -51,6 +51,19 @@ day one parsed as an empty calendar). Fail closed for single names
 only when no persisted calendar exists for the date at all; indices
 always issue.
 
+Issuance guard (2026-12-19): issuance refuses any market at or
+after its close, any market whose venue result is already recorded,
+and any market priced at the extremes (<=0.001 / >=0.999). The lane
+loop's per-window bookkeeping is in-memory, so a restart replays
+every window whose time has passed; the 2026-12-18 earnings-fix
+deploy restarted the bot at 23:37Z, 2h37m after the close, and the
+replay issued 14 single-name calls on closed, settled markets
+(probability 1.0, frozen prices 0.001/0.999, all graded as wins).
+The guard lives in ``issue()`` itself -- the one funnel every entry
+point (normal window, catch-up, restart resume) passes through --
+so a replay can never issue for a window whose market has closed.
+The learner's shadow issuance carries the same close refusal.
+
 Calls-only: no order is ever placed from this module.
 """
 from __future__ import annotations
@@ -81,6 +94,11 @@ _LOG = logging.getLogger(__name__)
 
 MODEL = "stock-baseline-v1"
 ISSUE_WINDOWS: tuple[time, ...] = (time(10, 0), time(13, 0))
+# Issuance guard (2026-12-19): a snapshot price at either extreme is
+# a settled market's price, not a live market's -- the post-close
+# batch of 2026-12-18 carried market prices of exactly 0.001/0.999.
+EXTREME_PRICE_LOW = 0.001
+EXTREME_PRICE_HIGH = 0.999
 SINGLE_NAMES: frozenset[str] = frozenset(
     {"NVDA", "AAPL", "MSFT", "TSLA", "GOOGL", "AMZN", "META"})
 # Market underlying -> Yahoo symbol for levels / daily closes. The
@@ -243,6 +261,24 @@ class StockCalls:
         return [r for r in rows
                 if (close := _parse_time(r["close_at"])) is not None
                 and close.astimezone(ET).date() == day]
+
+    def _market_settled(self, market_key: int) -> bool:
+        """True when a venue result is already recorded for the market.
+
+        Grades exist only after the venue publishes a result, so any
+        grade row for the market means it has settled -- a settled
+        market is never issuable, whatever the clock says. The grades
+        table belongs to the outcomes step; when it does not exist
+        yet the market simply has no recorded result.
+        """
+        try:
+            with self.store.connect() as conn:
+                row = conn.execute(
+                    "SELECT 1 FROM rival_stock_grades WHERE market_key=? "
+                    "LIMIT 1", (market_key,)).fetchone()
+        except Exception:  # noqa: BLE001 - no grades table, no result
+            return False
+        return row is not None
 
     def _market_price_at(self, market_key: int, moment: datetime):
         """(price, kind) from the latest snapshot at/before ``moment``.
@@ -572,6 +608,42 @@ class StockCalls:
             def skip(reason: str, _mid=market["market_id"]) -> None:
                 receipt["skipped"][_mid] = reason
 
+            # Issuance guard (2026-12-19): a market at or after its
+            # close is never issuable, and neither is a market whose
+            # venue result is already recorded. The lane loop's
+            # window bookkeeping is in-memory, so a restart replays
+            # every window whose time has passed; on 2026-12-18 the
+            # earnings-fix deploy restarted the bot at 23:37Z and the
+            # replay issued 14 calls on markets that had closed at
+            # 21:00Z and already settled (frozen prices 0.001/0.999,
+            # fair value degenerated to 1.0 at zero hours-to-close).
+            # This guard sits in issue() itself so EVERY entry point
+            # -- normal window, catch-up, restart resume -- passes
+            # through it; there is no path around it.
+            close_at = _parse_time(market["close_at"])
+            if close_at is None:
+                _LOG.error(
+                    "stock issuance refused: market close unreadable "
+                    "market=%s venue=%s", market["market_id"], venue)
+                skip("market_close_unknown")
+                continue
+            if now >= close_at:
+                _LOG.error(
+                    "stock issuance refused: market already closed "
+                    "market=%s venue=%s close_at=%s now=%s window=%s",
+                    market["market_id"], venue, market["close_at"],
+                    _iso(now), label)
+                skip("market_closed")
+                continue
+            if await asyncio.to_thread(
+                    self._market_settled, market["market_key"]):
+                _LOG.error(
+                    "stock issuance refused: market already settled "
+                    "market=%s venue=%s close_at=%s now=%s window=%s",
+                    market["market_id"], venue, market["close_at"],
+                    _iso(now), label)
+                skip("market_settled")
+                continue
             if underlying in SINGLE_NAMES:
                 if earnings is None:
                     skip("earnings_calendar_unavailable_fail_closed")
@@ -583,6 +655,16 @@ class StockCalls:
                 self._market_price_at, market["market_key"], now)
             if price is None:
                 skip("no_market_price")
+                continue
+            if price <= EXTREME_PRICE_LOW or price >= EXTREME_PRICE_HIGH:
+                # A live market never sits at the extremes; a settled
+                # one always does. Refuse the degenerate signature
+                # even if a close-time check was somehow bypassed.
+                _LOG.error(
+                    "stock issuance refused: extreme market price "
+                    "market=%s venue=%s price=%s now=%s window=%s",
+                    market["market_id"], venue, price, _iso(now), label)
+                skip("market_price_extreme")
                 continue
             symbol = yahoo_symbol(underlying)
             level = await asyncio.to_thread(
@@ -618,7 +700,6 @@ class StockCalls:
             if sigma is None:
                 skip("no_realized_vol")
                 continue
-            close_at = _parse_time(market["close_at"])
             hours = max(0.0, (close_at - now).total_seconds() / 3600.0)
             prob_yes = digital_fair_value(
                 level=level, strike=float(strike), sigma_daily=float(sigma),

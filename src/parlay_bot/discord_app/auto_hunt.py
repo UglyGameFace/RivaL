@@ -1415,7 +1415,7 @@ class AutoHuntActions(discord.ui.View):
         super().__init__(timeout=timeout)
 
     @discord.ui.button(
-        label="Review Fresh Signal", custom_id="rival:hunt:review",
+        label="Review Signal", custom_id="rival:hunt:review",
         style=discord.ButtonStyle.primary,
     )
     async def review(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:

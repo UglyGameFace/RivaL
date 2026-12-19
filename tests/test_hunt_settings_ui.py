@@ -25,7 +25,7 @@ def test_settings_view_is_small_and_exposes_real_controls(tmp_path):
         buttons = [x for x in view.children if isinstance(x, discord.ui.Button)]
         assert len(selects) == 3
         assert len(buttons) == 5
-        assert "Daily cap: 12" in [x.label for x in buttons]
+        assert "Cap: 12" in [x.label for x in buttons]
         assert len(view.children) <= 25
         assert all(x.row <= 4 for x in view.children)
         assert any(x.label == "XRP" for x in selects[0].options)

@@ -2095,12 +2095,12 @@ class GuidedHome(discord.ui.View):
                     self.horizon, row=2, market=self.live_source or "polymarket",
                 ))
             if self.live_source == "polymarket":
-                self._add("View Contract Call", "desk-call", 3, "🎯", True)
+                self._add("Contract Call", "desk-call", 3, "🎯", True)
                 self._add("Track Market", "desk-track", 3, "🔔")
                 self._add("Live Panel", "live-poly", 4, "📡")
                 self._add("Post Live Calls", "call-board", 4, "📣")
             elif self.live_source == "exchange":
-                self._add("Get Exchange Forecast", "desk-call", 3, "🎯", True)
+                self._add("Exchange Call", "desk-call", 3, "🎯", True)
                 self._add("Follow Forecast", "desk-track", 3, "🔔")
                 self._add("Post Live Calls", "call-board", 4, "📡")
             elif self.live_source == "kalshi":
@@ -2110,7 +2110,7 @@ class GuidedHome(discord.ui.View):
                 self._add("Find My Coin", "cdna-auto", 3, "🔎", True)
                 self._add("Check CDNA Quote", "cdna-quote", 3, "💱")
                 self.add_item(discord.ui.Button(
-                    label="Open DraftKings Predictions",
+                    label="DraftKings",
                     url="https://predictions.draftkings.com/en",
                     row=4,
                 ))
@@ -2131,7 +2131,7 @@ class GuidedHome(discord.ui.View):
             self._add("Refresh Forecast" if p == "forecast" else "Get Signal",
                       "forecast", 2, "🔄" if p == "forecast" else "🎯", True)
             self._add("Watch Forecast", "follow", 2, "🔔")
-            self._add("Market & Accuracy", "crypto-desk", 3, "📊")
+            self._add("Market/Accuracy", "crypto-desk", 3, "📊")
         elif p == "live":
             self.add_item(_Coin(self.coin))
             if self.live_source == "polymarket":
@@ -2146,9 +2146,9 @@ class GuidedHome(discord.ui.View):
             # Opt-in channel calls keep raw model directions visible without
             # reviving retired DM alert spam or creating unproven trade calls.
             self._add("Live Panel", "live-poly", 0, "📡", True)
-            self._add("Follow a Forecast", "crypto", 0, "🎯")
+            self._add("Follow Forecast", "crypto", 0, "🎯")
             if self.research_factory is not None:
-                self._add("Track Next Predictions", "track-forward", 1, "🗒️")
+                self._add("Track Next", "track-forward", 1, "🗒️")
                 self._add("Watch Models", "watch-models", 1, "🧪")
             if self.call_board is not None:
                 self._add("Post Live Calls", "call-board", 2, "📣", True)
@@ -2162,8 +2162,8 @@ class GuidedHome(discord.ui.View):
             self.add_item(_Coin(self.coin))
             self._add("Practice Buy $25", "buy", 1, "📈", True)
             self._add("Practice Sell $25", "sell", 1, "📉")
-            self._add("Close Practice Trade", "close", 2, "✅")
-            self._add("Set Practice Balance", "funds", 2, "💵")
+            self._add("Close Trade", "close", 2, "✅")
+            self._add("Set Balance", "funds", 2, "💵")
             self._add("My Practice Results", "results", 3, "📊")
         elif p == "results":
             self._add("Back to Practice", "practice", 0, "💵", True)
@@ -2173,8 +2173,8 @@ class GuidedHome(discord.ui.View):
             self.add_item(_PerformanceSection(self.performance_section))
             self._add("Refresh", "performance", 3, "🔄", True)
             if self.research_factory is not None:
-                self._add("Detailed Research", "research", 3, "🔬")
-                self._add("Track Next Predictions", "track-forward", 3, "🎯")
+                self._add("Research", "research", 3, "🔬")
+                self._add("Track Next", "track-forward", 3, "🎯")
             # Menu untangle Phase 3: the After-Cost Check and Full
             # evidence buttons are cut — the after-cost verdict is a
             # permanent line on the Models view and every Full-evidence
@@ -2188,10 +2188,10 @@ class GuidedHome(discord.ui.View):
         elif p == "advanced":
             # More: everything that isn't one of the five Home jobs.
             if self.research_factory is not None:
-                self._add("Detailed Research", "research", 0, "🔬", True)
+                self._add("Research", "research", 0, "🔬", True)
             self._add("Sports", "sports", 0, "🏆")
             self._add("Help", "help", 1, "❓")
-            self._add("API Usage & Limits", "api-limits", 1, "🔒")
+            self._add("API Limits", "api-limits", 1, "🔒")
             self._add("Manual Price Target", "target", 2, "🎯")
         if p != "home":
             self._add("Home", "home", 4, "🏠")
@@ -2379,7 +2379,7 @@ class GuidedHome(discord.ui.View):
                     value=(
                         "These are exchange-price forecasts for leveraged futures, "
                         "**not** matched Polymarket, Kalshi, or DraftKings contracts.\n"
-                        "**Get Exchange Forecast** requests a live research signal; "
+                        "**Exchange Call** requests a live research signal; "
                         "**Follow Forecast** tracks one forecast.\n"
                         "Use **Home → Bot Performance → Crypto Perpetuals** "
                         "for the actual forward score, denominator, and learning record."
@@ -2390,7 +2390,7 @@ class GuidedHome(discord.ui.View):
                 embed.add_field(
                     name="Exact Polymarket contracts",
                     value=(
-                        "**View Contract Call** checks the currently listed "
+                        "**Contract Call** checks the currently listed "
                         "Up/Down contract and its genuine quote.\n"
                         "**Track Market** updates one DM when meaningful changes happen.\n"
                         "Use **Home → Bot Performance → Polymarket** for "
@@ -2636,7 +2636,7 @@ class GuidedHome(discord.ui.View):
                     f"🧪 **Model watch posts:** {watch_line}\n"
                     + (f"-# {legacy}\n" if legacy else "") + "\n"
                     + "Each one updates a single message; no notification spam. "
-                    "**Track Next Predictions** records RivaL's next calls for your "
+                    "**Track Next** records RivaL's next calls for your "
                     "own scorecard. **Watch Models** opens the model picker: compare "
                     "them, then **Watch live**. **Stop All** cancels your personal "
                     "updates (model watch posts have their own Stop button)."

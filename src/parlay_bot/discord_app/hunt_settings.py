@@ -82,7 +82,7 @@ class HuntSettingsView(discord.ui.View):
                 "min_remaining_seconds", 3,
             ))
             self.add_item(_Preference(
-                "Daily cap: " + (
+                "Cap: " + (
                     str(prefs["daily_limit"]) if prefs["daily_limit"] else "Unlimited"
                 ), "daily_limit", 3,
             ))

@@ -112,19 +112,19 @@ LEGACY_SECTION_MAP["overview"] = "better"
 # The old section labels, reused for detail buttons and the compact
 # description when a detail topic is open.
 ACCURACY_DETAIL_LABELS = {
-    "engine": "Is the engine running?",
-    "readiness": "Can RivaL predict yet?",
-    "venue": "Which exchange is blocked?",
-    "five": f"{horizon_label(5, 'adjective')} predictions",
-    "fifteen": f"{horizon_label(15, 'adjective')} predictions",
-    "calibration": "Are probabilities reliable?",
+    "engine": "Engine running?",
+    "readiness": "Ready to predict?",
+    "venue": "Exchange blocked?",
+    "five": "5-min predictions",
+    "fifteen": "15-min predictions",
+    "calibration": "Probabilities OK?",
     "ledger": "Recent predictions",
-    "progress": "Is any model proven better?",
-    "lineage": "How is RivaL learning?",
-    "tracker": "Track next predictions",
+    "progress": "Any model better?",
+    "lineage": "How it learns",
+    "tracker": "Track predictions",
     "shadow": "Is RivaL learning?",
-    "costs": "Profit after trading fees",
-    "method": "How results are checked",
+    "costs": "Profit after fees",
+    "method": "Result checking",
 }
 
 
@@ -257,7 +257,7 @@ class _DetailBackButton(discord.ui.Button["ResearchDashboard"]):
 
     def __init__(self, section: str) -> None:
         super().__init__(
-            label=f"← Back to {dict(_SECTIONS['accuracy'])[section]}",
+            label="← Back",
             style=discord.ButtonStyle.secondary,
             custom_id="rival:research:detail:back", row=2,
         )
@@ -712,7 +712,7 @@ class _TrackPlatformButton(discord.ui.Button["ResearchDashboard"]):
     def __init__(self, platform: str):
         polymarket = platform == "polymarket"
         super().__init__(
-            label=("Platform: Polymarket" if polymarket else "Platform: exchange futures"),
+            label=("Polymarket" if polymarket else "Exchange futures"),
             emoji="🎰" if polymarket else "📈",
             custom_id="rival:research:track-platform",
             style=discord.ButtonStyle.success if polymarket else discord.ButtonStyle.secondary,
@@ -800,7 +800,7 @@ class _WatchLiveButton(discord.ui.Button["ResearchDashboard"]):
 
 class _ModelBackButton(discord.ui.Button["ResearchDashboard"]):
     def __init__(self) -> None:
-        super().__init__(label="← Back to Test models",
+        super().__init__(label="← Test models",
                          style=discord.ButtonStyle.secondary,
                          custom_id="rival:research:model:back", row=2)
 
@@ -841,7 +841,7 @@ class _RefreshButton(discord.ui.Button["ResearchDashboard"]):
 
     def __init__(self) -> None:
         super().__init__(
-            label="Update live stats", emoji="🔄",
+            label="Update stats", emoji="🔄",
             style=discord.ButtonStyle.primary,
             custom_id="rival:research:refresh", row=2,
         )
@@ -859,7 +859,7 @@ class _QuickTargetButton(discord.ui.Button["ResearchDashboard"]):
 
     def __init__(self) -> None:
         super().__init__(
-            label="Follow 5m UP/DOWN", emoji="🎯",
+            label="Follow 5m calls", emoji="🎯",
             style=discord.ButtonStyle.success, row=2,
             custom_id="rival:research:follow-target",
         )
@@ -1773,7 +1773,7 @@ class ResearchDashboard(discord.ui.View):
                                 f"NO SIGNAL · {exc} "
                                 "Exchange collection can be healthy while "
                                 "the required continuous five-minute history "
-                                "is still incomplete. Tap **Update live stats**."
+                                "is still incomplete. Tap **Update stats**."
                             ), inline=False,
                         )
                     except Exception:  # noqa: BLE001 - no credentials in Discord
@@ -2976,7 +2976,7 @@ class ResearchDashboard(discord.ui.View):
                 description=(
                     "This database check did not finish in 45 seconds. "
                     "The previous results are not proof of a new trade. "
-                    "Use Update live stats or choose another section."
+                    "Use Update stats or choose another section."
                 ),
                 color=discord.Color.orange(),
             )

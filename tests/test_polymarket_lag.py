@@ -259,7 +259,8 @@ def test_learn_releases_the_connection_before_it_computes(learning_store):
     assert recorder.events == ["enter", "exit", "enter", "exit"]
     assert len(recorder.borrows) == 2
     reads, writes = recorder.borrows
-    assert reads and all(sql.lstrip().upper().startswith("SELECT") for sql in reads)
+    assert reads and all(
+        sql.lstrip().upper().startswith(("SELECT", "WITH")) for sql in reads)
     assert any("rival_poly_contest_rounds" in sql for sql in reads)
     assert writes and not any(
         sql.lstrip().upper().startswith("SELECT") for sql in writes)
@@ -267,6 +268,45 @@ def test_learn_releases_the_connection_before_it_computes(learning_store):
     assert any("INSERT INTO rival_poly_lag_state" in sql for sql in writes)
     # The lessons actually landed.
     assert learner.status()[0]["updates"] == 5
+
+
+def test_learn_batches_oldest_first_and_never_marks_ineligible(
+        learning_store, monkeypatch):
+    monkeypatch.setattr(polymarket_lag, "LEARN_BATCH", 50)
+    contest = setup(learning_store)
+    # The 40 oldest rounds have outcomes but no FORMULA forecast: the
+    # batch read's inner join has always excluded them, so they must
+    # never be marked learned and never consume a batch slot, however
+    # the read is structured.
+    zombies = []
+    for i in range(40):
+        n = notice(start=START + timedelta(minutes=i), horizon=5)
+        assert contest.capture(n, {BOOK: (.5, SHA)}, now=n.quote_at)
+        with learning_store.connect() as conn:
+            conn.execute(
+                "INSERT INTO rival_polymarket_ai_outcomes VALUES (?,?,?,?,?,?,?)",
+                (n.slug, CONDITION, "UP", n.expires.isoformat(),
+                 (n.expires + timedelta(minutes=1)).isoformat(), SHA, "{}"))
+        zombies.append(n.slug)
+    eligible = []
+    for k in range(70):
+        n = _round(learning_store, contest, 40 + k,
+                   formula=.8 if k % 3 else .25, outcome_up=k % 4 != 0,
+                   horizon=5)
+        eligible.append(n.slug)
+    learner = OddsLagLearner(learning_store)
+    now = START + timedelta(days=30)
+    assert learner.learn(now=now, force=True) == 50
+    with learning_store.connect() as conn:
+        marked = {r["slug"] for r in conn.execute(
+            "SELECT slug FROM rival_poly_lag_learned")}
+    assert marked == set(eligible[:50])
+    assert learner.learn(now=now, force=True) == 20
+    with learning_store.connect() as conn:
+        marked = {r["slug"] for r in conn.execute(
+            "SELECT slug FROM rival_poly_lag_learned")}
+    assert marked == set(eligible)
+    assert not (marked & set(zombies))
 
 
 def test_learn_never_reads_states_outside_the_batch(learning_store):

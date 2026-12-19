@@ -186,24 +186,50 @@ class OddsLagLearner:
             # Phase 1: one short read borrow. The batch and every learner
             # state it may touch are fetched here, nothing else.
             with self.store.connect() as conn:
+                # Candidate selection first, details second. The batch
+                # used to be one flat join of rounds x outcomes x both
+                # forecast models with the learned anti-join applied last:
+                # Postgres joined and sorted the whole contest history
+                # (59k rounds, 22k already-learned rows, a ~69 MB sort
+                # spill) on every learn call to return at most LEARN_BATCH
+                # rows — measured 5.8-7.3s per call in production, the
+                # recurring polymarket_lag._learn slow-operation cluster.
+                # The MATERIALIZED candidate CTE applies every eligibility
+                # predicate (same conditions, same ORDER BY, same LIMIT)
+                # to narrow (slug, observed_at) rows only; the detail
+                # joins then touch at most LEARN_BATCH slugs. The returned
+                # rows are identical in set and order. NOT IN is exact
+                # here: slug is the PRIMARY KEY (NOT NULL) on both sides.
                 rows = conn.execute(
-                    """SELECT r.slug, r.asset, r.horizon, r.schema_key, r.market_up,
+                    """WITH cand AS MATERIALIZED (
+                           SELECT o.slug, o.observed_at
+                           FROM rival_polymarket_ai_outcomes o
+                           JOIN rival_poly_contest_rounds r
+                             ON r.slug=o.slug AND r.condition_id=o.condition_id
+                           JOIN rival_poly_contest_forecasts ff
+                             ON ff.slug=o.slug AND ff.model=?
+                           WHERE o.direction IN ('UP','DOWN')
+                             AND o.observed_at<=?
+                             AND o.resolved_at>=r.expires_at
+                             AND r.issued_at<r.expires_at
+                             AND o.slug NOT IN (
+                                 SELECT slug FROM rival_poly_lag_learned)
+                           ORDER BY o.observed_at, o.slug LIMIT ?
+                       )
+                       SELECT r.slug, r.asset, r.horizon, r.schema_key, r.market_up,
                               r.evidence_json, o.direction,
                               ff.probability_up AS formula_up,
                               fp.probability_up AS pressure_up
-                       FROM rival_poly_contest_rounds r
+                       FROM cand c
+                       JOIN rival_poly_contest_rounds r ON r.slug=c.slug
                        JOIN rival_polymarket_ai_outcomes o
                          ON o.slug=r.slug AND o.condition_id=r.condition_id
                        JOIN rival_poly_contest_forecasts ff
                          ON ff.slug=r.slug AND ff.model=?
                        LEFT JOIN rival_poly_contest_forecasts fp
                          ON fp.slug=r.slug AND fp.model=?
-                       LEFT JOIN rival_poly_lag_learned l ON l.slug=r.slug
-                       WHERE l.slug IS NULL AND o.direction IN ('UP','DOWN')
-                         AND o.resolved_at>=r.expires_at AND o.observed_at<=?
-                         AND r.issued_at<r.expires_at
-                       ORDER BY o.observed_at, r.slug LIMIT ?""",
-                    (FORMULA, PRESSURE, clock, LEARN_BATCH),
+                       ORDER BY c.observed_at, r.slug""",
+                    (FORMULA, clock, LEARN_BATCH, FORMULA, PRESSURE),
                 ).fetchall()
                 # Only the states this batch can touch are read: the
                 # distinct learner keys present in the batch, fetched in

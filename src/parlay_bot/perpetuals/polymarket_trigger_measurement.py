@@ -278,23 +278,6 @@ class TriggerLearnerMeasurement:
                     CREATE INDEX IF NOT EXISTS
                         idx_poly_trigger_learner_reads_slug
                         ON rival_poly_trigger_learner_reads(slug);
-                    -- The covering index for the two history scans
-                    -- over this ledger: the composed sweep's pending
-                    -- anti-join (filter trigger_model, order by
-                    -- recorded_at, read slug) and the composed
-                    -- coverage read's provenance group-by (filter
-                    -- trigger_model, read provenance). Without it
-                    -- each call bitmap-heap-scans the model's whole
-                    -- accumulated history of wide rows to answer
-                    -- from three narrow columns (measured 14.5k heap
-                    -- pages per call, slow-operation clusters
-                    -- 2026-12-19). With it both are index-only
-                    -- scans over the model's own slice.
-                    CREATE INDEX IF NOT EXISTS
-                        idx_poly_trigger_learner_reads_cover
-                        ON rival_poly_trigger_learner_reads
-                           (trigger_model, recorded_at, provenance,
-                            slug);
                 """)
                 if "provenance" not in _table_columns(
                         conn, backend, "rival_poly_trigger_learner_reads"):
@@ -336,6 +319,15 @@ class TriggerLearnerMeasurement:
                                 "UPDATE rival_poly_trigger_learner_reads "
                                 "SET strike_source=? WHERE id=?",
                                 (value, row["id"]))
+                # Build only after older ledgers gain provenance. Replay
+                # needs the model, recorded time and slug. Coverage groups
+                # the same model by provenance. Keeping those four fields
+                # together lets both scans skip the wide evidence rows.
+                conn.execute(
+                    """CREATE INDEX IF NOT EXISTS
+                           idx_poly_trigger_learner_reads_cover
+                       ON rival_poly_trigger_learner_reads
+                          (trigger_model, recorded_at, provenance, slug)""")
             self._initialized = True
 
     def record_for_fire(self, *, fire: dict, notice=None,

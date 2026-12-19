@@ -208,3 +208,35 @@ def test_compose_and_coverage_identical_with_and_without_cover(tmp_path):
     assert covered_coverage["calls_without_read"] == 1
     assert covered_coverage["reads_by_provenance"] == {
         "fire_moment": 4, "ingest_asof": 1}
+
+
+def test_cover_after_legacy_provenance_upgrade(learning_store):
+    """An S2 ledger predating provenance must upgrade before the index is built."""
+    store = learning_store
+    TriggerLearnerMeasurement(store).initialize()
+    with store.connect() as conn:
+        conn.execute(f"DROP INDEX {COVER_INDEX}")
+        conn.execute(f"ALTER TABLE {READS_TABLE} DROP COLUMN provenance")
+        conn.execute(
+            """INSERT INTO rival_poly_trigger_learner_reads
+               (trigger_model,slug,condition_id,asset,horizon,resolution_source,
+                recorded_at,trigger_direction,learner_model,learner_state,
+                evidence_sha256,evidence_json)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (BASE_MODEL, "older", "condition", "BTC", 15, "polymarket",
+             ISSUED.isoformat(), "UP", "learner", "cold", "a" * 64, "{}"))
+    TriggerLearnerMeasurement(store).initialize()
+    TriggerLearnerMeasurement(store).initialize()
+    with store.connect() as conn:
+        row = conn.execute(
+            f"SELECT slug,provenance FROM {READS_TABLE}").fetchone()
+        assert (row["slug"], row["provenance"]) == ("older", "fire_moment")
+        if store.database.backend == "postgres":
+            columns = conn.execute(
+                """SELECT attname AS name FROM pg_attribute
+                   WHERE attrelid=?::regclass AND attnum>0 ORDER BY attnum""",
+                (COVER_INDEX,)).fetchall()
+        else:
+            columns = conn.execute(f"PRAGMA index_info({COVER_INDEX})").fetchall()
+        assert [column["name"] for column in columns] == [
+            "trigger_model", "recorded_at", "provenance", "slug"]

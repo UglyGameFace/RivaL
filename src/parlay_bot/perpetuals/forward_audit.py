@@ -851,6 +851,10 @@ class ForwardAccuracyMonitor:
                 CREATE INDEX IF NOT EXISTS idx_perp_forward_shadow_observe
                     ON perp_forward_audit
                        (asset,venue,contract,quote,model_version,issued_at);
+                CREATE INDEX IF NOT EXISTS idx_perp_forward_audit_retention
+                    ON perp_forward_audit (issued_at);
+                CREATE INDEX IF NOT EXISTS idx_perp_forward_regimes_retention
+                    ON perp_forward_regimes (issued_at);
                 """
             )
             _ensure_lineage_features_column(conn, self.store)

@@ -341,6 +341,20 @@ class ShadowModelCompetition:
             CREATE INDEX IF NOT EXISTS idx_rival_model_shadow_folded_retention
                 ON rival_model_shadow_forecasts (issued_at)
                 WHERE settled_at IS NOT NULL;
+            -- Retention's retired and gate-exempt rules select by family
+            -- (the exempt rule adds an issued_at range). No existing index
+            -- leads with family, so each daily cleanup pass seq-scanned
+            -- the whole ledger heap to find the day's newly eligible rows
+            -- (measured 8.4 s for the retired rule's batch select with
+            -- zero rows matching, 2026-12-19). This index leads with
+            -- family and carries issued_at for the exempt range. It
+            -- changes no statement and no deleted set. On the live
+            -- database it was built CONCURRENTLY ahead of the code
+            -- deploy, like the folded index above. This declaration
+            -- keeps fresh installs identical and is a no-op where the
+            -- index already exists.
+            CREATE INDEX IF NOT EXISTS idx_rival_model_shadow_retention_family
+                ON rival_model_shadow_forecasts (family,issued_at);
             """)
             # Step 4.5 (baseline rework): the market reference captured at
             # issuance on NEW rows only. Existing installs gain the columns

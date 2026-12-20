@@ -396,7 +396,12 @@ def test_first_part_failure_does_not_starve_the_folded_part(tmp_path, monkeypatc
             _row(conn, "knn21_v1", issued=old, ref=1)   # folded: deleted
             _fold(conn, "knn21_v1", old)
             _row(conn, "gaussian_nb_v1", issued=old, ref=2)  # unfolded: held
-        _fail_on(monkeypatch, "family LIKE")
+        # The retired part's predicate is the named-family IN list (the
+        # LIKE arm moved into a resolve query when the part was split
+        # for index servability); fail exactly that part.
+        _fail_on(monkeypatch,
+                 "family IN (" + ",".join(
+                     "?" for _ in retention.RETIRED_FAMILIES) + ")")
         with pytest.raises(retention.RetentionPartFailure) as caught:
             retention.run(store, now=NOW)
         assert "retired_model_calls" in str(caught.value)

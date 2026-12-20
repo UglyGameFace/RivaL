@@ -393,6 +393,8 @@ class ProspectivePathLedger:
                 ON rival_forward_paths(state,target_opened_at);
             CREATE INDEX IF NOT EXISTS idx_rival_forward_paths_score
                 ON rival_forward_paths(asset,horizon_minutes,side,issued_at);
+            CREATE INDEX IF NOT EXISTS idx_rival_forward_paths_retention
+                ON rival_forward_paths(issued_at);
             CREATE TABLE IF NOT EXISTS rival_forward_path_targets (
                 venue TEXT NOT NULL,contract TEXT NOT NULL,quote TEXT NOT NULL,
                 asset TEXT NOT NULL,horizon_minutes INTEGER NOT NULL,
@@ -418,6 +420,8 @@ class ProspectivePathLedger:
                 ON rival_forward_path_targets(state,target_opened_at);
             CREATE INDEX IF NOT EXISTS idx_rival_path_targets_score
                 ON rival_forward_path_targets(asset,horizon_minutes,side,issued_at);
+            CREATE INDEX IF NOT EXISTS idx_rival_path_targets_retention
+                ON rival_forward_path_targets(issued_at);
             """)
 
     def issue(self, conn, *, candles, asset, horizon, now, issued_at, options=None):

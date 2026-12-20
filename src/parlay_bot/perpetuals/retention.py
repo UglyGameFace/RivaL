@@ -294,7 +294,7 @@ def _part(done: dict[str, int], failures: list, key: str,
     folded part's statement timeout aborted every run before the candle
     part, which runs last, was ever reached)."""
     try:
-        done[key] = _delete_batched(store, table, where, params)
+        done[key] = done.get(key, 0) + _delete_batched(store, table, where, params)
     except Exception as exc:  # noqa: BLE001 - isolation is the point
         _LOG.warning("RivaL prediction cleanup part %s failed: %r", key, exc)
         failures.append((key, exc))
@@ -313,8 +313,35 @@ def run(store, now: datetime | None = None) -> dict[str, int]:
         marks = ",".join("?" for _ in RETIRED_FAMILIES)
         _part(done, failures, "retired_model_calls",
               store, "rival_model_shadow_forecasts",
-              f"(family IN ({marks}) OR family LIKE ?)",
-              (*RETIRED_FAMILIES, f"%{RETIRED_SUFFIX}"))
+              f"family IN ({marks})",
+              tuple(RETIRED_FAMILIES))
+        # Venue-model families end in RETIRED_SUFFIX and were matched
+        # by a leading-% LIKE in the same OR as the IN list. No btree
+        # can serve that pattern, so the OR forced a whole-heap scan of
+        # the shadow ledger on every pass (measured 2026-12-19: the
+        # combined select took 8.4 s in isolation returning zero rows).
+        # Resolve the matching family names once — an index-only pass
+        # over the family column — and delete them through the same IN
+        # predicate. The deleted set is identical: a row matches the
+        # LIKE exactly when its family is in the resolved list.
+        try:
+            with store.connect() as conn:
+                venue_families = [
+                    row["family"] for row in conn.execute(
+                        "SELECT DISTINCT family FROM rival_model_shadow_forecasts "
+                        "WHERE family LIKE ?",
+                        (f"%{RETIRED_SUFFIX}",)).fetchall()]
+        except Exception as exc:  # noqa: BLE001 - same isolation as _part
+            _LOG.warning("RivaL prediction cleanup part %s failed: %r",
+                         "retired_model_calls", exc)
+            failures.append(("retired_model_calls", exc))
+            venue_families = []
+        if venue_families:
+            venue_marks = ",".join("?" for _ in venue_families)
+            _part(done, failures, "retired_model_calls",
+                  store, "rival_model_shadow_forecasts",
+                  f"family IN ({venue_marks})",
+                  tuple(venue_families))
         _part(done, failures, "ungradable_calls",
               store, "rival_model_shadow_forecasts",
               "settled_at IS NULL AND target_opened_at<?",

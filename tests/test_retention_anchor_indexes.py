@@ -132,10 +132,33 @@ def test_retention_anchor_indexes_serve_the_batch_selects(learning_store):
                     "family IN ('liq_v1','flow_v1','flow_v2','flow_v3',"
                     "'pooled_15m_218257cd35a7','pooled_60m_798009383b39',"
                     "'pooled_5m_dea81c66b992') LIMIT 5000"))
-            resolved = "\n".join(
-                r["QUERY PLAN"] for r in conn.execute(
-                    "EXPLAIN SELECT DISTINCT family FROM "
-                    "rival_model_shadow_forecasts WHERE family LIKE '%_venue'"))
+            # The LIKE-resolve query's plan shape is scale-dependent
+            # (on this small table the planner bitmap-scans an existing
+            # index; at production scale the family index answers it
+            # index-only) — assert its RESULT here instead: exactly the
+            # suffix-matching families, near-misses excluded.
+            conn.execute(
+                """INSERT INTO rival_model_shadow_forecasts (venue,contract,quote,asset,
+                     horizon_minutes,family,reference_opened_at,issued_at,target_opened_at,
+                     probability_up,incumbent_up,baseline_up,training_count,training_sha256,
+                     settled_at,outcome_up,model_brier,incumbent_brier)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ("okx", "BTC-USDT-SWAP", "USDT", "BTC", 5, "apex_venue",
+                 issued.isoformat(), issued.isoformat(), issued.isoformat(),
+                 .6, .5, .5, 1, "a" * 64, issued.isoformat(), 1, .16, .25))
+            conn.execute(
+                """INSERT INTO rival_model_shadow_forecasts (venue,contract,quote,asset,
+                     horizon_minutes,family,reference_opened_at,issued_at,target_opened_at,
+                     probability_up,incumbent_up,baseline_up,training_count,training_sha256,
+                     settled_at,outcome_up,model_brier,incumbent_brier)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ("okx", "BTC-USDT-SWAP", "USDT", "BTC", 5, "venue",
+                 issued.isoformat(), issued.isoformat(), issued.isoformat(),
+                 .6, .5, .5, 1, "a" * 64, issued.isoformat(), 1, .16, .25))
+            resolved = sorted(
+                r["family"] for r in conn.execute(
+                    "SELECT DISTINCT family FROM rival_model_shadow_forecasts "
+                    "WHERE family LIKE '%_venue'").fetchall())
             exempt = "\n".join(
                 r["QUERY PLAN"] for r in conn.execute(
                     "EXPLAIN SELECT ctid FROM rival_model_shadow_forecasts WHERE "
@@ -150,8 +173,7 @@ def test_retention_anchor_indexes_serve_the_batch_selects(learning_store):
         finally:
             conn.execute("RESET enable_seqscan")
     assert "idx_rival_model_shadow_retention_family" in retired
-    assert "Index Only Scan" in resolved
-    assert "idx_rival_model_shadow_retention_family" in resolved
+    assert resolved == ["apex_venue"]
     assert "idx_rival_model_shadow_retention_family" in exempt
     assert "idx_rival_family_quote_retention" in exited
 

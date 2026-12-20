@@ -7,6 +7,7 @@ receipt. Missing quorum, stale timestamps, gaps or source divergence abstain.
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import time
 from datetime import UTC, datetime, timedelta
@@ -18,8 +19,19 @@ import httpx
 
 from parlay_bot.perpetuals.price_formula import microprice
 
+_LOG = logging.getLogger(__name__)
+
 VENUES = ("coinbase", "bitstamp", "gemini", "bitfinex")
 QUORUM = 3
+# Consecutive request timeouts after which the shared HTTP client
+# is rebuilt — the PolymarketReader self-heal of PR #1071, applied
+# here too: this class lazily creates one client and would otherwise
+# retry a wedged pool forever, indistinguishable from a venue
+# abstaining, because every failure used to return None silently.
+CLIENT_REBUILD_AFTER_TIMEOUTS = 3
+# Raised by _get when a venue is in its by-design post-block
+# cooldown; not a failure and never logged as one.
+_COOLDOWN = "source cooldown"
 
 
 def clean_candles(rows, *, now: datetime) -> list[tuple[int, float, float]] | None:
@@ -66,6 +78,27 @@ def combine(sources: dict, *, opens: datetime, now: datetime) -> dict | None:
             "candles": rows}
 
 
+def _note_failure(where: str, venue: str, asset: str,
+                  exc: Exception) -> None:
+    """Surface a swallowed source failure at WARNING (it reaches the
+    problem log). The by-design cooldown after a venue block is not
+    a failure and stays silent, as before."""
+    if isinstance(exc, ValueError) and str(exc) == _COOLDOWN:
+        return
+    _LOG.warning(
+        "SpotReference %s failed venue=%s asset=%s error=%s",
+        where, venue, asset, type(exc).__name__)
+
+
+async def _aclose_quietly(client: httpx.AsyncClient) -> None:
+    """Best-effort close of a discarded client; never raises."""
+    try:
+        await client.aclose()
+    except Exception:  # noqa: BLE001 - the client is already discarded
+        _LOG.debug("discarded SpotReference client close failed",
+                   exc_info=True)
+
+
 class SpotReference:
     def __init__(self, client: httpx.AsyncClient | None = None):
         self._client = client
@@ -73,8 +106,27 @@ class SpotReference:
         self._candles: dict[tuple, tuple[float, list]] = {}
         self._blocked: dict[tuple, float] = {}
         self._native_opens: dict[tuple, float] = {}
+        self._timeout_streak = 0
+        self._client_stale = False
 
     def _http(self):
+        if self._client is not None and self._client_stale and self._own:
+            # The shared client has timed out on every recent read:
+            # discard it whole and let the next request build a fresh
+            # one — exactly what PR #1071 does for the reader.
+            stale, self._client = self._client, None
+            self._client_stale = False
+            self._timeout_streak = 0
+            _LOG.warning(
+                "SpotReference HTTP client rebuilt after %d "
+                "consecutive request timeouts",
+                CLIENT_REBUILD_AFTER_TIMEOUTS)
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                loop.create_task(_aclose_quietly(stale))
         if self._client is None:
             self._client = httpx.AsyncClient(timeout=8, follow_redirects=False,
                                             limits=httpx.Limits(max_connections=12))
@@ -88,8 +140,18 @@ class SpotReference:
     async def _get(self, venue, asset, url, **kwargs):
         key = (venue, asset)
         if self._blocked.get(key, 0) > time.monotonic():
-            raise ValueError("source cooldown")
-        response = await self._http().get(url, **kwargs)
+            raise ValueError(_COOLDOWN)
+        try:
+            response = await self._http().get(url, **kwargs)
+        except (TimeoutError, httpx.TimeoutException):
+            # Only the owned client is rebuilt (an injected client is
+            # its owner's to manage); the streak mirrors PR #1071.
+            if self._own:
+                self._timeout_streak += 1
+                if self._timeout_streak >= CLIENT_REBUILD_AFTER_TIMEOUTS:
+                    self._client_stale = True
+            raise
+        self._timeout_streak = 0
         if response.status_code in (403, 404, 429, 451):
             self._blocked[key] = time.monotonic() + 3600
         response.raise_for_status()
@@ -164,7 +226,8 @@ class SpotReference:
             return None if candles is None else {
                 "price": (values[0] + values[1]) / 2, "microprice": pressure,
                 "at": at, "candles": candles, "clock": clock}
-        except (httpx.HTTPError, ValueError, TypeError, KeyError, IndexError, ZeroDivisionError, OverflowError):
+        except (httpx.HTTPError, ValueError, TypeError, KeyError, IndexError, ZeroDivisionError, OverflowError) as exc:
+            _note_failure("book", venue, asset, exc)
             return None
 
     async def _bars(self, venue, asset):
@@ -203,7 +266,8 @@ class SpotReference:
             else:
                 rows = saved[1]
             return clean_candles(rows, now=datetime.now(UTC))
-        except (httpx.HTTPError, ValueError, TypeError, KeyError, IndexError, OverflowError):
+        except (httpx.HTTPError, ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
+            _note_failure("candles", venue, asset, exc)
             return None
 
     async def prepare(self, assets):
@@ -238,7 +302,8 @@ class SpotReference:
             self._native_opens[key] = value
             self._native_opens = {k: v for k, v in self._native_opens.items() if k[1] >= opened-7200}
             return value
-        except (httpx.HTTPError, ValueError, TypeError, KeyError, IndexError, OverflowError):
+        except (httpx.HTTPError, ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
+            _note_failure("hour_open", "binance_spot", asset, exc)
             return None
 
     async def prepare_native(self, assets):

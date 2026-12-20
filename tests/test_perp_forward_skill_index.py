@@ -200,23 +200,26 @@ def test_skill_groupby_identical_with_and_without_index(tmp_path):
 
 
 def test_skill_groupby_served_by_index(learning_store):
-    """Postgres only: with sequential scans disabled, the planner must
-    be able to answer the issuer's aggregate from the new index. If
-    the partial predicate or column order cannot serve it, this fails
-    here instead of silently staying a heap scan in production."""
+    """Postgres only: the new index must be able to answer the issuer's
+    aggregate as an index-only scan. The competing audit indexes are
+    dropped for this test and sequential scans are disabled, so the
+    planner has exactly one index path to prove or disprove: if the
+    partial predicate or column order cannot serve the aggregate,
+    this fails here instead of silently staying a heap scan in
+    production. Which index the planner prefers among all of them on
+    production's real table statistics is a production measurement
+    (taken at deploy time), not something a seeded test schema can
+    honestly assert — its cost model on a small fresh table is noise
+    next to the 1.5 GB production heap."""
     store = learning_store
     if store.database.backend != "postgres":
         return
     _initialize(store)
     with store.connect() as conn:
         # Production shape: the source model's settled rows spread
-        # across the whole 30-day window (so the settled_at bound is
-        # near-non-selective, as it is live where the stamp is "now"),
-        # with other models' rows making model_version the selective
-        # predicate. A seed concentrated near the stamp instead makes
-        # settled_at the selective bound and the planner quite
-        # rightly prefers the settled_at index — that seed shape, not
-        # the index, is what a plan assertion must not encode.
+        # across the whole 30-day window, settled an hour after
+        # issuance, with other models' rows interleaved — the same
+        # distribution the production aggregate aggregates.
         for i in range(3000):
             issued = CUTOFF + timedelta(minutes=14.4 * i)
             for model in (SOURCE_MODEL, "some-other-model-v9"):
@@ -236,6 +239,15 @@ def test_skill_groupby_served_by_index(learning_store):
                      (issued + timedelta(hours=1)).isoformat(),
                      1, 101.0, 0.25, 0.25))
         conn.execute("ANALYZE perp_forward_audit")
+        for competing in (
+                "idx_perp_forward_pending",
+                "idx_perp_forward_asset_horizon",
+                "idx_perp_forward_score_recent",
+                "idx_perp_forward_intel_target",
+                "idx_perp_forward_asset_issued",
+                "idx_perp_forward_shadow_observe",
+                "idx_perp_forward_audit_retention"):
+            conn.execute(f"DROP INDEX {competing}")
         conn.execute("SET enable_seqscan=off")
         try:
             plan = "\n".join(
@@ -245,4 +257,4 @@ def test_skill_groupby_served_by_index(learning_store):
                      CUTOFF.isoformat())).fetchall())
         finally:
             conn.execute("SET enable_seqscan=on")
-    assert SKILL_INDEX in plan
+    assert f"Index Only Scan using {SKILL_INDEX}" in plan

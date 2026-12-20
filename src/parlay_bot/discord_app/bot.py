@@ -3654,7 +3654,12 @@ class RivalDiscordClient(discord.Client):
                     after_apply=_after_ingest)
             except Exception:  # noqa: BLE001 - endpoint is additive
                 _LOG.exception("trigger ingest endpoint failed to bind")
-        http = self.auto_hunt.polymarket._http()
+        # No reader client is captured here: since PR #1071 the
+        # PolymarketReader rebuilds (and closes) its shared client
+        # after repeated timeouts, so a client captured once at
+        # startup goes dead under its holders at the first rebuild.
+        # The scope loops re-ask the reader for its current client on
+        # every fetch instead (see _trigger_scope_loop).
         measure_tasks: set = set()
         health.note("trigger_loop", "watch_scopes",
                     action=f"watching {len(_trigger.SCOPES)} scopes")
@@ -3662,7 +3667,7 @@ class RivalDiscordClient(discord.Client):
             await asyncio.gather(*(
                 self._trigger_scope_loop(
                     challenger, measurement, measure_tasks, parity,
-                    http, client,
+                    client,
                     asset=asset, window_seconds=window_seconds)
                 for asset, window_seconds in _trigger.SCOPES))
 
@@ -4105,7 +4110,7 @@ class RivalDiscordClient(discord.Client):
                 error=f"{type(exc).__name__}: {exc}")
 
     async def _trigger_scope_loop(self, challenger, measurement,
-                                  measure_tasks, parity, http, client, *,
+                                  measure_tasks, parity, client, *,
                                   asset: str, window_seconds: int) -> None:
         """One scope's window supervision: resolve each window's market
         identity, then run the shared-poll watcher for all variants."""
@@ -4165,6 +4170,12 @@ class RivalDiscordClient(discord.Client):
 
                 async def fetch_book(token_id,
                                      _condition_id=notice.condition_id):
+                    # The reader's CURRENT client, asked for on every
+                    # fetch: the reader rebuilds (and closes) its
+                    # shared client after repeated timeouts (PR
+                    # #1071), so a captured client silently goes dead
+                    # under this loop at the first rebuild.
+                    http = self.auto_hunt.polymarket._http()
                     res = await http.get(
                         f"{_CLOB}/book", params={"token_id": token_id})
                     res.raise_for_status()
@@ -4180,6 +4191,7 @@ class RivalDiscordClient(discord.Client):
                     return book, float(mid_res.json()["mid"])
 
                 async def fetch_recheck(token_id):
+                    http = self.auto_hunt.polymarket._http()
                     res = await http.get(
                         f"{_CLOB}/midpoint",
                         params={"token_id": token_id})

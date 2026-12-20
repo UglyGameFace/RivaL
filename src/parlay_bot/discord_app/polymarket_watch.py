@@ -28,6 +28,14 @@ MAX_BOOK_AGE = timedelta(seconds=25)
 MIN_SECONDS_LEFT = 90
 REFERENCE_SHARES = 10.0
 READ_TIMEOUT = 8.0
+# Consecutive request-timeout reads after which the reader rebuilds
+# its shared HTTP client (see PolymarketReader._http). Measured
+# 2026-12-20: the live reader's one lazily-created client degraded
+# to 100% request_timeout failures on every asset/horizon and was
+# kept forever, darkening every Polymarket consumer until a process
+# restart -- the same silent outage shape on Dec 13/14/15/17/18.
+# A fresh client in the same container answered in ~0.1s throughout.
+CLIENT_REBUILD_AFTER_TIMEOUTS = 3
 
 
 class MarketUnavailable(ValueError):
@@ -289,6 +297,15 @@ class PolymarketWindowBoard:
     quote_unavailable_reason: str | None = None
 
 
+async def _aclose_quietly(client: httpx.AsyncClient) -> None:
+    """Best-effort close of a discarded client; never raises."""
+    try:
+        await client.aclose()
+    except Exception:  # noqa: BLE001 - the client is already discarded
+        _LOG.debug("discarded Polymarket client close failed",
+                   exc_info=True)
+
+
 class PolymarketReader:
     """One bounded, source-matched Gamma/book snapshot for all consumers."""
 
@@ -303,8 +320,28 @@ class PolymarketReader:
         self._bulk_limit = asyncio.Semaphore(4)
         self._reasons: dict[tuple[str, int], tuple[str, str]] = {}
         self._client: httpx.AsyncClient | None = None
+        self._timeout_streak = 0
+        self._client_stale = False
 
     def _http(self) -> httpx.AsyncClient:
+        if self._client is not None and self._client_stale:
+            # The shared client has timed out on every recent read:
+            # discard it whole (its connection pool is the suspect
+            # state) and let the next request build a fresh one --
+            # exactly what a process restart used to do by hand.
+            stale, self._client = self._client, None
+            self._client_stale = False
+            self._timeout_streak = 0
+            _LOG.warning(
+                "Polymarket reader HTTP client rebuilt after %d "
+                "consecutive request timeouts",
+                CLIENT_REBUILD_AFTER_TIMEOUTS)
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                loop.create_task(_aclose_quietly(stale))
         if self._client is None:
             self._client = httpx.AsyncClient(
                 timeout=httpx.Timeout(3.5), follow_redirects=False,
@@ -563,9 +600,15 @@ class PolymarketReader:
                             timeout=READ_TIMEOUT,
                         )
                         self._reasons.pop(key, None)
+                        self._timeout_streak = 0
                     except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError) as exc:
                         reason = self._reason(exc)
                         self._reasons[key] = (slug, reason)
+                        if reason == "request_timeout":
+                            self._timeout_streak += 1
+                            if (self._timeout_streak
+                                    >= CLIENT_REBUILD_AFTER_TIMEOUTS):
+                                self._client_stale = True
                         _LOG.info(
                             "Polymarket read-only market unavailable asset=%s horizon=%s "
                             "reason=%s request_ms=%d",

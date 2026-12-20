@@ -9,9 +9,15 @@ index led with those anchors, so every pass seq-scanned the whole heap
 of each table (measured 2026-12-19 on production: the retired rule's
 batch select took 8.4 s in isolation returning zero rows, the quote
 exited rule's 7.3 s, and one pass put five statements at 5 s or more
-inside a single minute). The indexes change no statement, no
-predicate, and no deleted set — the equivalence test below runs the
-real ``retention.run`` over identical seeded stores, one carrying the
+inside a single minute). The indexes change no
+predicate and no deleted set. One statement changes shape: the
+retired rule's ``family IN (...) OR family LIKE '%_venue'`` could
+never be served by any btree (the leading-% LIKE arm is not
+indexable, and it poisoned the whole OR), so the pass now resolves
+the LIKE-matching family names once and deletes them through the
+same IN predicate — a row matches the LIKE exactly when its family
+is in the resolved list. The equivalence test below runs the real
+``retention.run`` over identical seeded stores, one carrying the
 indexes and one not, and requires identical per-part counts and
 identical remaining rows.
 """
@@ -123,9 +129,13 @@ def test_retention_anchor_indexes_serve_the_batch_selects(learning_store):
             retired = "\n".join(
                 r["QUERY PLAN"] for r in conn.execute(
                     "EXPLAIN SELECT ctid FROM rival_model_shadow_forecasts WHERE "
-                    "(family IN ('liq_v1','flow_v1','flow_v2','flow_v3',"
+                    "family IN ('liq_v1','flow_v1','flow_v2','flow_v3',"
                     "'pooled_15m_218257cd35a7','pooled_60m_798009383b39',"
-                    "'pooled_5m_dea81c66b992') OR family LIKE '%_venue') LIMIT 5000"))
+                    "'pooled_5m_dea81c66b992') LIMIT 5000"))
+            resolved = "\n".join(
+                r["QUERY PLAN"] for r in conn.execute(
+                    "EXPLAIN SELECT DISTINCT family FROM "
+                    "rival_model_shadow_forecasts WHERE family LIKE '%_venue'"))
             exempt = "\n".join(
                 r["QUERY PLAN"] for r in conn.execute(
                     "EXPLAIN SELECT ctid FROM rival_model_shadow_forecasts WHERE "
@@ -140,6 +150,8 @@ def test_retention_anchor_indexes_serve_the_batch_selects(learning_store):
         finally:
             conn.execute("RESET enable_seqscan")
     assert "idx_rival_model_shadow_retention_family" in retired
+    assert "Index Only Scan" in resolved
+    assert "idx_rival_model_shadow_retention_family" in resolved
     assert "idx_rival_model_shadow_retention_family" in exempt
     assert "idx_rival_family_quote_retention" in exited
 

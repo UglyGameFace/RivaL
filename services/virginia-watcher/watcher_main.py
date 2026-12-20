@@ -27,6 +27,7 @@ from pathlib import Path
 
 import httpx
 
+from parlay_bot.http_heal import healing_transport
 from parlay_bot.perpetuals import polymarket_trigger as trigger
 from parlay_bot.perpetuals import polymarket_trigger_ingest as ingest
 from parlay_bot.perpetuals import polymarket_trigger_ws as trigger_ws
@@ -250,8 +251,14 @@ async def _amain() -> None:
         secret)
     _LOG.info("virginia watcher live: scopes=%d variants=%d",
               len(trigger.SCOPES), len(trigger.VARIANTS))
+    # The one client every scope shares rides a self-healing
+    # transport: a wedged pool is rebuilt after repeated timeouts
+    # (with a WARNING) instead of failing every Gamma/Coinbase/CLOB
+    # read until a restart — the wedge shape PR #1071 fixed for the
+    # bot's Polymarket reader.
     async with httpx.AsyncClient(
-            timeout=httpx.Timeout(8.0)) as client:
+            timeout=httpx.Timeout(8.0),
+            transport=healing_transport("Virginia watcher")) as client:
         await asyncio.gather(*(
             _scope_loop(outbox, client, asset=asset,
                         window_seconds=window_seconds)

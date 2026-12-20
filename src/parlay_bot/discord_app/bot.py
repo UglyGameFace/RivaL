@@ -56,6 +56,7 @@ from parlay_bot.discord_app.stock_panel import (
     read_stock_panel,
 )
 from parlay_bot.discord_app.targeting import DirectionTargetService, DirectionTargetStore
+from parlay_bot.http_heal import healing_transport
 from parlay_bot.jurisdiction.catalog_us import verified_us_sportsbooks
 from parlay_bot.jurisdiction.onboarding import LocationOnboardingService
 from parlay_bot.jurisdiction.registry import JurisdictionRegistry
@@ -3663,7 +3664,14 @@ class RivalDiscordClient(discord.Client):
         measure_tasks: set = set()
         health.note("trigger_loop", "watch_scopes",
                     action=f"watching {len(_trigger.SCOPES)} scopes")
-        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0)) as client:
+        # The scopes' shared Coinbase client rides a self-healing
+        # transport: a wedged pool is rebuilt after repeated timeouts
+        # (with a WARNING) instead of failing every scope's spot
+        # reads until a restart — the wedge shape PR #1071 fixed for
+        # the Polymarket reader.
+        async with httpx.AsyncClient(
+                timeout=httpx.Timeout(8.0),
+                transport=healing_transport("trigger Coinbase")) as client:
             await asyncio.gather(*(
                 self._trigger_scope_loop(
                     challenger, measurement, measure_tasks, parity,

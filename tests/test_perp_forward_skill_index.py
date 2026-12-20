@@ -208,24 +208,33 @@ def test_skill_groupby_served_by_index(learning_store):
     if store.database.backend != "postgres":
         return
     _initialize(store)
-    issued = STAMP - timedelta(days=2)
     with store.connect() as conn:
+        # Production shape: the source model's settled rows spread
+        # across the whole 30-day window (so the settled_at bound is
+        # near-non-selective, as it is live where the stamp is "now"),
+        # with other models' rows making model_version the selective
+        # predicate. A seed concentrated near the stamp instead makes
+        # settled_at the selective bound and the planner quite
+        # rightly prefers the settled_at index — that seed shape, not
+        # the index, is what a plan assertion must not encode.
         for i in range(3000):
-            opened = issued + timedelta(minutes=5 * i)
-            conn.execute(
-                """INSERT INTO perp_forward_audit
-                   (venue,contract,quote,asset,horizon_minutes,
-                    model_version,reference_opened_at,reference_close,
-                    issued_at,target_opened_at,probability_up,
-                    baseline_up,training_evaluated,settled_at,
-                    outcome_up,realized_close,model_brier,baseline_brier)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                ("binance", "BTC-USDT-SWAP", "USDT", "BTC", 5,
-                 SOURCE_MODEL, opened.isoformat(), 100.0,
-                 opened.isoformat(),
-                 (opened + timedelta(minutes=5)).isoformat(),
-                 0.6, 0.5, 1, (opened + timedelta(hours=1)).isoformat(),
-                 1, 101.0, 0.25, 0.25))
+            issued = CUTOFF + timedelta(minutes=14.4 * i)
+            for model in (SOURCE_MODEL, "some-other-model-v9"):
+                conn.execute(
+                    """INSERT INTO perp_forward_audit
+                       (venue,contract,quote,asset,horizon_minutes,
+                        model_version,reference_opened_at,reference_close,
+                        issued_at,target_opened_at,probability_up,
+                        baseline_up,training_evaluated,settled_at,
+                        outcome_up,realized_close,model_brier,baseline_brier)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    ("binance", "BTC-USDT-SWAP", "USDT", "BTC", 5,
+                     model, issued.isoformat(), 100.0,
+                     issued.isoformat(),
+                     (issued + timedelta(minutes=5)).isoformat(),
+                     0.6, 0.5, 1,
+                     (issued + timedelta(hours=1)).isoformat(),
+                     1, 101.0, 0.25, 0.25))
         conn.execute("ANALYZE perp_forward_audit")
         conn.execute("SET enable_seqscan=off")
         try:

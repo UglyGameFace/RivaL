@@ -742,7 +742,20 @@ class ForwardAccuracyMonitor:
             #   probability_up) still come from the heap for the <=24
             #   returned rows. INCLUDE is not used because this DDL
             #   must also run on SQLite in tests, which has no
-            #   INCLUDE clause. CONCURRENTLY is not used either: the
+            #   INCLUDE clause.
+            # - idx_perp_forward_skill serves the multi-exchange
+            #   issuer's 30-day skill aggregate exactly: model_version
+            #   equality plus the issued_at window over settled,
+            #   scored rows only, with the grouped columns carried as
+            #   trailing key columns (asset, venue, horizon_minutes,
+            #   model_brier — the INCLUDE substitute per the note
+            #   above), so the aggregate is an index-only scan over
+            #   the model's own slice instead of a parallel seq scan
+            #   of the whole audit heap (measured ~846k rows and
+            #   ~44k heap pages per call, 5.7-6.5 s under load,
+            #   2026-12-20). The index changes no statement and no
+            #   result; it only changes how the rows are reached.
+            #   CONCURRENTLY is not used either: the
             #   shared executescript runs inside a transaction on
             #   Postgres (where CONCURRENTLY is forbidden) and
             #   SQLite has no CONCURRENTLY at all. The build runs
@@ -853,6 +866,10 @@ class ForwardAccuracyMonitor:
                        (asset,venue,contract,quote,model_version,issued_at);
                 CREATE INDEX IF NOT EXISTS idx_perp_forward_audit_retention
                     ON perp_forward_audit (issued_at);
+                CREATE INDEX IF NOT EXISTS idx_perp_forward_skill
+                    ON perp_forward_audit
+                       (model_version,issued_at,asset,venue,horizon_minutes,model_brier)
+                    WHERE settled_at IS NOT NULL AND model_brier IS NOT NULL;
                 CREATE INDEX IF NOT EXISTS idx_perp_forward_regimes_retention
                     ON perp_forward_regimes (issued_at);
                 """

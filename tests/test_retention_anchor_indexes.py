@@ -155,10 +155,7 @@ def test_retention_anchor_indexes_serve_the_batch_selects(learning_store):
                 ("okx", "BTC-USDT-SWAP", "USDT", "BTC", 5, "venue",
                  issued.isoformat(), issued.isoformat(), issued.isoformat(),
                  .6, .5, .5, 1, "a" * 64, issued.isoformat(), 1, .16, .25))
-            resolved = sorted(
-                r["family"] for r in conn.execute(
-                    "SELECT DISTINCT family FROM rival_model_shadow_forecasts "
-                    "WHERE family LIKE '%_venue'").fetchall())
+            resolved = sorted(retention._venue_families(conn))
             exempt = "\n".join(
                 r["QUERY PLAN"] for r in conn.execute(
                     "EXPLAIN SELECT ctid FROM rival_model_shadow_forecasts WHERE "

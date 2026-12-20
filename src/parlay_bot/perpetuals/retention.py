@@ -272,6 +272,36 @@ def _delete_batched(store, table: str, where: str, params: tuple) -> int:
     return total
 
 
+def _venue_families(conn) -> list[str]:
+    """The shadow ledger's family names matching the retired LIKE
+    suffix, resolved without scanning the ledger.
+
+    A plain SELECT DISTINCT over the (family, issued_at) index still
+    reads every one of its millions of entries (measured 4.4 s
+    isolated, 4.98 s in the first post-index production pass) because
+    the leading-% LIKE cannot bound the scan. The recursive walk is a
+    loose index scan: each step probes the index for the smallest
+    family greater than the previous one, so the cost is one probe
+    per distinct family (tens), and the LIKE is still evaluated by
+    the database over exactly the distinct values — the returned set
+    is the set the LIKE arm of the old OR matched, no more, no less.
+    """
+    rows = conn.execute(
+        """
+        WITH RECURSIVE families(family) AS (
+            SELECT MIN(family) FROM rival_model_shadow_forecasts
+            WHERE family IS NOT NULL
+            UNION ALL
+            SELECT (SELECT MIN(family) FROM rival_model_shadow_forecasts
+                    WHERE family > families.family)
+            FROM families WHERE families.family IS NOT NULL
+        )
+        SELECT family FROM families WHERE family LIKE ?
+        """,
+        (f"%{RETIRED_SUFFIX}",)).fetchall()
+    return [row["family"] for row in rows]
+
+
 def _exists(store, table: str) -> bool:
     try:
         with store.connect() as conn:
@@ -320,17 +350,13 @@ def run(store, now: datetime | None = None) -> dict[str, int]:
         # can serve that pattern, so the OR forced a whole-heap scan of
         # the shadow ledger on every pass (measured 2026-12-19: the
         # combined select took 8.4 s in isolation returning zero rows).
-        # Resolve the matching family names once — an index-only pass
-        # over the family column — and delete them through the same IN
-        # predicate. The deleted set is identical: a row matches the
-        # LIKE exactly when its family is in the resolved list.
+        # Resolve the matching family names once and delete them
+        # through the same IN predicate. The deleted set is identical:
+        # a row matches the LIKE exactly when its family is in the
+        # resolved list.
         try:
             with store.connect() as conn:
-                venue_families = [
-                    row["family"] for row in conn.execute(
-                        "SELECT DISTINCT family FROM rival_model_shadow_forecasts "
-                        "WHERE family LIKE ?",
-                        (f"%{RETIRED_SUFFIX}",)).fetchall()]
+                venue_families = _venue_families(conn)
         except Exception as exc:  # noqa: BLE001 - same isolation as _part
             _LOG.warning("RivaL prediction cleanup part %s failed: %r",
                          "retired_model_calls", exc)

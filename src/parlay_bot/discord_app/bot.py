@@ -2699,8 +2699,14 @@ class RivalDiscordClient(discord.Client):
         if self.settings.rival_n1_threshold_enabled \
                 or self.settings.rival_n1_kalshi_threshold_enabled:
             await asyncio.to_thread(self.threshold_outcomes.initialize)
+        # Every recorder loop's client rides a self-healing
+        # transport (this one and the six below): a wedged pool is
+        # rebuilt after repeated timeouts, with a WARNING, instead of
+        # silently starving the loop's record until a restart — the
+        # wedge shape PR #1071 fixed for the Polymarket reader.
         async with httpx.AsyncClient(
-                timeout=httpx.Timeout(30.0)) as client:
+                timeout=httpx.Timeout(30.0),
+                transport=healing_transport("N1 recorder")) as client:
             while not self.is_closed():
                 started = time.monotonic()
                 try:
@@ -2807,7 +2813,8 @@ class RivalDiscordClient(discord.Client):
         await asyncio.to_thread(self.stock_gate.initialize)
         await asyncio.to_thread(self.stock_learner.initialize)
         async with httpx.AsyncClient(
-                timeout=httpx.Timeout(30.0)) as client:
+                timeout=httpx.Timeout(30.0),
+                transport=healing_transport("stock recorder")) as client:
             checked_day = None
             last_stamp = None
             issued_windows: set[str] = set()
@@ -2987,7 +2994,8 @@ class RivalDiscordClient(discord.Client):
         await asyncio.to_thread(self.pmus_outcomes.initialize)
         await asyncio.to_thread(self.pmus_gate.initialize)
         async with httpx.AsyncClient(
-                timeout=httpx.Timeout(30.0)) as client:
+                timeout=httpx.Timeout(30.0),
+                transport=healing_transport("PMUS recorder")) as client:
             while not self.is_closed():
                 now = datetime.now(UTC)
                 try:
@@ -3061,7 +3069,8 @@ class RivalDiscordClient(discord.Client):
         await asyncio.to_thread(self.pmus_weather_outcomes.initialize)
         await asyncio.to_thread(self.pmus_weather_gate.initialize)
         async with httpx.AsyncClient(
-                timeout=httpx.Timeout(30.0)) as client:
+                timeout=httpx.Timeout(30.0),
+                transport=healing_transport("PMUS weather recorder")) as client:
             while not self.is_closed():
                 now = datetime.now(UTC)
                 try:
@@ -3150,7 +3159,8 @@ class RivalDiscordClient(discord.Client):
         await asyncio.to_thread(self.pmus_target_outcomes.initialize)
         await asyncio.to_thread(self.pmus_target_gate.initialize)
         async with httpx.AsyncClient(
-                timeout=httpx.Timeout(30.0)) as client:
+                timeout=httpx.Timeout(30.0),
+                transport=healing_transport("PMUS targets recorder")) as client:
             while not self.is_closed():
                 now = datetime.now(UTC)
                 receipt: dict = {}
@@ -3247,7 +3257,8 @@ class RivalDiscordClient(discord.Client):
         await self.wait_until_ready()
         await asyncio.to_thread(self.pmus_catalog.initialize)
         async with httpx.AsyncClient(
-                timeout=httpx.Timeout(60.0)) as client:
+                timeout=httpx.Timeout(60.0),
+                transport=healing_transport("PMUS catalog recorder")) as client:
             while not self.is_closed():
                 now = datetime.now(UTC)
                 try:
@@ -3279,7 +3290,9 @@ class RivalDiscordClient(discord.Client):
 
         quotes = ConvergenceQuotes(self.store)
         await asyncio.to_thread(quotes.initialize)
-        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0)) as client:
+        async with httpx.AsyncClient(
+                timeout=httpx.Timeout(8.0),
+                transport=healing_transport("convergence recorder")) as client:
             while not self.is_closed():
                 started = time.monotonic()
                 try:

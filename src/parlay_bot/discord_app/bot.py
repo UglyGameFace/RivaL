@@ -3582,6 +3582,7 @@ class RivalDiscordClient(discord.Client):
                 self.settings.rival_composed_entry_price_cap_enabled))
         race = _learner_race.LearnerRaceRecorder(self.store)
         parity = _trigger_ws.TriggerParityRecorder(self.store)
+        spot_parity = _trigger.TriggerSpotParityRecorder(self.store)
         # Loop health record (2026-12-15): the durable in-loop
         # heartbeat for this whole chain. note() is memory-only and
         # never raises; the snapshot writer runs off-loop. A health
@@ -3600,6 +3601,7 @@ class RivalDiscordClient(discord.Client):
             await asyncio.to_thread(composed.initialize)
             await asyncio.to_thread(race.initialize)
             await asyncio.to_thread(parity.initialize)
+            await asyncio.to_thread(spot_parity.initialize)
             await asyncio.to_thread(health.initialize)
         except Exception:  # noqa: BLE001 - shadow lane never blocks startup
             _LOG.exception("RivaL trigger challenger initialization failed")
@@ -3688,7 +3690,7 @@ class RivalDiscordClient(discord.Client):
             await asyncio.gather(*(
                 self._trigger_scope_loop(
                     challenger, measurement, measure_tasks, parity,
-                    client,
+                    client, spot_parity,
                     asset=asset, window_seconds=window_seconds)
                 for asset, window_seconds in _trigger.SCOPES))
 
@@ -4130,8 +4132,51 @@ class RivalDiscordClient(discord.Client):
                 action=f"slug={fire.get('slug')}",
                 error=f"{type(exc).__name__}: {exc}")
 
+    async def _trigger_spot_shadow(self, asset: str, window_start: int):
+        """The shadow spot value for one trigger scope: the
+        non-Coinbase USD composite's own two legs — (window-start
+        1m open, current price, source age in seconds) — from
+        SpotReference, or None when the composite abstains (quorum
+        unmet, opening minute missing, stale source). Cached per
+        (asset, window) at the composite's own ~10s snapshot
+        cadence so the trigger's evaluation rate never becomes
+        venue request rate. Measurement only: this value decides
+        nothing and is never mixed with the Coinbase legs."""
+        from parlay_bot.perpetuals.spot_reference import combine
+
+        cache = getattr(self, "_spot_shadow_cache", None)
+        if cache is None:
+            cache = self._spot_shadow_cache = {}
+        key = (asset, window_start)
+        now_mono = time.monotonic()
+        hit = cache.get(key)
+        if hit is not None and now_mono - hit[0] < 10.0:
+            return hit[1]
+        value = None
+        try:
+            sources = await self.spot_reference.snapshots([asset])
+            composite = combine(
+                {venue: src for venue, src
+                 in sources.get(asset, {}).items()
+                 if venue != "coinbase"},
+                opens=datetime.fromtimestamp(window_start, UTC),
+                now=datetime.now(UTC))
+            if composite is not None and composite["open"]:
+                age = (datetime.now(UTC)
+                       - composite["at"]).total_seconds()
+                value = (float(composite["open"]),
+                         float(composite["price"]), age)
+        except Exception:  # noqa: BLE001 - shadow never breaks a window
+            value = None
+        cache[key] = (now_mono, value)
+        for stale_key in [k for k in cache
+                          if k[1] + 3600 < int(time.time())]:
+            cache.pop(stale_key, None)
+        return value
+
     async def _trigger_scope_loop(self, challenger, measurement,
-                                  measure_tasks, parity, client, *,
+                                  measure_tasks, parity, client,
+                                  spot_parity=None, *,
                                   asset: str, window_seconds: int) -> None:
         """One scope's window supervision: resolve each window's market
         identity, then run the shared-poll watcher for all variants."""
@@ -4219,6 +4264,11 @@ class RivalDiscordClient(discord.Client):
                     res.raise_for_status()
                     return float(res.json()["mid"])
 
+                async def spot_shadow(window_start=window_start,
+                                      asset=asset):
+                    return await self._trigger_spot_shadow(
+                        asset, window_start)
+
                 async def feed_factory(
                         _up=notice.up_token_id, _down=notice.down_token_id,
                         _pair=pair):
@@ -4244,6 +4294,8 @@ class RivalDiscordClient(discord.Client):
                     window_seconds=window_seconds, asset=asset,
                     fire_observer=fire_observer,
                     feed_factory=feed_factory, parity_recorder=parity,
+                    spot_shadow=spot_shadow,
+                    spot_parity_recorder=spot_parity,
                     fetch_spot=fetch_spot, fetch_book=fetch_book,
                     fetch_recheck=fetch_recheck,
                     log=lambda message: _LOG.info(

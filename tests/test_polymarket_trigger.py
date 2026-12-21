@@ -79,23 +79,24 @@ def test_spot_displacement_uses_window_start_open_and_latest_close():
         [WS, 99.0, 101.0, 100.0, 100.05, 5.0],
         [WS + 60, 99.0, 101.0, 100.05, 100.02, 5.0],
     ]
-    reference, spot_now, displacement, direction = spot_displacement(candles, WS)
+    reference, spot_now, displacement, direction = spot_displacement(
+        candles, WS, now_epoch=WS + 120)
     assert reference == 100.0
     assert spot_now == 100.08
     assert displacement == pytest.approx(0.0008)
     assert direction == "Up"
-    # Missing window-start candle: the Desk falls back to the earliest
-    # candle's open (here the WS+60 candle, open 100.05).
-    reference, spot_now, displacement, direction = spot_displacement(
-        [candles[0], candles[2]], WS)
-    assert reference == 100.05
-    assert spot_now == 100.08
-    assert displacement == pytest.approx((100.08 - 100.05) / 100.05)
-    assert direction == "Up"
+    # Missing window-start candle: the Desk's earliest-candle
+    # substitution is gone (2026-12-21 staleness guard) — the read
+    # fails closed instead of using the WS+60 candle's open. The
+    # frozen-data shapes are covered in test_trigger_spot_staleness.
+    from parlay_bot.perpetuals.polymarket_trigger import StaleSpotData
+    with pytest.raises(StaleSpotData):
+        spot_displacement([candles[0], candles[2]], WS,
+                          now_epoch=WS + 120)
     down = [[WS, 99.0, 101.0, 100.0, 99.9, 5.0]]
-    assert spot_displacement(down, WS)[3] == "Down"
+    assert spot_displacement(down, WS, now_epoch=WS + 60)[3] == "Down"
     with pytest.raises(RuntimeError):
-        spot_displacement([], WS)
+        spot_displacement([], WS, now_epoch=WS)
 
 
 def test_book_snapshot_sums_all_levels_and_ages_from_book_clock():
@@ -223,17 +224,21 @@ class _Clock:
         self.t += max(0.0, seconds) + 0.05
 
 
-def _candles(displacement):
+def _candles(displacement, now):
+    # A live endpoint's answer: one candle per minute from the
+    # window start through the current minute (the staleness guard
+    # rejects a series whose newest candle is minutes old).
     close = 100.0 * (1 + displacement)
-    return [[WS, 99.0, 101.0, 100.0, close, 5.0],
-            [WS + 60, 99.0, 101.0, 100.0, close, 5.0]]
+    end_minute = int(now) // 60 * 60
+    return [[t, 99.0, 101.0, 100.0, close, 5.0]
+            for t in range(WS, end_minute + 1, 60)]
 
 
 def _watch(challenger, clock, *, displacement, mid=0.345, recheck=None,
            depth=500.0, variants=(BASE_VARIANT,), window_seconds=900,
            window_start=WS, slug="btc-updown-15m-1796184000"):
     async def fetch_spot():
-        return _candles(displacement)
+        return _candles(displacement, clock.t)
 
     async def fetch_book(token_id):
         return ({"timestamp": str(int(clock.t * 1000)),

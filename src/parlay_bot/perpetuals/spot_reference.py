@@ -17,6 +17,7 @@ from statistics import median
 
 import httpx
 
+from parlay_bot.http_heal import note_http_timeout
 from parlay_bot.perpetuals.price_formula import microprice
 
 _LOG = logging.getLogger(__name__)
@@ -143,7 +144,8 @@ class SpotReference:
             raise ValueError(_COOLDOWN)
         try:
             response = await self._http().get(url, **kwargs)
-        except (TimeoutError, httpx.TimeoutException):
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            note_http_timeout("SpotReference", httpx.URL(url).host, exc)
             # Only the owned client is rebuilt (an injected client is
             # its owner's to manage); the streak mirrors PR #1071.
             if self._own:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -459,3 +460,31 @@ def test_published_price_to_beat_rejects_a_mismatched_event(monkeypatch):
             "eth-updown-15m-1795104900")) is None
     finally:
         run(reader.aclose())
+
+
+def test_market_timeout_is_counted_with_host_and_kind(monkeypatch, caplog):
+    """Step 0 of the loop-stall fix: a reader timeout used to surface
+    only as an INFO line and a streak increment; the timeout counter
+    now records it under its host and exception class."""
+    def handler(req: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow venue", request=req)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        polymarket_watch.httpx, "AsyncClient",
+        lambda *a, **k: real_client(
+            transport=httpx.MockTransport(handler), timeout=k["timeout"],
+        ),
+    )
+    reader = polymarket_watch.PolymarketReader()
+    try:
+        with caplog.at_level(logging.WARNING, logger="parlay_bot.http_heal"):
+            assert run(reader.market(
+                "BTC", 5, now=datetime.now(UTC))) is None
+    finally:
+        run(reader.aclose())
+    records = [r for r in caplog.records
+               if r.getMessage().startswith("HTTP timeout owner=")]
+    assert len(records) == 1
+    assert records[0].problem_group == (
+        "PolymarketReader gamma-api.polymarket.com ReadTimeout")

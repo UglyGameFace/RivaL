@@ -121,3 +121,32 @@ def test_failures_logged_but_cooldown_silent(monkeypatch, caplog):
     assert len(warnings) == 1
     assert "venue=coinbase" in warnings[0].message
     assert "error=ReadTimeout" in warnings[0].message
+
+
+def test_get_counts_a_single_timeout_with_its_host(monkeypatch, caplog):
+    """Step 0 of the loop-stall fix: one timeout completes no streak
+    and rebuilds nothing, so the failure counter alone used to miss
+    it; the timeout counter records it with the URL's host."""
+    async def main():
+        _patch_client_factory(monkeypatch, [_timeout_handler])
+        reference = SpotReference()
+        try:
+            await reference._get(
+                "bitstamp", "BTC",
+                "https://www.bitstamp.net/api/v2/order_book/btcusd/")
+        except httpx.TimeoutException:
+            pass
+        else:  # pragma: no cover - the script only times out
+            raise AssertionError("expected a timeout")
+        await reference.aclose()
+
+    with caplog.at_level(logging.WARNING, logger="parlay_bot.http_heal"):
+        run(main())
+    records = [r for r in caplog.records
+               if r.getMessage().startswith("HTTP timeout owner=")]
+    assert len(records) == 1
+    assert records[0].problem_group == (
+        "SpotReference www.bitstamp.net ReadTimeout")
+    assert records[0].getMessage() == (
+        "HTTP timeout owner=SpotReference host=www.bitstamp.net "
+        "kind=ReadTimeout")

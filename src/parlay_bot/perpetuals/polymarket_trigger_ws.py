@@ -28,9 +28,11 @@ paths' fire/no-fire decisions — the slice's parity evidence.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 CLOB_WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
@@ -228,6 +230,10 @@ class TriggerFeed:
         self.token_ids = [str(t) for t in token_ids]
         self._log = log
         self._changed = asyncio.Event()
+        # One worker thread for CLOB JSON parsing (see _on_clob_wire);
+        # threads spawn lazily on the first submitted parse.
+        self._parse_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="rival-clob-parse")
         self._tasks = []
         started = time.monotonic()
         self._clob_health = _StreamHealth(started)
@@ -247,6 +253,7 @@ class TriggerFeed:
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks = []
+        self._parse_executor.shutdown(wait=False, cancel_futures=True)
 
     def versions(self):
         return (self._clob_version, self._spot_version)
@@ -272,11 +279,36 @@ class TriggerFeed:
             msg = json.loads(text)
         except ValueError:
             return
-        now_mono = time.monotonic()
-        self._clob_health.on_message(now_mono)
-        if self.clob_state.handle_message(msg, now_mono):
+        self._apply_clob(msg, time.monotonic())
+
+    def _apply_clob(self, msg, recv_mono):
+        self._clob_health.on_message(recv_mono)
+        if self.clob_state.handle_message(msg, recv_mono):
             self._clob_version += 1
             self._changed.set()
+
+    async def _on_clob_wire(self, text):
+        """The stream path: the JSON parse runs on the feed's parse
+        thread; the book application stays on the loop.
+
+        Parsing inline put ``json/decoder.py raw_decode`` on the
+        event loop for every message — the 2026-12-21 loop-stall
+        investigation caught the loop inside it — and the CLOB
+        channel delivers hundreds of messages a second on the BTC
+        scopes. One worker thread and one awaited parse at a time
+        keep the messages in exact receive order with the same
+        backpressure as the inline path; only the thread the parse
+        burns changes. ``recv_mono`` is stamped at receive, before
+        the parse instead of after it; health, versions and the
+        applied state are otherwise unchanged.
+        """
+        recv_mono = time.monotonic()
+        try:
+            msg = await asyncio.get_running_loop().run_in_executor(
+                self._parse_executor, json.loads, text)
+        except ValueError:
+            return
+        self._apply_clob(msg, recv_mono)
 
     def _on_spot_text(self, text):
         try:
@@ -295,7 +327,7 @@ class TriggerFeed:
         await self._run_stream(
             "clob", CLOB_WS_URL, self._clob_health,
             {"assets_ids": self.token_ids, "type": "market"},
-            self._on_clob_text, heartbeat_text="PING")
+            self._on_clob_wire, heartbeat_text="PING")
 
     async def _run_spot(self):
         await self._run_stream(
@@ -324,7 +356,9 @@ class TriggerFeed:
                     try:
                         async for raw in socket:
                             if isinstance(raw, str):
-                                on_text(raw)
+                                result = on_text(raw)
+                                if inspect.isawaitable(result):
+                                    await result
                     finally:
                         if heartbeat_task is not None:
                             heartbeat_task.cancel()

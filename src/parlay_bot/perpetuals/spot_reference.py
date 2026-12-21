@@ -129,8 +129,14 @@ class SpotReference:
             if loop is not None:
                 loop.create_task(_aclose_quietly(stale))
         if self._client is None:
+            # 32 connections: prepare() gathers 16 candle requests at
+            # once (4 assets x 4 venues) before the book requests,
+            # and the old 12-connection pool queued them behind each
+            # other — a production PoolTimeout is on record
+            # (2026-12-21 loop-stall investigation). 32 covers the
+            # gather plus the books with headroom.
             self._client = httpx.AsyncClient(timeout=8, follow_redirects=False,
-                                            limits=httpx.Limits(max_connections=12))
+                                            limits=httpx.Limits(max_connections=32))
         return self._client
 
     async def aclose(self):

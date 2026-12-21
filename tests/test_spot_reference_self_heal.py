@@ -150,3 +150,26 @@ def test_get_counts_a_single_timeout_with_its_host(monkeypatch, caplog):
     assert records[0].getMessage() == (
         "HTTP timeout owner=SpotReference host=www.bitstamp.net "
         "kind=ReadTimeout")
+
+
+def test_owned_client_pool_covers_the_prepare_gather(monkeypatch):
+    """Step 2 of the loop-stall fix: prepare() gathers 16 candle
+    requests at once (4 assets x 4 venues) before the book requests;
+    the owned client's pool must not queue them behind each other —
+    a production PoolTimeout was measured on the old 12 pool."""
+    captured = {}
+    real_client = httpx.AsyncClient
+
+    def factory(*args, **kwargs):
+        captured.update(kwargs)
+        return real_client(
+            transport=httpx.MockTransport(_book_handler),
+            timeout=kwargs.get("timeout"),
+            follow_redirects=kwargs.get("follow_redirects", False),
+            trust_env=False)
+
+    monkeypatch.setattr(spot_reference.httpx, "AsyncClient", factory)
+    reference = SpotReference()
+    reference._http()
+    run(reference.aclose())
+    assert captured["limits"].max_connections == 32

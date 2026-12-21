@@ -309,9 +309,16 @@ def _deep_size(root, seen: _IdSet, budget: list, deadline: float | None = None) 
     while stack and budget[0] > 0:
         obj = stack.pop()
         pops += 1
-        if deadline is not None and pops % 4096 == 0 and time.monotonic() > deadline:
-            budget[0] = 0
-            break
+        if pops % 4096 == 0:
+            # Relinquish the GIL on the deadline-check cadence: the
+            # walk runs in a worker thread, and an unbroken
+            # multi-million-pop run starves the event loop thread
+            # sharing the interpreter (2026-12-21 loop-stall
+            # investigation). The totals computed are unaffected.
+            time.sleep(0)
+            if deadline is not None and time.monotonic() > deadline:
+                budget[0] = 0
+                break
         oid = id(obj)
         if oid in seen:
             continue
@@ -1037,7 +1044,12 @@ class MemoryReceipt:
         """
         counts: Counter = Counter()
         sizes: Counter = Counter()
-        for obj in gc.get_objects():
+        for index, obj in enumerate(gc.get_objects()):
+            if index and index % 8192 == 0:
+                # GIL relief on a cadence, same reason as _deep_size:
+                # this pass walks every live object in a worker
+                # thread. Counts and sizes are unaffected.
+                time.sleep(0)
             name = type(obj).__name__
             counts[name] += 1
             try:

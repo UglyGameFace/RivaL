@@ -5,7 +5,9 @@ health), the watcher evaluates on events with REST fallback after
 and a REST shadow evaluation writes one parity row per variant."""
 import asyncio
 import json
+import threading
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 
@@ -167,6 +169,104 @@ def test_trigger_feed_text_handlers_bump_versions_and_health():
     assert health["clob"][0] is True and health["spot"][0] is True
     feed._on_clob_text("not json")  # garbage never reaches the state
     assert feed.versions() == (1, 1)
+
+
+def _feed_state(feed):
+    """Everything the watcher can observe from a feed, minus the
+    monotonic receive stamps (which legitimately differ run to run)."""
+    books = {}
+    for token in (UP, DOWN):
+        snap = feed.clob_state.snapshot(token)
+        books[token] = {
+            "best_ask": snap["best_ask"], "best_bid": snap["best_bid"],
+            "ask_depth": snap["ask_depth"], "bid_depth": snap["bid_depth"],
+            "last_book_ts_ms": snap["last_book_ts_ms"],
+            "book_events": snap["book_events"],
+            "bids": dict(feed.clob_state.books[token]["bids"]),
+            "asks": dict(feed.clob_state.books[token]["asks"]),
+            "best_bid_ask": feed.clob_state.books[token]["best_bid_ask"],
+        }
+    return {"books": books, "events": feed.clob_state.events,
+            "versions": feed.versions(),
+            "clob_connected": feed._clob_health.connected,
+            "spot_connected": feed._spot_health.connected}
+
+
+def test_clob_wire_parse_matches_inline_parse():
+    """Step 1 equivalence: parsing on the feed's worker thread and
+    applying on the loop lands in exactly the state the inline path
+    produces for the same wire texts, in the same order."""
+    texts = [
+        json.dumps(_book_msg(UP)),
+        json.dumps(_book_msg(DOWN)),
+        json.dumps({
+            "event_type": "price_change",
+            "timestamp": str((WS + 140) * 1000),
+            "price_changes": [
+                {"asset_id": UP, "price": "0.40", "size": "25",
+                 "side": "BUY"},
+                {"asset_id": UP, "price": "0.33", "size": "0",
+                 "side": "BUY"},
+            ]}),
+        "not json",
+        json.dumps({"event_type": "last_trade_price", "asset_id": UP,
+                    "price": "0.35", "timestamp": str((WS + 141) * 1000)}),
+        json.dumps([_book_msg(UP, ask="0.50", bid="0.49")]),
+        json.dumps({"event_type": "best_bid_ask", "asset_id": DOWN,
+                    "best_bid": "0.20", "best_ask": "0.21",
+                    "timestamp": str((WS + 142) * 1000)}),
+    ]
+    inline = TriggerFeed([UP, DOWN], "BTC-USD")
+    wired = TriggerFeed([UP, DOWN], "BTC-USD")
+
+    async def drive():
+        for text in texts:
+            await wired._on_clob_wire(text)
+
+    try:
+        for text in texts:
+            inline._on_clob_text(text)
+        asyncio.run(drive())
+    finally:
+        inline._parse_executor.shutdown(wait=True)
+        wired._parse_executor.shutdown(wait=True)
+    assert _feed_state(wired) == _feed_state(inline)
+    # Order held end to end: the final book snapshot replaced the
+    # levels the earlier price_change had written.
+    assert inline.clob_state.books[UP]["bids"] == {0.49: 10.0}
+    assert inline.versions() == (5, 0)
+    assert inline.clob_state.events == 6
+
+
+def test_clob_wire_parse_runs_off_the_calling_thread(monkeypatch):
+    """The point of the wire path: json.loads burns a worker thread,
+    not the event loop thread the handler was called on."""
+    from parlay_bot.perpetuals import polymarket_trigger_ws as ws_module
+
+    seen: list[int] = []
+    real_loads = json.loads
+
+    def recording_loads(text, *args, **kwargs):
+        seen.append(threading.get_ident())
+        return real_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr(
+        ws_module, "json",
+        SimpleNamespace(loads=recording_loads, dumps=json.dumps))
+    feed = TriggerFeed([UP, DOWN], "BTC-USD")
+    calling_thread = threading.get_ident()
+    feed._on_clob_text(json.dumps(_book_msg(UP)))
+    assert seen == [calling_thread]  # the direct path still parses inline
+
+    async def drive():
+        await feed._on_clob_wire(json.dumps(_book_msg(DOWN)))
+
+    try:
+        asyncio.run(drive())
+    finally:
+        feed._parse_executor.shutdown(wait=True)
+    assert len(seen) == 2 and seen[1] != calling_thread
+    assert feed.versions() == (2, 0)
 
 
 class _Clock:

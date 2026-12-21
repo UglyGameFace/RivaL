@@ -11,6 +11,31 @@ class _Snap:
         self.detail = "cgroup_mb=1"
 
 
+def test_deep_size_yields_the_gil_without_changing_totals(monkeypatch):
+    """Step 1 of the loop-stall fix: the holders walk runs in a
+    worker thread and now relinquishes the GIL on its
+    deadline-check cadence, so a multi-million-pop run no longer
+    starves the event loop thread sharing the interpreter. The byte
+    total it computes is unchanged."""
+    import time as real_time
+    from types import SimpleNamespace
+
+    from parlay_bot.discord_app.memory_receipt import _deep_size
+
+    graph = [{"k": i, "v": [i, i + 1]} for i in range(3000)]
+    baseline = _deep_size(graph, set(), [10_000_000])
+    assert baseline > 0
+
+    yields = []
+    fake_time = SimpleNamespace(
+        monotonic=real_time.monotonic,
+        sleep=lambda seconds: yields.append(seconds))
+    monkeypatch.setattr(memory_receipt, "time", fake_time)
+    total = _deep_size(graph, set(), [10_000_000])
+    assert total == baseline
+    assert yields and all(seconds == 0 for seconds in yields)
+
+
 def test_growth_is_reported_with_the_types_that_grew(monkeypatch, caplog):
     readings = iter([100 * 2**20, 120 * 2**20])
     monkeypatch.setattr(memory_receipt.host_memory, "snapshot", lambda: _Snap(next(readings)))

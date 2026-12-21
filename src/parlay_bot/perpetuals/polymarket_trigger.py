@@ -61,6 +61,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import os
 import threading
 import time
@@ -72,6 +73,8 @@ from parlay_bot.perpetuals.polymarket_learning import (
     polymarket_fee,
     polymarket_scheduled_fee_rate,
 )
+
+_LOG = logging.getLogger(__name__)
 
 MODEL = "polymarket-desk-trigger-v1"
 ASSET = "BTC"
@@ -101,6 +104,32 @@ TRIGGER_MAX_MID = 0.90
 TRIGGER_MAX_BOOK_AGE_S = 10.0
 TRIGGER_MIN_ASK_DEPTH = 100.0
 MAX_CONSECUTIVE_POLL_FAILURES = 3
+# Candle staleness bar for the trigger's spot read (2026-12-21,
+# owner order after the 2026-12-19 halt): the candle series runs
+# on a 60s cadence and a live endpoint serves the currently
+# forming candle, so a healthy newest candle starts <60s before
+# the fetch. The bar is 60s + 30s of endpoint/request lag: past
+# it, at least one full candle is missing from a feed the trigger
+# polls every ~3s — the data is not live, however healthy the HTTP
+# status looks. On 2026-12-19 Coinbase answered 200 for ~35 min
+# with candles frozen at the outage start; the frozen tail's age
+# was ~102 min when the API "recovered", so this bar rejects that
+# shape from the first guarded poll.
+SPOT_CANDLE_MAX_AGE_S = 90.0
+
+
+class StaleSpotData(RuntimeError):
+    """The trigger's Coinbase candle read is not live data: the
+    newest candle is older than SPOT_CANDLE_MAX_AGE_S, or the
+    window-start candle is absent (its open is the displacement
+    reference — never substituted). Raised instead of computing a
+    displacement from frozen data; the poll loops count it as a
+    poll failure, exactly like a failed fetch. Carries the
+    observed newest-candle age in seconds when there is one."""
+
+    def __init__(self, message, *, age_s=None):
+        super().__init__(message)
+        self.age_s = age_s
 
 REST_SHADOW_ENV = "RIVAL_POLY_TRIGGER_REST_SHADOW"
 
@@ -259,20 +288,36 @@ def final_skeptic_check(poll, recheck_mid):
     return None
 
 
-def spot_displacement(candles, window_start):
+def spot_displacement(candles, window_start, *, now_epoch):
     """(reference, spot_now, displacement, direction) from Coinbase 1m
-    candles, the Desk's construction exactly: the reference is the open
-    of the window-start candle (falling back to the earliest candle's
-    open), spot_now is the close of the latest candle. Candle rows are
-    [time, low, high, open, close, volume]."""
+    candles, the Desk's construction: the reference is the open of
+    the window-start candle, spot_now is the close of the latest
+    candle. Candle rows are [time, low, high, open, close, volume].
+
+    Staleness guard (2026-12-21): the read fails closed with
+    StaleSpotData when the newest candle is older than
+    SPOT_CANDLE_MAX_AGE_S at ``now_epoch``, or when the
+    window-start candle is absent. The Desk's earliest-candle
+    substitution is gone: a missing window-start candle means the
+    reference would be some other minute's open, and frozen data
+    served as live is how the 2026-12-19 halt passed 35 minutes of
+    dead candles as a live feed."""
     if not candles:
         raise RuntimeError("Coinbase returned no candles")
     by_time = {int(c[0]): c for c in candles}
+    newest_start = max(by_time)
+    age_s = float(now_epoch - newest_start)
+    if age_s > SPOT_CANDLE_MAX_AGE_S:
+        raise StaleSpotData(
+            f"Coinbase candle data stale: newest candle {age_s:.0f}s "
+            f"old (> {SPOT_CANDLE_MAX_AGE_S:.0f}s)", age_s=age_s)
     ref_candle = by_time.get(window_start)
     if ref_candle is None:
-        ref_candle = by_time[min(by_time)]
+        raise StaleSpotData(
+            f"Coinbase returned no window-start candle for "
+            f"{window_start}", age_s=age_s)
     reference = float(ref_candle[3])          # open of window-start candle
-    latest = by_time[max(by_time)]
+    latest = by_time[newest_start]
     spot_now = float(latest[4])               # close of latest candle
     displacement = (spot_now - reference) / reference
     direction = "Up" if displacement >= 0 else "Down"
@@ -572,12 +617,199 @@ class PolymarketTriggerChallenger:
         }
 
 
+SPOT_PARITY_RETENTION_DAYS = 30
+
+
+def _spot_parity_sample_fields(prefix, sample):
+    """Flatten one parity sample into its column values: the two
+    sources' displacements, their difference in basis points, the
+    direction agreement under the trigger's sign convention
+    (displacement >= 0 is Up), and the shadow source's age."""
+    if sample is None:
+        return {f"{prefix}_cb_disp": None, f"{prefix}_sh_disp": None,
+                f"{prefix}_diff_bp": None, f"{prefix}_dir_agree": None,
+                f"{prefix}_sh_age_s": None}
+    cb_disp = float(sample["cb_disp"])
+    sh_disp = float(sample["sh_disp"])
+    return {
+        f"{prefix}_cb_disp": cb_disp,
+        f"{prefix}_sh_disp": sh_disp,
+        f"{prefix}_diff_bp": (sh_disp - cb_disp) * 10000.0,
+        f"{prefix}_dir_agree": int((sh_disp >= 0) == (cb_disp >= 0)),
+        f"{prefix}_sh_age_s": float(sample["sh_age_s"]),
+    }
+
+
+class TriggerSpotParityRecorder:
+    """One row per (window, scope): the live Coinbase trigger read
+    beside the shadow second source's read (the non-Coinbase USD
+    composite — Bitstamp/Gemini/Bitfinex via SpotReference) at the
+    base variant's decision points: the first poll at/after the
+    base earliest-fire time, the base trigger moment, and the
+    window's last poll. The shadow decides nothing; this table is
+    the measured record a later fallback verdict reads.
+
+    Retention: rows are pruned to SPOT_PARITY_RETENTION_DAYS on
+    initialize and at most hourly on record — the measurement
+    needs >=14 days, the table stays bounded (~1,600 windows/day
+    across all scopes, so ~49k rows at the retention horizon)."""
+
+    def __init__(self, store):
+        self.store = store
+        self._lock = threading.RLock()
+        self._initialized = False
+        self._last_prune_mono = 0.0
+
+    def initialize(self):
+        if self._initialized:
+            return
+        with self._lock:
+            if self._initialized:
+                return
+            auto_id = self.store.database.auto_increment_primary_key
+            with self.store.connect() as conn:
+                conn.executescript(f"""
+                    CREATE TABLE IF NOT EXISTS
+                        rival_poly_trigger_spot_parity (
+                        id {auto_id},
+                        slug TEXT NOT NULL UNIQUE,
+                        asset TEXT NOT NULL, horizon INTEGER NOT NULL,
+                        window_start INTEGER NOT NULL,
+                        recorded_at TEXT NOT NULL,
+                        feed TEXT NOT NULL,
+                        base_outcome TEXT NOT NULL, base_fire_at TEXT,
+                        samples INTEGER NOT NULL,
+                        floor_hits INTEGER NOT NULL,
+                        first_hit_elapsed_s DOUBLE PRECISION,
+                        early_cb_disp DOUBLE PRECISION,
+                        early_sh_disp DOUBLE PRECISION,
+                        early_diff_bp DOUBLE PRECISION,
+                        early_dir_agree INTEGER,
+                        early_sh_age_s DOUBLE PRECISION,
+                        fire_cb_disp DOUBLE PRECISION,
+                        fire_sh_disp DOUBLE PRECISION,
+                        fire_diff_bp DOUBLE PRECISION,
+                        fire_dir_agree INTEGER,
+                        fire_sh_age_s DOUBLE PRECISION,
+                        end_cb_disp DOUBLE PRECISION,
+                        end_sh_disp DOUBLE PRECISION,
+                        end_diff_bp DOUBLE PRECISION,
+                        end_dir_agree INTEGER,
+                        end_sh_age_s DOUBLE PRECISION,
+                        detail_json TEXT NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS
+                        idx_poly_trigger_spot_parity_window
+                        ON rival_poly_trigger_spot_parity(window_start);
+                """)
+                self._prune(conn, time.time())
+            self._last_prune_mono = time.monotonic()
+            self._initialized = True
+
+    def _prune(self, conn, now_epoch):
+        cutoff = int(now_epoch) - SPOT_PARITY_RETENTION_DAYS * 86400
+        conn.execute(
+            "DELETE FROM rival_poly_trigger_spot_parity "
+            "WHERE window_start < ?", (cutoff,))
+
+    def record(self, *, slug, asset, horizon, window_start, recorded_at,
+               feed, base_outcome, base_fire_at, samples, floor_hits,
+               first_hit_elapsed_s, early, fire, fire_sample_seen,
+               end) -> bool:
+        """Insert the window's row; False when the slug already has
+        one. ``fire`` is the shadow sample at the base trigger
+        moment — None with ``fire_sample_seen`` set means the base
+        triggered while the shadow source abstained."""
+        self.initialize()
+        fields = {}
+        for prefix, sample in (("early", early), ("fire", fire),
+                               ("end", end)):
+            fields.update(_spot_parity_sample_fields(prefix, sample))
+        detail = canonical({
+            "early": early, "fire": fire, "end": end,
+            "fire_sample_seen": bool(fire_sample_seen),
+            "base_floor": BASE_VARIANT.min_displacement,
+        })
+        with self._lock, self.store.connect() as conn:
+            if time.monotonic() - self._last_prune_mono > 3600:
+                self._prune(conn, recorded_at.timestamp())
+                self._last_prune_mono = time.monotonic()
+            cur = conn.execute(
+                """INSERT INTO rival_poly_trigger_spot_parity
+                   (slug,asset,horizon,window_start,recorded_at,feed,
+                    base_outcome,base_fire_at,samples,floor_hits,
+                    first_hit_elapsed_s,
+                    early_cb_disp,early_sh_disp,early_diff_bp,
+                    early_dir_agree,early_sh_age_s,
+                    fire_cb_disp,fire_sh_disp,fire_diff_bp,
+                    fire_dir_agree,fire_sh_age_s,
+                    end_cb_disp,end_sh_disp,end_diff_bp,
+                    end_dir_agree,end_sh_age_s,detail_json)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
+                           ?,?,?,?,?,?)
+                   ON CONFLICT(slug) DO NOTHING""",
+                (slug, asset, horizon, window_start,
+                 recorded_at.isoformat(), feed, base_outcome,
+                 base_fire_at.isoformat() if base_fire_at else None,
+                 int(samples), int(floor_hits), first_hit_elapsed_s,
+                 fields["early_cb_disp"], fields["early_sh_disp"],
+                 fields["early_diff_bp"], fields["early_dir_agree"],
+                 fields["early_sh_age_s"],
+                 fields["fire_cb_disp"], fields["fire_sh_disp"],
+                 fields["fire_diff_bp"], fields["fire_dir_agree"],
+                 fields["fire_sh_age_s"],
+                 fields["end_cb_disp"], fields["end_sh_disp"],
+                 fields["end_diff_bp"], fields["end_dir_agree"],
+                 fields["end_sh_age_s"], detail),
+            )
+        return cur.rowcount > 0
+
+    def summary(self) -> dict:
+        """The accrual read for a later fallback verdict: how many
+        windows carry a shadow sample at all, and at the base
+        trigger moments, how far the shadow displacement sat from
+        Coinbase's and whether the directions agreed."""
+        self.initialize()
+        with self.store.connect() as conn:
+            rows = conn.execute(
+                "SELECT samples, floor_hits, base_outcome, "
+                "fire_diff_bp, fire_dir_agree "
+                "FROM rival_poly_trigger_spot_parity").fetchall()
+        windows = len(rows)
+        with_shadow = sum(1 for row in rows if row["samples"] > 0)
+        fire_diffs = sorted(
+            abs(float(row["fire_diff_bp"])) for row in rows
+            if row["fire_diff_bp"] is not None)
+        fire_agree = [int(row["fire_dir_agree"]) for row in rows
+                      if row["fire_dir_agree"] is not None]
+
+        def _p95(values):
+            if not values:
+                return None
+            return values[min(len(values) - 1,
+                              int(0.95 * len(values)))]
+
+        return {
+            "windows": windows,
+            "windows_with_shadow": with_shadow,
+            "shadow_availability": (with_shadow / windows
+                                    if windows else None),
+            "fire_points_compared": len(fire_diffs),
+            "fire_abs_diff_bp_mean": (
+                sum(fire_diffs) / len(fire_diffs) if fire_diffs else None),
+            "fire_abs_diff_bp_p95": _p95(fire_diffs),
+            "fire_direction_agreement": (
+                sum(fire_agree) / len(fire_agree) if fire_agree else None),
+        }
+
+
 async def watch_window(challenger, *, slug, condition_id, resolution_source,
                        window_start, up_token_id, down_token_id,
                        fetch_spot, fetch_book, fetch_recheck,
                        variants=VARIANTS, window_seconds=WINDOW_SECONDS,
                        asset=ASSET, fire_observer=None, feed_factory=None,
-                       parity_recorder=None,
+                       parity_recorder=None, spot_shadow=None,
+                       spot_parity_recorder=None,
                        now_fn=time.time, sleep_fn=asyncio.sleep,
                        mono_fn=time.monotonic,
                        log=lambda message: None):
@@ -612,10 +844,21 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
     row per variant at window end when ``parity_recorder`` is given —
     but only when the opt-in ``RIVAL_POLY_TRIGGER_REST_SHADOW`` flag
     is on; it is gated OFF by default (see ``rest_shadow_enabled``).
+
+    Spot-source parity (2026-12-21): with ``spot_shadow`` given (an
+    async callable returning the second spot source's own
+    (reference, spot, source-age) legs for this window, or None when
+    that source abstains), every evaluation samples it alongside the
+    live Coinbase read, and at window end one row per window is
+    written to ``spot_parity_recorder`` comparing the two sources at
+    the base variant's decision points. The shadow decides nothing
+    and changes no live behaviour; a failing shadow is a missing
+    sample, never a failed window.
     Returns a summary dict with a per-variant outcome map."""
     from parlay_bot.perpetuals.polymarket_trigger_ws import (
         DOWN_THRESHOLD_S,
         FeedNotReady,
+        StaleSpot,
         build_poll_from_feed,
     )
 
@@ -649,6 +892,31 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
     feed_label = "rest-poll"
     feed_stats = {}
 
+    # Spot-source parity tracking (measurement only): the shadow
+    # source's pair sampled at every evaluation, kept at the base
+    # variant's decision points — first eligible poll, the trigger
+    # moment, and the window's last poll — plus whether the shadow
+    # displacement ever crossed the base floor on its own.
+    shadow_track = {"samples": 0, "early": None, "fire": None,
+                    "fire_seen": False, "last": None, "floor_hits": 0,
+                    "first_hit_elapsed_s": None}
+    stale_spot_rejections = 0
+    stale_spot_warned = False
+
+    def note_feed_not_ready(exc):
+        """Account for one WS poll that produced no evaluation. A
+        StaleSpot rejection is the spot guard working: count it for
+        the window stats and surface the first one per window at
+        WARNING (it reaches the problem log) with its age."""
+        nonlocal stale_spot_rejections, stale_spot_warned
+        if isinstance(exc, StaleSpot):
+            stale_spot_rejections += 1
+            if not stale_spot_warned:
+                stale_spot_warned = True
+                _LOG.warning(
+                    "RivaL trigger spot guard paused WS evaluations: "
+                    "spot ticker %.1fs old", exc.age_s)
+
     last_poll_log_class = None
 
     async def evaluate_poll(poll, now, label):
@@ -670,6 +938,41 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
         if mid is not None and (tally["min_travelled_mid"] is None
                                 or mid < tally["min_travelled_mid"]):
             tally["min_travelled_mid"] = mid
+        # Spot-source parity sample: the shadow source's own two
+        # legs beside this poll's Coinbase legs. Pure measurement —
+        # any failure here is a missing sample, never a failed poll.
+        shadow_sample = None
+        if spot_shadow is not None and spot_parity_recorder is not None:
+            try:
+                shadow_value = await spot_shadow()
+            except Exception:  # noqa: BLE001 - shadow never breaks a poll
+                shadow_value = None
+            if shadow_value is not None:
+                sh_reference, sh_spot, sh_age_s = shadow_value
+                if sh_reference:
+                    shadow_sample = {
+                        "elapsed_s": poll["elapsed_s"],
+                        "cb_reference": poll["reference"],
+                        "cb_spot": poll["spot_now"],
+                        "cb_disp": displacement,
+                        "sh_reference": float(sh_reference),
+                        "sh_spot": float(sh_spot),
+                        "sh_disp": (float(sh_spot) - float(sh_reference))
+                                   / float(sh_reference),
+                        "sh_age_s": float(sh_age_s),
+                    }
+                    shadow_track["samples"] += 1
+                    shadow_track["last"] = shadow_sample
+                    if shadow_track["early"] is None \
+                            and poll["elapsed_s"] \
+                            >= BASE_VARIANT.min_elapsed_s:
+                        shadow_track["early"] = shadow_sample
+                    if abs(shadow_sample["sh_disp"]) \
+                            >= BASE_VARIANT.min_displacement:
+                        shadow_track["floor_hits"] += 1
+                        if shadow_track["first_hit_elapsed_s"] is None:
+                            shadow_track["first_hit_elapsed_s"] = \
+                                poll["elapsed_s"]
         _base_ok, base_reason = evaluate_trigger(poll, BASE_VARIANT)
         # The classification is the reason's head — the tail carries
         # the live numbers (elapsed, displacement, mid) that change
@@ -689,6 +992,13 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
             ok, _reason = evaluate_trigger(poll, variant)
             if not ok:
                 continue
+            if model == MODEL and not shadow_track["fire_seen"]:
+                # The base variant's trigger moment: keep this
+                # poll's shadow sample (None when the shadow source
+                # abstained at the moment that mattered — that is
+                # itself part of the measurement).
+                shadow_track["fire_seen"] = True
+                shadow_track["fire"] = shadow_sample
             state["hits"] += 1
             if recheck_mid is ...:
                 try:
@@ -771,7 +1081,7 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
         window error after MAX_CONSECUTIVE_POLL_FAILURES failures)."""
         candles = await fetch_spot()
         reference, spot_now, displacement, direction = \
-            spot_displacement(candles, window_start)
+            spot_displacement(candles, window_start, now_epoch=now)
         token_id = up_token_id if direction == "Up" else down_token_id
         book, mid = await fetch_book(token_id)
         snap = book_snapshot(book, mid, now_epoch=now)
@@ -804,6 +1114,13 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                 consec_failures = 0
             except Exception as exc:  # noqa: BLE001 - Desk counts failures
                 consec_failures += 1
+                if isinstance(exc, StaleSpotData) and consec_failures == 1:
+                    # First rejection of a streak reaches the problem
+                    # log at WARNING with the observed data age; the
+                    # streak's later rejections are the same fact.
+                    _LOG.warning(
+                        "RivaL trigger spot guard rejected Coinbase "
+                        "candle data: %s", exc)
                 log(f"poll FAILED ({exc}); consecutive failures: "
                     f"{consec_failures}")
                 if consec_failures >= MAX_CONSECUTIVE_POLL_FAILURES:
@@ -913,7 +1230,8 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                     feed, up_token_id=up_token_id,
                     down_token_id=down_token_id, reference=reference,
                     now_epoch=flush_now, now_mono=mono_fn())
-            except FeedNotReady:
+            except FeedNotReady as exc:
+                note_feed_not_ready(exc)
                 return
             poll["elapsed_s"] = flush_now - window_start
             poll["remaining_s"] = window_end - flush_now
@@ -950,6 +1268,20 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                     fallback_reason = ("streams connected but no spot "
                                        "ticker after 15s")
                     break
+                tick_age = feed.spot_state.tick_age_s(now_mono)
+                if reference is not None and tick_age is not None \
+                        and tick_age > DOWN_THRESHOLD_S:
+                    # The ticker froze while heartbeats kept the
+                    # stream "up": the guarded REST path is the
+                    # honest ruler for the rest of this window.
+                    fallback_reason = (f"spot ticker stale "
+                                       f"{tick_age:.0f}s with "
+                                       f"streams up")
+                    _LOG.warning(
+                        "RivaL trigger spot guard fell back to REST: "
+                        "spot ticker %.1fs old with streams up",
+                        tick_age)
+                    break
                 await feed.wait_for_change(min(
                     1.0, max(0.05, window_end - now_fn())))
                 now = int(now_fn())
@@ -962,10 +1294,15 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                     try:
                         candles = await fetch_spot()
                         reference = spot_displacement(
-                            candles, window_start)[0]
+                            candles, window_start, now_epoch=now)[0]
                         consec_failures = 0
                     except Exception as exc:  # noqa: BLE001 - Desk counts
                         consec_failures += 1
+                        if isinstance(exc, StaleSpotData) \
+                                and consec_failures == 1:
+                            _LOG.warning(
+                                "RivaL trigger spot guard rejected "
+                                "Coinbase candle data: %s", exc)
                         log(f"reference fetch FAILED ({exc}); "
                             f"consecutive failures: {consec_failures}")
                         if consec_failures >= MAX_CONSECUTIVE_POLL_FAILURES:
@@ -1020,7 +1357,8 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                         feed, up_token_id=up_token_id,
                         down_token_id=down_token_id, reference=reference,
                         now_epoch=now, now_mono=now_mono)
-                except FeedNotReady:
+                except FeedNotReady as exc:
+                    note_feed_not_ready(exc)
                     continue
                 poll["elapsed_s"] = now - window_start
                 poll["remaining_s"] = window_end - now
@@ -1038,6 +1376,7 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                 "evals_with_new_data": evals_with_new_data,
                 "clob_events": feed.clob_state.events,
                 "spot_ticks": feed.spot_state.ticks,
+                "spot_stale_rejections": stale_spot_rejections,
                 "fallback_reason": fallback_reason,
             }
             await feed.stop()
@@ -1131,6 +1470,27 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
             except Exception:  # noqa: BLE001 - parity never breaks a window
                 log(f"parity record failed [{model}] — window record "
                     "unaffected")
+    if spot_parity_recorder is not None and spot_shadow is not None:
+        base_entry = variant_outcomes.get(MODEL) or {}
+        try:
+            await asyncio.to_thread(
+                spot_parity_recorder.record,
+                slug=slug, asset=asset, horizon=window_seconds // 60,
+                window_start=window_start,
+                recorded_at=datetime.fromtimestamp(int(now_fn()), UTC),
+                feed=feed_label,
+                base_outcome=base_entry.get("outcome") or "unknown",
+                base_fire_at=fire_times.get(MODEL),
+                samples=shadow_track["samples"],
+                floor_hits=shadow_track["floor_hits"],
+                first_hit_elapsed_s=shadow_track["first_hit_elapsed_s"],
+                early=shadow_track["early"],
+                fire=shadow_track["fire"] if shadow_track["fire_seen"]
+                     else None,
+                fire_sample_seen=shadow_track["fire_seen"],
+                end=shadow_track["last"])
+        except Exception:  # noqa: BLE001 - measurement never breaks a window
+            log("spot parity record failed — window record unaffected")
     if any_fired:
         outcome = "fired"
     elif all(entry["outcome"] == "already_fired"

@@ -302,6 +302,12 @@ class _FakeFeed:
 
     async def wait_for_change(self, timeout_s):
         self._clock.t += timeout_s
+        # A live stream keeps ticking as time passes: re-stamp the
+        # last tick's receive time (the price itself does not move)
+        # so the fake is a live-but-quiet feed, not the frozen-feed
+        # shape the staleness guard exists to reject.
+        if self.spot_state.price is not None:
+            self.spot_state.last_tick_mono = self._clock.t
         return True
 
     async def stop(self):
@@ -324,16 +330,20 @@ def _challenger(tmp_path, name="ws.sqlite"):
     return store, challenger
 
 
-def _candles(displacement):
+def _candles(displacement, now):
+    # A live endpoint's answer: one candle per minute from the
+    # window start through the current minute (the staleness guard
+    # rejects a series whose newest candle is minutes old).
     close = 100.0 * (1 + displacement)
-    return [[WS, 99.0, 101.0, 100.0, close, 5.0],
-            [WS + 60, 99.0, 101.0, 100.0, close, 5.0]]
+    end_minute = int(now) // 60 * 60
+    return [[t, 99.0, 101.0, 100.0, close, 5.0]
+            for t in range(WS, end_minute + 1, 60)]
 
 
 def _run_ws_watch(challenger, clock, feed, *, displacement=0.001,
                   parity=None):
     async def fetch_spot():
-        return _candles(displacement)
+        return _candles(displacement, clock.t)
 
     async def fetch_book(token_id):
         return ({"timestamp": str(int(clock.t * 1000)),
@@ -354,16 +364,16 @@ def _run_ws_watch(challenger, clock, feed, *, displacement=0.001,
         parity_recorder=parity,
         fetch_spot=fetch_spot, fetch_book=fetch_book,
         fetch_recheck=fetch_recheck, now_fn=clock.now,
-        sleep_fn=clock.sleep)
+        sleep_fn=clock.sleep, mono_fn=clock.now)
 
 
 def _live_feed(clock, *, displacement=0.001):
     feed = _FakeFeed(clock)
     feed.spot_state.handle_message(
         {"type": "ticker", "product_id": "BTC-USD",
-         "price": str(100.0 * (1 + displacement))}, recv_mono=1.0)
-    feed.clob_state.handle_message(_book_msg(UP), recv_mono=1.0)
-    feed.clob_state.handle_message(_book_msg(DOWN), recv_mono=1.0)
+         "price": str(100.0 * (1 + displacement))}, recv_mono=clock.t)
+    feed.clob_state.handle_message(_book_msg(UP), recv_mono=clock.t)
+    feed.clob_state.handle_message(_book_msg(DOWN), recv_mono=clock.t)
     return feed
 
 
@@ -467,7 +477,7 @@ def test_watch_window_feed_start_failure_uses_rest(tmp_path):
     clock = _Clock(WS + 130)
 
     async def fetch_spot():
-        return _candles(0.001)
+        return _candles(0.001, clock.t)
 
     async def fetch_book(token_id):
         return ({"timestamp": str(int(clock.t * 1000)),
@@ -541,7 +551,7 @@ class _FastFeed(_FakeFeed):
 
 def _run_coalesced_watch(challenger, clock, feed, *, logs=None):
     async def fetch_spot():
-        return _candles(0.0)
+        return _candles(0.0, clock.t)
 
     async def fetch_book(token_id):
         return ({"timestamp": str(int(clock.t * 1000)),

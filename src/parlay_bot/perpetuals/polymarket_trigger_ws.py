@@ -39,12 +39,33 @@ CLOB_WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 COINBASE_WS_URL = "wss://ws-feed.exchange.coinbase.com"
 DOWN_THRESHOLD_S = 15.0     # stream down longer than this -> fallback
 HOUSEKEEPING_TICK_S = 1.0   # backstop evaluation cadence in WS mode
+# Spot staleness bar for the WS path (2026-12-21): the rule already
+# refuses to fire on a Polymarket book older than
+# TRIGGER_MAX_BOOK_AGE_S (10s); the spot leg gets the same bar. A
+# ticker older than this is not live data even when the stream is
+# up — on 2026-12-19 Coinbase kept heartbeats (and HTTP 200s)
+# flowing while its data froze, and nothing on this path ever
+# expired the last tick.
+SPOT_MAX_TICK_AGE_S = 10.0
 
 
 class FeedNotReady(Exception):
     """Stream state cannot yet produce a poll (no ticker yet, or no
     book event yet for the travelled token). Not a data failure while
     the streams themselves are up."""
+
+
+class StaleSpot(FeedNotReady):
+    """The newest spot ticker is older than SPOT_MAX_TICK_AGE_S:
+    the price is not live even though the stream (heartbeats
+    included) is up. Carries the observed tick age in seconds so
+    the watcher can log the rejection with its evidence."""
+
+    def __init__(self, age_s):
+        super().__init__(
+            f"spot ticker stale: {age_s:.1f}s old "
+            f"(> {SPOT_MAX_TICK_AGE_S:.0f}s)")
+        self.age_s = age_s
 
 
 class ClobBookState:
@@ -166,6 +187,7 @@ class SpotState:
         self.price = None
         self.server_time = None
         self.last_recv_mono = None
+        self.last_tick_mono = None
         self.ticks = 0
         self.events = 0
 
@@ -179,7 +201,19 @@ class SpotState:
                 and msg.get("price"):
             self.price = float(msg["price"])
             self.server_time = msg.get("time")
+            # Only a real ticker stamps the tick clock: heartbeats
+            # keep the stream's liveness but must never make a
+            # frozen price look fresh (2026-12-19).
+            self.last_tick_mono = recv_mono
             self.ticks += 1
+
+    def tick_age_s(self, now_mono):
+        """Seconds since the last actual ticker for this product,
+        or None when no ticker has ever arrived. Heartbeats do not
+        count — they carry no price."""
+        if self.last_tick_mono is None:
+            return None
+        return now_mono - self.last_tick_mono
 
 
 class _StreamHealth:
@@ -388,6 +422,11 @@ def build_poll_from_feed(feed, *, up_token_id, down_token_id, reference,
     spot = feed.spot_state.price
     if spot is None:
         raise FeedNotReady("no spot ticker received yet")
+    tick_age = feed.spot_state.tick_age_s(now_mono)
+    if tick_age is not None and tick_age > SPOT_MAX_TICK_AGE_S:
+        # Fail closed: a frozen ticker with live heartbeats is
+        # indistinguishable from a live price without this check.
+        raise StaleSpot(tick_age)
     displacement = (spot - reference) / reference
     direction = "Up" if displacement >= 0 else "Down"
     token_id = up_token_id if direction == "Up" else down_token_id

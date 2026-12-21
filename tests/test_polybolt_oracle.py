@@ -413,3 +413,89 @@ def test_reference_diagnostic_tick_count_span_and_volatility_bars():
         now, [112 - n * 10 for n in range(12)], step_price=0)
     assert _live_feed(now, flat).reference_diagnostic(market, now=now) == \
         (None, "volatility_invalid")
+
+
+def test_provider_error_marks_subscription_lost_for_the_worker():
+    now = datetime(2026, 12, 21, 17, 50, 20, tzinfo=UTC)
+    feed = stream()
+    feed.accept({"op": "authed"}, received_at=now)
+    feed.accept({"op": "subscribed", "channel": CHANNEL}, received_at=now)
+    assert feed.subscription_lost is False
+    feed.accept(
+        {"op": "error", "code": "unsupported-provider-message"},
+        received_at=now)
+    # The venue has ended the subscription on an otherwise open socket:
+    # the worker must treat that as a lost subscription to recover from,
+    # not sit on the connection waiting for frames that will not come.
+    assert feed.status(now=now)["connected"] is False
+    assert feed.subscription_lost is True
+
+
+@pytest.mark.asyncio
+async def test_worker_reconnects_after_provider_error_clears_subscription(
+        monkeypatch):
+    import asyncio as _asyncio
+    import json as _json
+
+    from parlay_bot.perpetuals import polybolt_twap
+
+    class Socket:
+        def __init__(self, frames):
+            self._frames = list(frames)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def send(self, _):
+            return None
+
+        async def recv(self):
+            return _json.dumps({"op": "authed", "rid": "rival-auth"})
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self._frames:
+                return _json.dumps(self._frames.pop(0))
+            # Open but silent: the venue sends nothing more on a
+            # connection whose subscription it has ended.
+            await _asyncio.sleep(3600)
+            raise StopAsyncIteration
+
+    attempts = []
+
+    def fake_connect(*args, **kwargs):
+        attempts.append(1)
+        now = datetime.now(UTC)
+        if len(attempts) == 1:
+            return Socket([
+                {"op": "subscribed", "channel": CHANNEL},
+                snapshot(now),
+                {"op": "error", "code": "unsupported-provider-message"},
+            ])
+        return Socket([
+            {"op": "subscribed", "channel": CHANNEL},
+            snapshot(now),
+        ])
+
+    monkeypatch.setattr(polybolt_twap, "connect", fake_connect)
+    feed = stream()
+    worker = _asyncio.create_task(feed.run())
+    try:
+        deadline = _asyncio.get_running_loop().time() + 10
+        while _asyncio.get_running_loop().time() < deadline:
+            if len(attempts) >= 2 and feed.status()["connected"]:
+                break
+            await _asyncio.sleep(0.05)
+        assert len(attempts) >= 2, (
+            "worker never reconnected after the provider error ended "
+            "its subscription")
+        assert feed.status()["connected"] is True
+    finally:
+        worker.cancel()
+        with pytest.raises(_asyncio.CancelledError):
+            await worker

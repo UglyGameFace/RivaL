@@ -222,8 +222,15 @@ async def test_venue_clients_accept_relay_pool() -> None:
     binance = BinanceMarketClient(relay=pool)
     bybit = BybitMarketClient(relay=pool)
     try:
-        assert isinstance(binance._client._transport, GeoRelayTransport)
-        assert isinstance(bybit._client._transport, GeoRelayTransport)
+        # The relay transport rides inside the self-healing transport
+        # (PR: perp venue wedge recovery) — the relay still serves
+        # every request, and a wedged pool is rebuilt as a fresh
+        # GeoRelayTransport instead of failing until a restart.
+        from parlay_bot.http_heal import SelfHealingTransport
+        for venue in (binance, bybit):
+            transport = venue._client._transport
+            assert isinstance(transport, SelfHealingTransport)
+            assert isinstance(transport._inner, GeoRelayTransport)
     finally:
         await binance.aclose()
         await bybit.aclose()

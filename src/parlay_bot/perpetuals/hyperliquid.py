@@ -12,6 +12,7 @@ from typing import Any
 
 import httpx
 
+from parlay_bot.http_heal import healing_transport
 from parlay_bot.perpetuals.fusion import utc
 
 INFO_URL = "https://api.hyperliquid.xyz/info"
@@ -88,7 +89,9 @@ class MarketBatch:
 class HyperliquidMarketClient:
     def __init__(self, client: httpx.AsyncClient | None = None) -> None:
         self._owned = client is None
-        self._client = client or httpx.AsyncClient(timeout=15, follow_redirects=False)
+        self._client = client or httpx.AsyncClient(
+            timeout=15, follow_redirects=False,
+            transport=healing_transport("perp Hyperliquid feed"))
 
     async def aclose(self) -> None:
         if self._owned:

@@ -13,6 +13,7 @@ from typing import Any
 
 import httpx
 
+from parlay_bot.http_heal import healing_transport
 from parlay_bot.perpetuals.fusion import utc
 from parlay_bot.perpetuals.hyperliquid import (
     MarketBatch,
@@ -63,7 +64,9 @@ def _timestamp(value: Any) -> datetime:
 class DydxMarketClient:
     def __init__(self, client: httpx.AsyncClient | None = None) -> None:
         self._owned = client is None
-        self._client = client or httpx.AsyncClient(timeout=15, follow_redirects=False)
+        self._client = client or httpx.AsyncClient(
+            timeout=15, follow_redirects=False,
+            transport=healing_transport("perp dYdX feed"))
 
     async def aclose(self) -> None:
         if self._owned:

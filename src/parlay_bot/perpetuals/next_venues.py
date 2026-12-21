@@ -13,6 +13,7 @@ from typing import Any
 
 import httpx
 
+from parlay_bot.http_heal import healing_transport
 from parlay_bot.perpetuals.hyperliquid import (
     MarketBatch,
     MarketCandle,
@@ -101,7 +102,9 @@ def _make_candle(
 class _HttpFeed:
     def __init__(self, client: httpx.AsyncClient | None = None) -> None:
         self._owned = client is None
-        self._client = client or httpx.AsyncClient(timeout=15, follow_redirects=False)
+        self._client = client or httpx.AsyncClient(
+            timeout=15, follow_redirects=False,
+            transport=healing_transport("perp OKX/KuCoin feed"))
 
     async def aclose(self) -> None:
         if self._owned:

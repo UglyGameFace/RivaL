@@ -77,6 +77,64 @@ async def test_drive_pagination_checks_trusted_identity_and_full_completion():
     assert len(await census.list_names(Drive())) == 2
 
 
+def _paging_drive(pages):
+    """Fake Drive serving ``pages``: a list of (rows, next_token) tuples."""
+    class Client:
+        calls = 0
+        async def get(self, url, *, params, headers):
+            rows, token = pages[self.calls]
+            self.calls += 1
+            body = {"files": [{
+                "id": ident, "name": name, "parents": ["trusted"],
+                "trashed": False, "appProperties": {"rival_kind": "manifest"},
+            } for ident, name in rows]}
+            if token is not None:
+                body["nextPageToken"] = token
+            return httpx.Response(200, json=body)
+    class Drive:
+        DRIVE_URL = "https://www.googleapis.com/drive/v3"
+        folders = SimpleNamespace(manifests="trusted")
+        _client = Client()
+        async def _verify_folder_boundary(self):
+            pass
+        async def _headers(self):
+            return {}
+        @staticmethod
+        def _escape_query(s):
+            return s
+    return Drive()
+
+
+def _row(i):
+    return (f"id{i}", f"BTCUSDT-5m-2021-01--{i:016x}.manifest.json")
+
+
+@pytest.mark.asyncio
+async def test_listing_paginates_past_the_old_100_page_bound():
+    # Drive may return far fewer files than the requested pageSize; a
+    # healthy folder needing >100 short pages must list completely.
+    pages = [([_row(i)], f"tok{i}") for i in range(150)]
+    pages.append(([_row(150)], None))
+    assert len(await census.list_names(_paging_drive(pages))) == 151
+
+
+@pytest.mark.asyncio
+async def test_listing_rejects_a_multi_step_token_cycle():
+    # A -> B -> A is a cycle even though no token repeats immediately;
+    # it must fail as invalid pagination, not page on to the bound and
+    # misreport the folder as an incomplete listing.
+    pages = [([_row(0)], "tokA"), ([_row(1)], "tokB"), ([_row(2)], "tokA")]
+    with pytest.raises(census.HistoryImportError, match="invalid warehouse"):
+        await census.list_names(_paging_drive(pages))
+
+
+@pytest.mark.asyncio
+async def test_listing_still_fails_closed_on_endless_fresh_tokens():
+    pages = [([_row(i)], f"tok{i}") for i in range(20)]
+    with pytest.raises(census.HistoryImportError, match="incomplete"):
+        await census.list_names(_paging_drive(pages), max_pages=20)
+
+
 @pytest.mark.asyncio
 async def test_unavailable_drive_cannot_be_reported_as_complete():
     class Client:

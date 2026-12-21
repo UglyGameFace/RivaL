@@ -92,6 +92,7 @@ class PolyBoltTWAP:
         self._sequence: int | None = None
         self._authenticated = False
         self._subscribed = False
+        self._subscription_lost = False
         self._healthy_since: datetime | None = None
         self._last_error = "not connected"
         # Set when Polymarket rejects the credentials. Retrying the same
@@ -112,9 +113,18 @@ class PolyBoltTWAP:
     def configured(self) -> bool:
         return all(isinstance(x, str) and bool(x.strip()) for x in self._creds)
 
+    @property
+    def subscription_lost(self) -> bool:
+        """A provider error frame ended the subscription on this
+        connection. The socket may still be open, but the venue will
+        not send channel frames on it again; only a reconnect (fresh
+        auth + subscribe) recovers the stream."""
+        return self._subscription_lost
+
     def reset(self) -> None:
         self._sequence = None
         self._subscribed = False
+        self._subscription_lost = False
         self._authenticated = False
         self._healthy_since = None
         self._auth_at = None
@@ -171,6 +181,7 @@ class PolyBoltTWAP:
             ) else "provider_error"
             self._last_error = code
             self._subscribed = False
+            self._subscription_lost = True
             if code in ("auth_invalid", "auth_required"):
                 # Not authenticated any more: status must not say so.
                 self._authenticated = False
@@ -187,6 +198,7 @@ class PolyBoltTWAP:
                         "RivaL PolyBolt Chainlink TWAP subscription accepted"
                     )
                 self._subscribed = True
+                self._subscription_lost = False
             return 0
         if message.get("channel") != CHANNEL or not self._authenticated:
             return 0
@@ -472,6 +484,22 @@ class PolyBoltTWAP:
                         if self._last_error in ("auth_invalid", "auth_required"):
                             _LOG.warning("RivaL PolyBolt source rejected subscription")
                             return
+                        if self._subscription_lost:
+                            # A provider error frame ended the
+                            # subscription on an otherwise open socket;
+                            # staying on it waits forever for frames
+                            # the venue will not send. Leave through
+                            # the same bounded-backoff reconnect as a
+                            # transport interruption, so the stream
+                            # re-authenticates and re-subscribes.
+                            self._last_error = (
+                                "PolyBolt subscription lost to provider error"
+                            )
+                            _LOG.warning(
+                                "RivaL PolyBolt subscription lost to "
+                                "provider error; read-only retry"
+                            )
+                            break
             except asyncio.CancelledError:
                 raise
             except _TransientAuthUnavailable:

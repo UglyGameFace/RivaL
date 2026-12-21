@@ -150,8 +150,17 @@ def months_from(start: str, now: datetime) -> list[str]:
     return out
 
 
-async def list_names(drive, *, max_pages: int = 100) -> list[str]:
-    """Fail closed on incomplete pagination, duplicate IDs or untrusted folder."""
+async def list_names(drive, *, max_pages: int = 1000) -> list[str]:
+    """Fail closed on incomplete pagination, duplicate IDs or untrusted folder.
+
+    ``pageSize`` is a request, not a guarantee: Drive may return far fewer
+    files per page, so the page bound must not be the binding constraint
+    before the 100k-name census cap below. 1000 pages at the requested
+    1000/page covers ten times that cap, and even 100 files/page reaches
+    it exactly. Any page token seen twice -- not just an immediate repeat --
+    is a cycle and fails as invalid pagination instead of paging on to the
+    bound and misreporting a healthy folder as an incomplete listing.
+    """
     await drive._verify_folder_boundary()
     folder = drive.folders.manifests
     query = (
@@ -159,6 +168,7 @@ async def list_names(drive, *, max_pages: int = 100) -> list[str]:
         "and appProperties has { key='rival_kind' and value='manifest' }"
     )
     seen, names, cursor = set(), [], None
+    seen_tokens = set()
     for _ in range(max_pages):
         params = {"q": query, "spaces": "drive", "pageSize": 1000,
                   "fields": "nextPageToken,files(id,name,parents,trashed,appProperties)"}
@@ -193,8 +203,9 @@ async def list_names(drive, *, max_pages: int = 100) -> list[str]:
             return names
         if (not isinstance(next_page, str) or not 1 <= len(next_page) <= 1000
             or not next_page.isascii() or not next_page.isprintable()
-            or next_page == cursor):
+            or next_page in seen_tokens):
             raise HistoryImportError("invalid warehouse source pagination")
+        seen_tokens.add(next_page)
         cursor = next_page
     raise HistoryImportError("warehouse listing incomplete; cannot report coverage")
 

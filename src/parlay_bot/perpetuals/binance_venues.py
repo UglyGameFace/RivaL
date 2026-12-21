@@ -22,6 +22,7 @@ from typing import Any
 
 import httpx
 
+from parlay_bot.http_heal import SelfHealingTransport, healing_transport
 from parlay_bot.perpetuals.geo_relay import GeoRelayPool, GeoRelayTransport
 from parlay_bot.perpetuals.hyperliquid import (
     MarketBatch,
@@ -101,11 +102,15 @@ class BinanceMarketClient:
             self._client = client
         elif relay is not None:
             self._client = httpx.AsyncClient(
-                transport=GeoRelayTransport(relay),
+                transport=SelfHealingTransport(
+                    lambda: GeoRelayTransport(relay),
+                    owner="perp Binance relay feed"),
                 timeout=15, follow_redirects=False, trust_env=False,
             )
         else:
-            self._client = httpx.AsyncClient(timeout=15, follow_redirects=False)
+            self._client = httpx.AsyncClient(
+                timeout=15, follow_redirects=False,
+                transport=healing_transport("perp Binance feed"))
         self._verified_contracts: dict[str, float] = {}
 
     async def aclose(self) -> None:

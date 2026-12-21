@@ -18,6 +18,7 @@ from datetime import UTC, datetime, timedelta
 import httpx
 
 from parlay_bot.discord_app.embed_text import fit_embed_field_value
+from parlay_bot.http_heal import note_http_timeout, timeout_host
 
 _LOG = logging.getLogger(__name__)
 ASSETS = ("BTC", "ETH", "SOL", "XRP")
@@ -605,6 +606,8 @@ class PolymarketReader:
                         reason = self._reason(exc)
                         self._reasons[key] = (slug, reason)
                         if reason == "request_timeout":
+                            note_http_timeout(
+                                "PolymarketReader", timeout_host(exc), exc)
                             self._timeout_streak += 1
                             if (self._timeout_streak
                                     >= CLIENT_REBUILD_AFTER_TIMEOUTS):

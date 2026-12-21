@@ -25,6 +25,18 @@ successful response resets it, and other failures leave it
 untouched. Request shapes, timeout values and retry behaviour are
 unchanged; the only delta is that a wedged pool is replaced instead
 of retried forever.
+
+Every timeout at every site is also counted through
+``note_http_timeout`` (step 0 of the 2026-12-21 loop-stall fix):
+individual timeouts used to exist only as INFO lines, so every rate
+in the timeout-cause investigation was a floor derived from rebuild
+counters. The counter is one WARNING per timeout under a fixed
+template, with the (owner, host, exception class) carried in the
+record's problem group, so the RecentProblems rollup counts it per
+hour into ``rival_problem_log`` under its own template per
+combination — exact rates instead of floors. Storage is bounded by
+that rollup: at most 200 groups in memory, 8 days of hourly rows in
+the table. Logging only — the request's outcome never changes.
 """
 from __future__ import annotations
 
@@ -39,6 +51,29 @@ _LOG = logging.getLogger(__name__)
 # Consecutive request timeouts after which the inner transport is
 # discarded — the same threshold PR #1071 proved on the reader.
 REBUILD_AFTER_TIMEOUTS = 3
+
+
+def timeout_host(exc: BaseException) -> str:
+    """The host a timed-out request was aimed at, from the request
+    httpx attaches to the exception; ``"unknown"`` when there is
+    none (an ``asyncio.wait_for`` budget expiring carries no
+    request). Never guesses a host it cannot see."""
+    request = getattr(exc, "request", None)
+    url = getattr(request, "url", None)
+    return url.host if url is not None else "unknown"
+
+
+def note_http_timeout(owner: str, host: str, exc: BaseException) -> None:
+    """Count one HTTP request timeout under its (owner, host, kind).
+
+    Emitted at WARNING so the problem-log rollup persists it; the
+    problem group keeps each combination's count its own. Callers
+    invoke this on the timeout path only and re-raise as before.
+    """
+    kind = type(exc).__name__
+    _LOG.warning(
+        "HTTP timeout owner=%s host=%s kind=%s", owner, host, kind,
+        extra={"problem_group": f"{owner} {host} {kind}"})
 
 
 async def _aclose_quietly(transport: httpx.AsyncBaseTransport) -> None:
@@ -78,7 +113,8 @@ class SelfHealingTransport(httpx.AsyncBaseTransport):
             self._rebuild()
         try:
             response = await self._inner.handle_async_request(request)
-        except (TimeoutError, httpx.TimeoutException):
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            note_http_timeout(self._owner, request.url.host, exc)
             self._timeout_streak += 1
             if self._timeout_streak >= REBUILD_AFTER_TIMEOUTS:
                 self._stale = True

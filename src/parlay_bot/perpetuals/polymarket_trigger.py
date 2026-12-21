@@ -642,12 +642,28 @@ def _spot_parity_sample_fields(prefix, sample):
 
 class TriggerSpotParityRecorder:
     """One row per (window, scope): the live Coinbase trigger read
-    beside the shadow second source's read (the non-Coinbase USD
-    composite — Bitstamp/Gemini/Bitfinex via SpotReference) at the
-    base variant's decision points: the first poll at/after the
-    base earliest-fire time, the base trigger moment, and the
-    window's last poll. The shadow decides nothing; this table is
-    the measured record a later fallback verdict reads.
+    beside the shadow second source's read — the production
+    SpotReference composite (a 3-of-4 median over Coinbase,
+    Bitstamp, Gemini, Bitfinex) — at the base variant's decision
+    points: the first poll at/after the base earliest-fire time,
+    the base trigger moment, and the window's last poll. The
+    shadow decides nothing; this table is the measured record a
+    later fallback verdict reads.
+
+    Why the composite keeps Coinbase as one quorum member: a
+    Coinbase-free quorum cannot form today — measured 2026-12-21,
+    Bitfinex's 1m candle history carries gaps deeper than ~173
+    minutes back, so its consecutive-bar series never reaches the
+    composite's 240-bar requirement and the venue permanently
+    abstains, leaving only Bitstamp+Gemini (2 < quorum 3). The
+    production composite is therefore the only second source that
+    exists; Coinbase is one of up to four inputs to a median, not
+    the read itself, and ``shadow_venues`` records which venues
+    formed each window's composite so a later verdict can weight
+    that. A frozen Coinbase still shows up: combine drops any
+    source whose book is over 15s old, so a Coinbase freeze drops
+    the composite to 2 usable venues and it abstains — the
+    abstention is itself recorded (samples = 0).
 
     Retention: rows are pruned to SPOT_PARITY_RETENTION_DAYS on
     initialize and at most hourly on record — the measurement
@@ -677,6 +693,7 @@ class TriggerSpotParityRecorder:
                         window_start INTEGER NOT NULL,
                         recorded_at TEXT NOT NULL,
                         feed TEXT NOT NULL,
+                        shadow_venues TEXT,
                         base_outcome TEXT NOT NULL, base_fire_at TEXT,
                         samples INTEGER NOT NULL,
                         floor_hits INTEGER NOT NULL,
@@ -702,6 +719,14 @@ class TriggerSpotParityRecorder:
                         idx_poly_trigger_spot_parity_window
                         ON rival_poly_trigger_spot_parity(window_start);
                 """)
+                # Gap-repair for tables created before the
+                # shadow_venues column existed (the first deploy's
+                # rows keep an unknown venue set, never a guess).
+                if "shadow_venues" not in self.store.database.column_names(
+                        conn, "rival_poly_trigger_spot_parity"):
+                    conn.execute(
+                        "ALTER TABLE rival_poly_trigger_spot_parity"
+                        " ADD COLUMN shadow_venues TEXT")
                 self._prune(conn, time.time())
             self._last_prune_mono = time.monotonic()
             self._initialized = True
@@ -725,6 +750,10 @@ class TriggerSpotParityRecorder:
         for prefix, sample in (("early", early), ("fire", fire),
                                ("end", end)):
             fields.update(_spot_parity_sample_fields(prefix, sample))
+        shadow_venues = next(
+            (sample["venues"] for sample in (fire, early, end)
+             if sample is not None and sample.get("venues")),
+            None)
         detail = canonical({
             "early": early, "fire": fire, "end": end,
             "fire_sample_seen": bool(fire_sample_seen),
@@ -737,6 +766,7 @@ class TriggerSpotParityRecorder:
             cur = conn.execute(
                 """INSERT INTO rival_poly_trigger_spot_parity
                    (slug,asset,horizon,window_start,recorded_at,feed,
+                    shadow_venues,
                     base_outcome,base_fire_at,samples,floor_hits,
                     first_hit_elapsed_s,
                     early_cb_disp,early_sh_disp,early_diff_bp,
@@ -746,10 +776,11 @@ class TriggerSpotParityRecorder:
                     end_cb_disp,end_sh_disp,end_diff_bp,
                     end_dir_agree,end_sh_age_s,detail_json)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
-                           ?,?,?,?,?,?)
+                           ?,?,?,?,?,?,?)
                    ON CONFLICT(slug) DO NOTHING""",
                 (slug, asset, horizon, window_start,
-                 recorded_at.isoformat(), feed, base_outcome,
+                 recorded_at.isoformat(), feed, shadow_venues,
+                 base_outcome,
                  base_fire_at.isoformat() if base_fire_at else None,
                  int(samples), int(floor_hits), first_hit_elapsed_s,
                  fields["early_cb_disp"], fields["early_sh_disp"],
@@ -773,10 +804,16 @@ class TriggerSpotParityRecorder:
         with self.store.connect() as conn:
             rows = conn.execute(
                 "SELECT samples, floor_hits, base_outcome, "
-                "fire_diff_bp, fire_dir_agree "
+                "fire_diff_bp, fire_dir_agree, shadow_venues "
                 "FROM rival_poly_trigger_spot_parity").fetchall()
         windows = len(rows)
         with_shadow = sum(1 for row in rows if row["samples"] > 0)
+        venues_known = [row["shadow_venues"] for row in rows
+                        if row["samples"] > 0 and row["shadow_venues"]]
+        coinbase_share = (
+            sum(1 for venues in venues_known
+                if "coinbase" in venues.split(",")) / len(venues_known)
+            if venues_known else None)
         fire_diffs = sorted(
             abs(float(row["fire_diff_bp"])) for row in rows
             if row["fire_diff_bp"] is not None)
@@ -800,6 +837,7 @@ class TriggerSpotParityRecorder:
             "fire_abs_diff_bp_p95": _p95(fire_diffs),
             "fire_direction_agreement": (
                 sum(fire_agree) / len(fire_agree) if fire_agree else None),
+            "coinbase_in_shadow_share": coinbase_share,
         }
 
 
@@ -948,7 +986,7 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
             except Exception:  # noqa: BLE001 - shadow never breaks a poll
                 shadow_value = None
             if shadow_value is not None:
-                sh_reference, sh_spot, sh_age_s = shadow_value
+                sh_reference, sh_spot, sh_age_s = shadow_value[:3]
                 if sh_reference:
                     shadow_sample = {
                         "elapsed_s": poll["elapsed_s"],
@@ -961,6 +999,11 @@ async def watch_window(challenger, *, slug, condition_id, resolution_source,
                                    / float(sh_reference),
                         "sh_age_s": float(sh_age_s),
                     }
+                    if len(shadow_value) > 3 and shadow_value[3]:
+                        # Which venues formed the composite for
+                        # this sample (interpretability of the gap:
+                        # whether Coinbase sat inside it).
+                        shadow_sample["venues"] = str(shadow_value[3])
                     shadow_track["samples"] += 1
                     shadow_track["last"] = shadow_sample
                     if shadow_track["early"] is None \

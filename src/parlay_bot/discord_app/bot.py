@@ -4134,14 +4134,22 @@ class RivalDiscordClient(discord.Client):
 
     async def _trigger_spot_shadow(self, asset: str, window_start: int):
         """The shadow spot value for one trigger scope: the
-        non-Coinbase USD composite's own two legs — (window-start
-        1m open, current price, source age in seconds) — from
-        SpotReference, or None when the composite abstains (quorum
-        unmet, opening minute missing, stale source). Cached per
-        (asset, window) at the composite's own ~10s snapshot
-        cadence so the trigger's evaluation rate never becomes
-        venue request rate. Measurement only: this value decides
-        nothing and is never mixed with the Coinbase legs."""
+        production SpotReference composite's own two legs —
+        (window-start 1m open, current price, source age in
+        seconds, venues that formed the composite) — or None when
+        the composite abstains (quorum unmet, opening minute
+        missing, stale source). The composite is the 3-of-4 median
+        over Coinbase/Bitstamp/Gemini/Bitfinex: Coinbase is one
+        quorum member, not the read itself (a Coinbase-free quorum
+        cannot form today — Bitfinex's gapped candle history keeps
+        it permanently abstained, measured 2026-12-21; the parity
+        recorder's class docstring carries the full reasoning, and
+        the venue set rides along so the record shows when
+        Coinbase sat inside the composite). Cached per (asset,
+        window) at the composite's own ~10s snapshot cadence so
+        the trigger's evaluation rate never becomes venue request
+        rate. Measurement only: this value decides nothing and is
+        never mixed with the Coinbase legs."""
         from parlay_bot.perpetuals.spot_reference import combine
 
         cache = getattr(self, "_spot_shadow_cache", None)
@@ -4156,16 +4164,15 @@ class RivalDiscordClient(discord.Client):
         try:
             sources = await self.spot_reference.snapshots([asset])
             composite = combine(
-                {venue: src for venue, src
-                 in sources.get(asset, {}).items()
-                 if venue != "coinbase"},
+                sources.get(asset, {}),
                 opens=datetime.fromtimestamp(window_start, UTC),
                 now=datetime.now(UTC))
             if composite is not None and composite["open"]:
                 age = (datetime.now(UTC)
                        - composite["at"]).total_seconds()
                 value = (float(composite["open"]),
-                         float(composite["price"]), age)
+                         float(composite["price"]), age,
+                         ",".join(sorted(composite["sources"])))
         except Exception:  # noqa: BLE001 - shadow never breaks a window
             value = None
         cache[key] = (now_mono, value)

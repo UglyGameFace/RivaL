@@ -290,8 +290,9 @@ def test_spot_parity_row_written_with_fire_point_gap(tmp_path):
     clock = _Clock(WS + 130)
 
     async def spot_shadow():
-        # The composite sits 2bp above Coinbase on both legs.
-        return (100.0, 100.12, 2.0)
+        # The composite sits 2bp above Coinbase on both legs; the
+        # venue set rides along as the optional 4th element.
+        return (100.0, 100.12, 2.0, "bitstamp,coinbase,gemini")
 
     result, _challenger_used = _live_watch(
         tmp_path, clock, spot_shadow=spot_shadow, recorder=recorder,
@@ -305,11 +306,13 @@ def test_spot_parity_row_written_with_fire_point_gap(tmp_path):
     # Shadow displacement 0.12% vs Coinbase 0.10%: |diff| = 2bp.
     assert summary["fire_abs_diff_bp_mean"] == pytest.approx(2.0)
     assert summary["fire_direction_agreement"] == 1.0
+    assert summary["coinbase_in_shadow_share"] == 1.0
     with store.connect() as conn:
         row = conn.execute(
             "SELECT * FROM rival_poly_trigger_spot_parity").fetchone()
     assert row["base_outcome"] == "fired"
     assert row["samples"] >= 1 and row["floor_hits"] >= 1
+    assert row["shadow_venues"] == "bitstamp,coinbase,gemini"
 
 
 def test_spot_parity_row_records_shadow_abstention(tmp_path):

@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
+from parlay_bot.research import bitget_tardis_source_archive as tardis_archive
 from parlay_bot.research.bitget_tardis_source_archive import (
     MAX_COMPRESSED_BYTES,
     SCHEMA,
@@ -85,6 +86,41 @@ def test_wrong_source_and_timestamp_fails_closed(tmp_path, bad):
     with pytest.raises(HistoryImportError):
         verify_gzip_csv(path, asset="BTC", month="2024-12", family="trades",
                         now=NOW)
+
+
+def test_l2_days_use_the_family_decoded_budget_not_the_trades_one(
+    tmp_path, monkeypatch,
+):
+    # The L2 fixture's field text is 134 chars: over a 100-char trades
+    # budget, under a 1000-char L2 budget. Family selection, not the
+    # shared cap, must decide.
+    monkeypatch.setattr(tardis_archive, "MAX_DECOMPRESSED_BYTES", 100)
+    monkeypatch.setattr(tardis_archive, "MAX_L2_DECOMPRESSED_BYTES", 1000)
+    l2 = fixture(tmp_path, "incremental_book_L2")
+    result = verify_gzip_csv(
+        l2, asset="BTC", month="2024-12", family="incremental_book_L2",
+        now=NOW,
+    )
+    assert result["source_rows"] == 2
+    assert result["decoded_bytes"] == 134
+    monkeypatch.setattr(tardis_archive, "MAX_DECOMPRESSED_BYTES", 50)
+    trades = fixture(tmp_path, "trades")
+    with pytest.raises(HistoryImportError, match="decoded size budget"):
+        verify_gzip_csv(
+            trades, asset="BTC", month="2024-12", family="trades", now=NOW,
+        )
+
+
+def test_l2_budget_still_fails_closed_and_reports_where(tmp_path, monkeypatch):
+    monkeypatch.setattr(tardis_archive, "MAX_L2_DECOMPRESSED_BYTES", 100)
+    path = fixture(tmp_path, "incremental_book_L2")
+    with pytest.raises(HistoryImportError) as excinfo:
+        verify_gzip_csv(
+            path, asset="BTC", month="2024-12",
+            family="incremental_book_L2", now=NOW,
+        )
+    assert "after 2 rows" in str(excinfo.value)
+    assert "incremental_book_L2" in str(excinfo.value)
 
 
 def test_gzip_corruption_rejected(tmp_path):

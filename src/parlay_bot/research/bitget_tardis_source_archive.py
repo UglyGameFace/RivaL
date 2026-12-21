@@ -48,6 +48,16 @@ SCHEMA = "rival-bitget-tardis-public-monthly-day-v1"
 FAMILIES = ("trades", "incremental_book_L2")
 MAX_COMPRESSED_BYTES = 160 * 1024 * 1024
 MAX_DECOMPRESSED_BYTES = 1600 * 1024 * 1024
+# incremental_book_L2 days carry one row per book update, not per trade.
+# Measured from the failing selections (BTC L2, 2025-10-01 and 2025-12-01
+# sample days): the summed field text crosses the 1600 MiB trades budget
+# while the day is still inside both the compressed and row caps. A
+# typical L2 row is ~80 field chars, so the 25M row cap bounds a day at
+# ~2000 MiB of field text; the L2 budget sits above that typical-width
+# total and still fails closed on wider rows. The compressed (160 MiB)
+# and row (25M) caps are unchanged, and verification still streams row
+# by row, so the larger budget costs no extra memory.
+MAX_L2_DECOMPRESSED_BYTES = 2560 * 1024 * 1024
 MAX_CSV_ROWS = 25_000_000
 REQUIRED = {
     "trades": {
@@ -107,6 +117,9 @@ def verify_gzip_csv(path: Path, *, asset: str, month: str, family: str,
     last_ts = None
     seen_snapshot = False
     decoded_bytes = 0
+    decoded_budget = (MAX_L2_DECOMPRESSED_BYTES
+                      if family == "incremental_book_L2"
+                      else MAX_DECOMPRESSED_BYTES)
     try:
         with gzip.open(path, "rt", encoding="utf-8", newline="") as source:
             reader = csv.DictReader(source)
@@ -119,8 +132,12 @@ def verify_gzip_csv(path: Path, *, asset: str, month: str, family: str,
                 if count > MAX_CSV_ROWS:
                     raise HistoryImportError("Tardis CSV row budget exceeded")
                 decoded_bytes += sum(len(v or "") for v in row.values())
-                if decoded_bytes > MAX_DECOMPRESSED_BYTES:
-                    raise HistoryImportError("Tardis CSV decoded size budget exceeded")
+                if decoded_bytes > decoded_budget:
+                    raise HistoryImportError(
+                        "Tardis CSV decoded size budget exceeded "
+                        f"after {count} rows (family {family}, "
+                        f"budget {decoded_budget} bytes)"
+                    )
                 if (row["exchange"] != "bitget-futures"
                     or row["symbol"] != asset + "USDT"):
                     raise HistoryImportError("Tardis CSV venue or contract mismatch")
@@ -152,6 +169,7 @@ def verify_gzip_csv(path: Path, *, asset: str, month: str, family: str,
         raise HistoryImportError("Tardis source day contains no rows")
     return {
         "source_rows": count,
+        "decoded_bytes": decoded_bytes,
         "first_arrival_timestamp_us": first_ts,
         "last_arrival_timestamp_us": last_ts,
         "has_snapshot": seen_snapshot if family == "incremental_book_L2" else None,

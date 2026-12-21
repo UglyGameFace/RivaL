@@ -19,13 +19,28 @@ that can see them, because it walks from live owners instead of from the
 GC list -- which is why a receipt that sees a big step now runs the
 holders walk on that very receipt instead of waiting for the next
 high-RSS slot.
+
+Root cause of the recurring >=50 MB steps, found 2026-12-21: they were
+the holders walk itself. The walk dedupes the whole ~2.5M-object graph
+by id() in one plain ``set`` -- a 128 MB set table plus ~2.5M fresh
+PyLong objects (~70 MB) allocated on every walk, classified by the byte
+census as "set+62/+128" steps, with the dead set left behind for
+samples at a time so the after-trim floor ratcheted. Two earlier
+investigations read the set as a mirror of the quote-shadow table (a
+cardinality coincidence: ~2.39M rows vs ~2.4M process objects); the
+element range is ASLR-shaped heap addresses that change per boot over
+a flat table, i.e. id() values, and the owner walks skip this module's
+own frames by design, so the walk could never name itself. The walk's
+visited store is now _IdSet: one flat, reused array table -- see there.
 """
 from __future__ import annotations
 
 import gc
 import logging
 import sys
+import threading
 import time
+from array import array
 from collections import Counter
 from collections.abc import Mapping
 from contextlib import suppress
@@ -147,7 +162,139 @@ def release_job_memory() -> tuple[int, bool]:
     return collected, _malloc_trim()
 
 
-def _deep_size(root, seen: set, budget: list, deadline: float | None = None) -> int:
+class _IdSet:
+    """The holders walk's visited-id store: exact membership, flat bytes.
+
+    The walk dedupes ~2.5M live objects by id(). As a plain ``set`` that
+    store was itself the bot's biggest recurring allocation: a 128 MB
+    set table plus ~2.5M fresh PyLong objects (~70 MB) built on EVERY
+    walk, then left behind as a frozen leftover the scans kept
+    classifying as an unexplained "set+128" step (root-caused
+    2026-12-21 -- see the module docstring). This table stores the same
+    ids in one flat ``array('Q')`` open-addressing table: 8 bytes per
+    slot, no per-id objects, capacity sized to the graph and REUSED
+    across walks, so a walk's allocation is ~zero in steady state and
+    no second copy ever exists. Membership is exact over the same id
+    values, so _deep_size visits exactly the objects it visited with a
+    set and holder sizes are unchanged.
+
+    Ids are unique only among live objects, so the table is cleared
+    before and after every walk (see _acquire_walk_seen): a stale id
+    could otherwise alias a new object at a recycled address and skip
+    it. 0 is the empty sentinel; no object lives at address 0.
+    """
+
+    __slots__ = ("_count", "_shift", "_slots", "_table", "_used", "_used_len")
+
+    _PHI = 0x9E3779B97F4A7C15
+    _MASK64 = (1 << 64) - 1
+    _LOAD = 0.7
+
+    def __init__(self, slots: int = 1 << 16) -> None:
+        if slots < 16 or slots & (slots - 1):
+            raise ValueError("slots must be a power of two >= 16")
+        self._slots = slots
+        self._shift = 64 - (slots.bit_length() - 1)
+        self._table = array("Q", bytes(8 * slots))
+        self._used = array("I")
+        self._used_len = 0
+        self._count = 0
+
+    def __len__(self) -> int:
+        return self._count
+
+    @property
+    def capacity(self) -> int:
+        return self._slots
+
+    def _probe(self, oid: int) -> tuple[int, bool]:
+        table = self._table
+        mask = self._slots - 1
+        i = ((oid >> 4) * self._PHI & self._MASK64) >> self._shift
+        while True:
+            current = table[i]
+            if current == oid:
+                return i, True
+            if current == 0:
+                return i, False
+            i = (i + 1) & mask
+
+    def __contains__(self, oid: int) -> bool:
+        return self._probe(oid)[1]
+
+    def add(self, oid: int) -> None:
+        i, found = self._probe(oid)
+        if found:
+            return
+        if (self._count + 1) > self._slots * self._LOAD:
+            self._grow()
+            i, _found = self._probe(oid)
+        self._table[i] = oid
+        if self._used_len == len(self._used):
+            self._used.append(i)
+        else:
+            self._used[self._used_len] = i
+        self._used_len += 1
+        self._count += 1
+
+    def _grow(self) -> None:
+        old = self._table
+        self._slots *= 2
+        self._shift = 64 - (self._slots.bit_length() - 1)
+        self._table = array("Q", bytes(8 * self._slots))
+        self._used = array("I")
+        self._used_len = 0
+        self._count = 0
+        for oid in old:
+            if oid:
+                i, _found = self._probe(oid)
+                self._table[i] = oid
+                self._used.append(i)
+                self._used_len += 1
+                self._count += 1
+
+    def clear(self) -> None:
+        # Zero exactly the slots this table filled; both buffers keep
+        # their capacity, so the next walk reuses them as-is.
+        table = self._table
+        used = self._used
+        for j in range(self._used_len):
+            table[used[j]] = 0
+        self._used_len = 0
+        self._count = 0
+
+
+_WALK_SEEN: _IdSet | None = None
+_WALK_SEEN_LOCK = threading.Lock()
+
+
+def _acquire_walk_seen() -> tuple[_IdSet, bool]:
+    """The one shared walk table, or a private one if a walk is running.
+
+    Walks are serialized by the receipt loop, but an abandoned sample's
+    thread cannot be killed, so a restarted loop's walk can overlap it:
+    the second walk gets a private table rather than corrupting the
+    shared one. The shared table is cleared on acquire AND on release
+    -- ids are only unique among live objects (see _IdSet).
+    """
+    global _WALK_SEEN
+    if _WALK_SEEN_LOCK.acquire(blocking=False):
+        if _WALK_SEEN is None:
+            _WALK_SEEN = _IdSet()
+        _WALK_SEEN.clear()
+        return _WALK_SEEN, True
+    return _IdSet(), False
+
+
+def _release_walk_seen(seen: _IdSet, *, shared: bool) -> None:
+    try:
+        seen.clear()
+    finally:
+        if shared:
+            _WALK_SEEN_LOCK.release()
+
+
+def _deep_size(root, seen: _IdSet, budget: list, deadline: float | None = None) -> int:
     """Bytes reachable from ``root`` not already counted (bounded walk).
 
     ``deadline`` is a monotonic timestamp: past it the walk stops and
@@ -212,7 +359,7 @@ def memory_holders(top: int = 10, node_budget: int = 4_000_000,
     if timeout_s is None:
         timeout_s = HOLDERS_WALK_TIMEOUT_S
     deadline = time.monotonic() + timeout_s
-    seen: set = set()
+    seen, shared_seen = _acquire_walk_seen()
     budget = [node_budget]
     sizes: dict[str, int] = {}
 
@@ -222,26 +369,29 @@ def memory_holders(top: int = 10, node_budget: int = 4_000_000,
         return (isinstance(module, str) and module.startswith("parlay_bot")
                 and not isinstance(o, type) and isinstance(getattr(o, "__dict__", None), dict))
 
-    owners = [o for o in gc.get_objects() if _ours(o)]
-    for owner in owners:
-        seen.add(id(owner))
-        seen.add(id(vars(owner)))
-    for owner in owners:
-        if time.monotonic() > deadline:
-            budget[0] = 0
-            break
-        for name, value in list(vars(owner).items()):
-            if isinstance(value, (int, float, bool, type(None))):
-                continue
-            if isinstance(value, (str, bytes)):
-                size = sys.getsizeof(value)
-            else:
-                size = _deep_size(value, seen, budget, deadline)
-            if size >= 512 * 1024:
-                key = f"{type(owner).__name__}.{name}"
-                sizes[key] = sizes.get(key, 0) + size
-    holders = sorted(sizes.items(), key=lambda kv: kv[1], reverse=True)[:top]
-    return holders, budget[0] <= 0
+    try:
+        owners = [o for o in gc.get_objects() if _ours(o)]
+        for owner in owners:
+            seen.add(id(owner))
+            seen.add(id(vars(owner)))
+        for owner in owners:
+            if time.monotonic() > deadline:
+                budget[0] = 0
+                break
+            for name, value in list(vars(owner).items()):
+                if isinstance(value, (int, float, bool, type(None))):
+                    continue
+                if isinstance(value, (str, bytes)):
+                    size = sys.getsizeof(value)
+                else:
+                    size = _deep_size(value, seen, budget, deadline)
+                if size >= 512 * 1024:
+                    key = f"{type(owner).__name__}.{name}"
+                    sizes[key] = sizes.get(key, 0) + size
+        holders = sorted(sizes.items(), key=lambda kv: kv[1], reverse=True)[:top]
+        return holders, budget[0] <= 0
+    finally:
+        _release_walk_seen(seen, shared=shared_seen)
 
 
 def container_census(top: int = CONTAINER_TOP) -> list[tuple[str, int]]:

@@ -1059,3 +1059,143 @@ def test_largest_sets_resolves_a_cell_through_its_frame_referrer():
     labels = [label for label, _size, _n in found_list]
     assert any("probe" in label for label in labels), labels
     del gen
+
+
+def test_id_set_membership_matches_a_builtin_set():
+    """The walk's visited store must answer membership EXACTLY like the
+    plain set it replaces, across growth doublings and after a clear:
+    _deep_size's traversal (and therefore every holder size) is a pure
+    function of these answers."""
+    import random
+
+    from parlay_bot.discord_app.memory_receipt import _IdSet
+
+    rng = random.Random(20261221)
+    base = 0x555555554000
+    span = (0x7F0000000000 - base) // 16
+    ids = set()
+    while len(ids) < 120_000:
+        ids.add(base + 16 * rng.randrange(0, span))
+    table = _IdSet(16)  # minimum size: forces every growth doubling
+    ref = set()
+    for oid in ids:
+        table.add(oid)
+        ref.add(oid)
+    assert len(table) == len(ref)
+    assert all(oid in table for oid in ref)
+    absent = [base + 16 * rng.randrange(0, span) for _ in range(20_000)]
+    assert not any(a in table for a in absent if a not in ref)
+    for oid in list(ref)[:1000]:  # re-adding is a no-op
+        table.add(oid)
+    assert len(table) == len(ref)
+    capacity = table.capacity
+    table.clear()
+    assert len(table) == 0
+    assert not any(oid in table for oid in ref)
+    assert table.capacity == capacity  # clear keeps the allocated table
+
+
+def test_walk_seen_table_is_cleared_between_walks():
+    """Ids are unique only among live objects: a table that kept the
+    previous walk's ids could alias a new object at a recycled address
+    and skip it, silently shrinking the next walk's holder sizes."""
+    from parlay_bot.discord_app.memory_receipt import (
+        _acquire_walk_seen,
+        _release_walk_seen,
+    )
+
+    seen, shared = _acquire_walk_seen()
+    marker = id(object())
+    seen.add(marker)
+    assert marker in seen
+    _release_walk_seen(seen, shared=shared)
+    seen2, shared2 = _acquire_walk_seen()
+    try:
+        assert len(seen2) == 0
+        assert marker not in seen2
+        if shared and shared2:
+            assert seen2 is seen  # the same flat table is reused
+    finally:
+        _release_walk_seen(seen2, shared=shared2)
+
+
+def test_deep_size_with_id_set_matches_plain_set():
+    """Equivalence: _deep_size over a shared-subgraph graph must return
+    the identical byte total whether the visited store is a plain set
+    (the old code) or the _IdSet (the fix) -- same objects visited,
+    shared nodes counted once in both."""
+    from parlay_bot.discord_app.memory_receipt import _deep_size, _IdSet
+
+    shared_leaf = [list(range(200)) for _ in range(50)]
+    graph = {"a": [shared_leaf, shared_leaf], "b": (shared_leaf, [1, 2, 3])}
+    with_plain = _deep_size(graph, set(), [1_000_000])
+    with_table = _deep_size(graph, _IdSet(), [1_000_000])
+    assert with_plain > 0
+    assert with_table == with_plain
+
+
+def test_holders_walk_does_not_build_a_giant_python_set():
+    """Repro for the 2026-12-21 root cause: the holders walk used to
+    dedupe the graph in a plain set of id() ints -- for an ~800k-object
+    graph that is a ~33 MB set table plus ~22 MB of fresh int objects,
+    the same allocation shape that made production walks step RSS by
+    60-130 MB at 2.5M objects.
+
+    Two measurements, both on one frozen graph so nothing else in the
+    process can move them: (1) _deep_size's allocation with a plain set
+    (the old store) vs the shared _IdSet warmed to size (the fix), with
+    identical byte totals; (2) the real memory_holders walk reuses the
+    one shared table -- same object, same capacity, emptied after --
+    and reports the identical size for the frozen graph on both walks.
+    """
+    import tracemalloc
+
+    from parlay_bot.discord_app import memory_receipt
+    from parlay_bot.discord_app.memory_receipt import (
+        _acquire_walk_seen,
+        _deep_size,
+        _release_walk_seen,
+        memory_holders,
+    )
+
+    class Holder:
+        pass
+
+    Holder.__module__ = "parlay_bot.test_fixture"
+    holder = Holder()
+    # ~800k small live objects under one attribute.
+    holder.graph = [{"k": i, "v": [i, i + 1]} for i in range(200_000)]
+
+    def traced_deep_size(graph, seen):
+        tracemalloc.start()
+        try:
+            total = _deep_size(graph, seen, [10_000_000])
+            _current, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        return total, peak
+
+    total_set, peak_set = traced_deep_size(holder.graph, set())
+    seen, shared = _acquire_walk_seen()
+    _deep_size(holder.graph, seen, [10_000_000])  # warm the table to size
+    _release_walk_seen(seen, shared=shared)
+    seen, shared = _acquire_walk_seen()
+    try:
+        total_table, peak_table = traced_deep_size(holder.graph, seen)
+    finally:
+        _release_walk_seen(seen, shared=shared)
+    assert total_table == total_set and total_set > 0
+    assert peak_table < peak_set // 3, (peak_set, peak_table)
+
+    holders1, partial1 = memory_holders(top=20)
+    table_after_first = memory_receipt._WALK_SEEN
+    capacity_after_first = table_after_first.capacity
+    holders2, partial2 = memory_holders(top=20)
+    assert not partial1 and not partial2
+    assert memory_receipt._WALK_SEEN is table_after_first
+    assert table_after_first.capacity == capacity_after_first
+    assert len(table_after_first) == 0  # cleared on release
+    size1 = dict(holders1)["Holder.graph"]
+    size2 = dict(holders2)["Holder.graph"]
+    assert size1 == size2 > 512 * 1024
+    del holder

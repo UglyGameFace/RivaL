@@ -35,7 +35,6 @@ on:
       - "src/parlay_bot/research/source_native_offline.py"
       - "src/parlay_bot/research/live_training.py"
       - "src/parlay_bot/research/llm_feature_ablation.py"
-      - "tools/discloud_feature_hypotheses.py"
       - "tools/discloud_hypothesis_results.py"
       - "src/parlay_bot/research/boosted_models.py"
       - "src/parlay_bot/research/boosted_portable.py"
@@ -119,13 +118,13 @@ jobs:
             # historical candle volumes or observation timestamps.
             args+=(--source-integrity okx-v5-public-history-5m-v1)
           fi
-          # Read private post-issuance LFM3 feature proposals from the real
-          # Discloud PostgreSQL bot, never from GitHub branch text or a guess.
-          # Missing/disabled local AI leaves ordinary ML training intact.
-          proposal_file="data/native-reports/llm-proposals-${VENUE}.json"
-          python tools/discloud_feature_hypotheses.py --venue "$VENUE" \
-            --output "$proposal_file"
-          args+=(--llm-hypotheses-file "$proposal_file")
+          # LFM3 feature proposals are no longer read here: the producer
+          # tool (discloud_feature_hypotheses.py) was deleted with the
+          # RivaL-Intelligence removal (PR-B, 2026-11-21) together with the
+          # Settings fields it read, so the step could only fail with
+          # "No such file or directory". Ordinary ML training runs with
+          # no hypotheses file, exactly as the offline CLI's
+          # no_verified_proposals path already handles.
           if [[ -n "$SELECTED_FIRST_MONTH" ]]; then
             args+=(--first-month "$SELECTED_FIRST_MONTH")
           fi
@@ -155,12 +154,8 @@ jobs:
             if [[ "${{ github.event_name }}" != "workflow_dispatch" && "$VENUE" != "okx" ]] &&
                 python -c 'import json,sys; from pathlib import Path; sys.exit(0 if any(json.loads(p.read_text()).get("status") == "source_months_incomplete" for p in Path("data/native-reports").glob(f"source-{sys.argv[1]}-research*.json")) else 1)' "$VENUE"; then
               echo "Unverified complete months blocked $VENUE; trying independent OKX research once."
-              proposal_file="data/native-reports/llm-proposals-okx.json"
-              python tools/discloud_feature_hypotheses.py --venue okx \
-                --output "$proposal_file"
               python -m parlay_bot.research.source_native_offline --venue okx --months 6 --publish \
-                --source-integrity okx-v5-public-history-5m-v1 \
-                --llm-hypotheses-file "$proposal_file"
+                --source-integrity okx-v5-public-history-5m-v1
             else
               exit "$exit_code"
             fi

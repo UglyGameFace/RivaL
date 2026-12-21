@@ -17,3 +17,16 @@ def test_report_name_is_hash_suffixed_and_workflow_globs_match_it(tmp_path):
     assert 'glob("source-*-research*.json")' in workflow
     assert "source-${VENUE}-research.json" not in workflow
     assert list(tmp_path.glob("source-deribit-research*.json")) == [written]
+
+
+def test_workflow_references_only_tools_that_exist_on_main():
+    workflow = (ROOT / ".github/workflows/source-native-research.yml").read_text()
+    referenced = set(re.findall(r"tools/[A-Za-z0-9_]+\.py", workflow))
+    assert referenced, "workflow should still run its remaining tools"
+    missing = [path for path in sorted(referenced) if not (ROOT / path).is_file()]
+    assert missing == [], f"workflow references missing tools: {missing}"
+    # The LFM3 proposal producer was deleted with the RivaL-Intelligence
+    # removal (PR-B, 2026-11-21); the workflow must not call it or wire
+    # its output into the offline research CLI.
+    assert "python tools/discloud_feature_hypotheses" not in workflow
+    assert "--llm-hypotheses-file" not in workflow

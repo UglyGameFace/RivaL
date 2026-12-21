@@ -186,9 +186,21 @@ class PolyBoltTWAP:
                 # Not authenticated any more: status must not say so.
                 self._authenticated = False
                 self.auth_rejected = True
+            # The venue's own code is the only evidence that names why
+            # it ended the subscription; it is an enumerated provider
+            # value, not a credential or a payload. Render it bounded
+            # and printable-only so an unlisted code survives into the
+            # log instead of being flattened to provider_error.
+            provider_code = (
+                raw_code if isinstance(raw_code, str)
+                and 0 < len(raw_code) <= 64
+                and raw_code.isprintable()
+                else None
+            )
             _LOG.warning(
-                "RivaL PolyBolt provider error code=%s (no credentials logged)",
-                code,
+                "RivaL PolyBolt provider error code=%s provider_code=%s "
+                "(no credentials logged)",
+                code, provider_code,
             )
             return 0
         if operation == "subscribed":

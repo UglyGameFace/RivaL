@@ -499,3 +499,33 @@ async def test_worker_reconnects_after_provider_error_clears_subscription(
         worker.cancel()
         with pytest.raises(_asyncio.CancelledError):
             await worker
+
+
+def test_unlisted_provider_error_code_is_logged_verbatim(caplog):
+    import logging as _logging
+
+    now = datetime(2026, 12, 21, 21, 14, 24, tzinfo=UTC)
+    feed = stream()
+    feed.accept({"op": "authed"}, received_at=now)
+    feed.accept({"op": "subscribed", "channel": CHANNEL}, received_at=now)
+    with caplog.at_level(_logging.WARNING, logger="parlay_bot.perpetuals.polybolt_twap"):
+        feed.accept(
+            {"op": "error", "code": "venue_specific_reason"},
+            received_at=now)
+    # The mapped bucket stays provider_error, but the venue's own code
+    # must survive into the log: it is the only evidence that names
+    # why the venue ended the subscription.
+    assert feed.status(now=now)["last_error"] == "provider_error"
+    assert "venue_specific_reason" in caplog.text
+
+
+def test_non_string_provider_error_code_never_crashes_the_stream(caplog):
+    import logging as _logging
+
+    now = datetime(2026, 12, 21, 21, 14, 24, tzinfo=UTC)
+    feed = stream()
+    feed.accept({"op": "authed"}, received_at=now)
+    with caplog.at_level(_logging.WARNING, logger="parlay_bot.perpetuals.polybolt_twap"):
+        feed.accept({"op": "error", "code": 4201}, received_at=now)
+    assert feed.status(now=now)["last_error"] == "provider_error"
+    assert "provider_code=None" in caplog.text

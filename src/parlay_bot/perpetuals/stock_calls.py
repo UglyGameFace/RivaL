@@ -628,7 +628,7 @@ class StockCalls:
                 skip("market_close_unknown")
                 continue
             if now >= close_at:
-                _LOG.error(
+                _LOG.info(
                     "stock issuance refused: market already closed "
                     "market=%s venue=%s close_at=%s now=%s window=%s",
                     market["market_id"], venue, market["close_at"],

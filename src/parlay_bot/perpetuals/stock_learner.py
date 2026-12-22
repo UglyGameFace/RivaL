@@ -681,7 +681,7 @@ class StockLearner:
                 close_at = None
             if close_at is not None and close_at.utcoffset() is not None \
                     and now >= close_at.astimezone(UTC):
-                _LOG.error(
+                _LOG.info(
                     "stock learner issuance refused: market already "
                     "closed market_key=%s close_at=%s now=%s window=%s",
                     market_key, base["close_at"], _iso(now), window_label)

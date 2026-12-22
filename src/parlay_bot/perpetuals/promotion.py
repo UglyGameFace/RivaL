@@ -28,6 +28,7 @@ evaluation therefore fails safe to the incumbent, never to a challenger.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 from datetime import UTC, datetime, timedelta
@@ -91,12 +92,65 @@ def initialize(store) -> None:
             ("incumbent_trades", "INTEGER"),
             ("challenger_net_bps", "DOUBLE PRECISION"),
             ("incumbent_net_bps", "DOUBLE PRECISION"),
+            ("proof_detail", "TEXT"),
         ):
             if column not in columns:
                 conn.execute(
                     f"ALTER TABLE perp_model_promotion ADD COLUMN "
                     f"{column} {definition}"
                 )
+
+
+def _fmt_bps(value) -> str:
+    return f"{value:.1f}" if value is not None else "none"
+
+
+def _proof_detail(full: dict) -> dict:
+    """Every long-proof sub-leg value, persisted on the promotion
+    record so any verdict can be re-examined later. The held reason
+    used to carry only the passing numbers and discard the failing
+    sub-leg values entirely (the N1 margins lesson, 2026-12-21)."""
+    calibration = full["calibration"]
+    return {
+        "settled_windows": full["settled"],
+        "days": full["days"],
+        "brier_improvement": full["brier_improvement"],
+        "calibration_status": calibration["status"],
+        "calibration_unique_windows": calibration.get("unique_windows"),
+        "calibration_utc_days": calibration.get("utc_days"),
+        "calibration_ece": calibration.get("ece"),
+        "calibration_day_block_lower": calibration.get("day_block_lower"),
+        "calibration_positive_days": calibration.get("positive_days"),
+        "quote_pairs": full["quote_pairs"],
+        "quote_coverage": full["quote_coverage"],
+        "after_cost": full["after_cost"],
+        "daily_stress": full["daily_stress"],
+        "model_advantage_qualified": full["model_advantage_qualified"],
+        "cost_advantage_qualified": full["cost_advantage_qualified"],
+        "shadow_candidate_qualified": full["shadow_candidate_qualified"],
+    }
+
+
+def _long_proof_reason(full: dict) -> str:
+    """Name the long proof's deciding sub-leg values in the reason."""
+    conservative = full["after_cost"].get("conservative", {})
+    severe = full["after_cost"].get("severe", {})
+    conservative_daily = full["daily_stress"].get("conservative", {})
+    severe_daily = full["daily_stress"].get("severe", {})
+    return (
+        "long_proof: "
+        f"cost_advantage={full['cost_advantage_qualified']}; "
+        f"conservative challenger_net="
+        f"{_fmt_bps(conservative.get('challenger_mean_net_bps'))} "
+        f"lower={_fmt_bps(conservative_daily.get('challenger_lower'))} "
+        f"positive_days={conservative_daily.get('positive_days')}"
+        f"/{conservative_daily.get('days')}; "
+        f"severe challenger_net="
+        f"{_fmt_bps(severe.get('challenger_mean_net_bps'))} "
+        f"incumbent_net={_fmt_bps(severe.get('incumbent_mean_net_bps'))} "
+        f"incremental_lower="
+        f"{_fmt_bps(severe_daily.get('incremental_lower'))}; "
+    )
 
 
 def _utc(value: str) -> datetime:
@@ -244,6 +298,7 @@ def evaluate_promotion(
     full = MultiExchangeResearch(store).report(
         asset=asset, horizon_minutes=horizon, now=stamp,
     )
+    proof_detail = json.dumps(_proof_detail(full), sort_keys=True)
     long_proof_ok = full["shadow_candidate_qualified"]
     if (
         audit is not None and audit.status == "qualified_shadow"
@@ -264,6 +319,7 @@ def evaluate_promotion(
             f"21-day calibration={full['calibration']['status']}; "
             f"unique_windows={full['calibration']['unique_windows']}; "
             f"quote_coverage={full['quote_coverage']:.1%}; "
+            f"{_long_proof_reason(full)}"
             "no model replacement authorized"
         )
     elif was_promoted:
@@ -290,6 +346,7 @@ def evaluate_promotion(
         "incumbent_trades": incumbent_trades,
         "challenger_net_bps": challenger_net,
         "incumbent_net_bps": incumbent_net,
+        "proof_detail": proof_detail,
         "status": status,
         "reason": reason,
     }
@@ -301,8 +358,9 @@ def evaluate_promotion(
                 challenger_brier,incumbent_brier,quote_windows,
                 challenger_gross_bps,incumbent_gross_bps,
                 challenger_trades,incumbent_trades,
-                challenger_net_bps,incumbent_net_bps,status,reason)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                challenger_net_bps,incumbent_net_bps,proof_detail,
+                status,reason)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT DO NOTHING""",
             tuple(
                 row[key]
@@ -324,6 +382,7 @@ def evaluate_promotion(
                     "incumbent_trades",
                     "challenger_net_bps",
                     "incumbent_net_bps",
+                    "proof_detail",
                     "status",
                     "reason",
                 )

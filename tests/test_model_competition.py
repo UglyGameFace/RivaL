@@ -373,14 +373,16 @@ def test_pruned_dydx_cells_issue_no_shadow_forecasts(learning_store, asset, hori
 
 
 @pytest.mark.parametrize("venue,asset,horizon", [
-    ("dydx", "SOL", 5), ("dydx", "SOL", 15),
-    ("dydx", "BTC", 5), ("dydx", "BTC", 60), ("dydx", "ETH", 15),
     ("hyperliquid", "XRP", 60), ("hyperliquid", "SOL", 60),
+    ("hyperliquid", "SOL", 5), ("hyperliquid", "BTC", 60),
 ])
 def test_unpruned_cells_still_issue_shadow_forecasts(
         learning_store, venue, asset, horizon):
-    """The prune is cell-exact: dYdX SOL 5m/15m, dYdX BTC/ETH, and the
-    same assets on other venues keep issuing challenger rows."""
+    """The prune is cell-exact: the same assets on other venues keep
+    issuing challenger rows. (The dYdX cells that used to ride this
+    list left it with the venue's retirement on 2026-12-21 -- every
+    dYdX cell now issues nothing, pinned in
+    test_dydx_venue_retirement.py.)"""
     hot = learning_store
     ForwardAccuracyMonitor(PerpetualMarketStore(hot)).initialize()
     comp = ShadowModelCompetition(hot)

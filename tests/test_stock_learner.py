@@ -8,6 +8,7 @@ an audit row per scope, fallback-reference rows never issue, pushes
 never teach, and the kill switch trips on a collapsed shadow score.
 """
 import json
+import logging
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -161,6 +162,28 @@ async def test_shadow_issue_starts_at_market_price(tmp_path):
     again = await learner.issue_shadow(now=T1000, window_label=WINDOW)
     assert again["issued"] == 0
     assert len(learner.calls()) == 1
+
+
+async def test_shadow_issue_refuses_closed_market_below_error(
+        tmp_path, caplog):
+    # Learner twin of the baseline guard: mirroring after the close
+    # is a designed refusal, logged below ERROR (see stock_calls).
+    store = _store(tmp_path)
+    _seed(store)
+    await _issue_baseline(store)
+    learner = StockLearner(store)
+    after_close = datetime(2026, 12, 1, 21, 30, tzinfo=UTC)
+    with caplog.at_level(logging.INFO,
+                         logger="parlay_bot.perpetuals.stock_learner"):
+        receipt = await learner.issue_shadow(now=after_close,
+                                             window_label=WINDOW)
+    assert receipt["issued"] == 0
+    assert set(receipt["skipped"].values()) == {"market_closed"}
+    assert learner.calls() == []
+    refusals = [r for r in caplog.records
+                if "stock learner issuance refused" in r.getMessage()]
+    assert refusals
+    assert all(r.levelno < logging.ERROR for r in refusals)
 
 
 async def test_learn_updates_weights_once_with_audit(tmp_path):

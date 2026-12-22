@@ -8,6 +8,7 @@ and time. Polymarket DUD has no stored strike, so its reference is
 the underlying level at the day's first snapshot stamp -- pinned here
 so the approximation can never silently change.
 """
+import logging
 import math
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
@@ -641,6 +642,30 @@ async def test_issue_refuses_closed_markets_on_restart_replay(tmp_path):
         assert receipt["issued"] == 0
         assert set(receipt["skipped"].values()) == {"market_closed"}
     assert calls.calls() == []
+
+
+async def test_closed_market_refusal_is_not_logged_at_error(
+        tmp_path, caplog):
+    # The market-closed refusal is a designed outcome (a restart
+    # replaying an already-issued window), not a fault: it must keep
+    # firing and keep logging, but below ERROR so the problem-log
+    # census stops minting false error findings on every post-close
+    # restart (2026-12-21: 80 in one evening).
+    store = _store(tmp_path)
+    _seed_kalshi(store)
+    calls = StockCalls(store)
+    with caplog.at_level(logging.INFO,
+                         logger="parlay_bot.perpetuals.stock_calls"):
+        receipt = await calls.issue(None, now=T2100, earnings=set(),
+                                    vols={"SPX": 0.01})
+    assert receipt["issued"] == 0
+    assert list(receipt["skipped"].values()) == ["market_closed"]
+    assert calls.calls() == []
+    refusals = [r for r in caplog.records
+                if "stock issuance refused: market already closed"
+                in r.getMessage()]
+    assert refusals
+    assert all(r.levelno < logging.ERROR for r in refusals)
 
 
 async def test_issue_refuses_market_at_its_close_instant(tmp_path):

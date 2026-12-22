@@ -695,6 +695,8 @@ class MultiExchangeResearch:
         coverage_by_reference_venue = split["quote_coverage_by_reference_venue"]
         severe = cost_results.get("severe", {})
         severe_daily = daily_stats.get("severe", {})
+        conservative = cost_results.get("conservative", {})
+        conservative_daily = daily_stats.get("conservative", {})
         # Corrected gain leg (Nov 29 effect-size derivation, as in
         # governance.py): the old bl-ml >= 0.005 demanded a ~7.07pp
         # corrected bias (Murphy identity) against measured 1-3pp
@@ -714,20 +716,31 @@ class MultiExchangeResearch:
             calibration_days > 0 and
             calibration_positive >= math.ceil(0.8 * calibration_days)
         )
+        # Owner-approved 2026-12-21: the ABSOLUTE-profit legs (the
+        # challenger's own mean net, its day-block lower bound, and
+        # its positive-days count) grade at the realistic conservative
+        # cost (14 bps/trade). The RELATIVE legs (challenger vs
+        # incumbent mean net, incremental day-block lower bound) keep
+        # the severe 80 bps stress. The old all-severe absolute legs
+        # demanded ~+51 bps of gross per ~5-minute paired window --
+        # more than the whole typical move -- so no candidate could
+        # ever pass them; the absolute floor itself is unchanged
+        # (profit after costs, lower bound positive, 80% of days).
         cost_advantage = (
             paired >= MIN_PAIRED_WINDOWS and coverage >= 0.80
-            and severe_daily.get("days", 0) >= MIN_DAYS
+            and conservative_daily.get("days", 0) >= MIN_DAYS
+            and conservative.get("challenger_mean_net_bps") is not None
+            and conservative["challenger_mean_net_bps"] > 0
             and severe.get("challenger_mean_net_bps") is not None
-            and severe["challenger_mean_net_bps"] > 0
             and severe.get("incumbent_mean_net_bps") is not None
             and severe["challenger_mean_net_bps"] >
                 severe["incumbent_mean_net_bps"]
-            and severe_daily.get("challenger_lower") is not None
-            and severe_daily["challenger_lower"] > 0
+            and conservative_daily.get("challenger_lower") is not None
+            and conservative_daily["challenger_lower"] > 0
             and severe_daily.get("incremental_lower") is not None
             and severe_daily["incremental_lower"] > 0
-            and severe_daily["positive_days"] >= math.ceil(
-                severe_daily["days"]*0.8
+            and conservative_daily["positive_days"] >= math.ceil(
+                conservative_daily["days"]*0.8
             )
         )
         shadow_candidate_qualified = (

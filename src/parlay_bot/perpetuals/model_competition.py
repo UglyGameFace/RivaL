@@ -52,6 +52,25 @@ def shadow_issuance_pruned(venue, asset, horizon) -> bool:
     return horizons is not None and int(horizon) in horizons
 
 
+# Owner-ordered venue retirement (2026-12-21): dYdX is dropped from
+# shadow issuance entirely. Its settlement leg never closed the loop --
+# at the order its shadow pool measured 6,330 unsettled rows (100% of
+# the platform's unsettled shadow backlog, none settled in the prior
+# 7 days) plus 2,026 hollow rows that can never be graded. The venue's
+# terminal rows are purged from the ledger under the drop runbook
+# (snapshot taken first); its graded rows stay as history, and candle
+# collection and the forward record are untouched -- this set stops
+# only NEW shadow rows, at the one funnel every issuance path enters
+# through. Re-admitting the venue is removing it here -- that edit is
+# the reversal, done on purpose, never by the code itself.
+RETIRED_SHADOW_VENUES = frozenset(("dydx",))
+
+
+def shadow_venue_retired(venue) -> bool:
+    """True when shadow issuance is stopped for this venue entirely."""
+    return str(venue).lower() in RETIRED_SHADOW_VENUES
+
+
 # Owner-ordered retirement (2026-11-29): the four pooled multi-year
 # designs were judged by the unchanged promotion gate and failed on
 # merit with their floors met (quote coverage ~39% against the 80%
@@ -475,6 +494,12 @@ class ShadowModelCompetition:
                 market_value = None
         except (TypeError, ValueError, OverflowError):
             market_value = None
+        # Retired venues (RETIRED_SHADOW_VENUES) issue no shadow rows
+        # at all. Same contract as the pruned-cells return below: the
+        # incumbent's own insert, in whose transaction this runs, is
+        # untouched.
+        if shadow_venue_retired(venue):
+            return 0
         # Pruned cells (PRUNED_SHADOW_CELLS) issue no challenger rows.
         # This runs inside the incumbent's transaction; returning here
         # leaves the incumbent's own insert untouched.

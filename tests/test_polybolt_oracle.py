@@ -529,3 +529,65 @@ def test_non_string_provider_error_code_never_crashes_the_stream(caplog):
         feed.accept({"op": "error", "code": 4201}, received_at=now)
     assert feed.status(now=now)["last_error"] == "provider_error"
     assert "provider_code=None" in caplog.text
+
+
+def keyed_stream():
+    return PolyBoltTWAP(
+        api_key="key", secret="secret", passphrase="passphrase",
+        chainlink_api_key="dummy-chainlink-username",
+    )
+
+
+def test_polybolt_auth_frame_carries_chainlink_key_when_configured():
+    frame = keyed_stream()._auth_frame()
+    # The venue's contract takes the key as a top-level sibling of the
+    # "auth" object, in exactly one spelling; the CLOB trio is
+    # untouched inside "auth".
+    assert frame["chainlink_api_key"] == "dummy-chainlink-username"
+    assert "chainlinkApiKey" not in frame
+    assert frame["op"] == "auth"
+    assert frame["auth"] == {
+        "apiKey": "key", "secret": "secret", "passphrase": "passphrase",
+    }
+
+
+def test_polybolt_auth_frame_omits_chainlink_key_when_absent():
+    frame = stream()._auth_frame()
+    assert "chainlink_api_key" not in frame
+    assert "chainlinkApiKey" not in frame
+    blank = PolyBoltTWAP(
+        api_key="key", secret="secret", passphrase="passphrase",
+        chainlink_api_key="  ",
+    )
+    assert not blank.chainlink_key_configured
+    assert "chainlink_api_key" not in blank._auth_frame()
+
+
+def test_polybolt_subscribe_frame_pins_chainlink_only_when_keyed():
+    keyed = keyed_stream()._subscribe_frame()
+    assert len(keyed["subscriptions"]) == 4
+    for sub in keyed["subscriptions"]:
+        assert sub["channel"] == CHANNEL
+        assert sub["filter"]["provider"] == "chainlink"
+        assert sub["filter"]["window_seconds"] == 60
+    unkeyed = stream()._subscribe_frame()
+    assert len(unkeyed["subscriptions"]) == 4
+    for sub in unkeyed["subscriptions"]:
+        assert sub["channel"] == CHANNEL
+        assert "provider" not in sub["filter"]
+
+
+def test_chainlink_api_key_setting_loads_from_env(monkeypatch):
+    from parlay_bot.config import Settings
+
+    monkeypatch.setenv("CHAINLINK_API_KEY", "dummy-chainlink-username")
+    settings = Settings(_env_file=None)
+    assert settings.chainlink_api_key is not None
+    assert (
+        settings.chainlink_api_key.get_secret_value()
+        == "dummy-chainlink-username"
+    )
+    # The value is a secret: it must never render in the repr.
+    assert "dummy-chainlink-username" not in repr(settings.chainlink_api_key)
+    monkeypatch.delenv("CHAINLINK_API_KEY")
+    assert Settings(_env_file=None).chainlink_api_key is None

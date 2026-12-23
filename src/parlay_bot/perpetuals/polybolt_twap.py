@@ -2,8 +2,9 @@
 
 Official v2 reference channel: price.crypto.twap, 60-second Chainlink only.
 Never substitute a perp candle, RTDS, ordinary price.crypto or stale snapshots.
-CLOB API credentials are required. The digest is of transport-received data,
-NOT a signed oracle attestation.
+CLOB API credentials are required. Chainlink-served subscriptions also
+require a Chainlink Data Streams key in the auth frame (see _auth_frame).
+The digest is of transport-received data, NOT a signed oracle attestation.
 """
 from __future__ import annotations
 
@@ -76,8 +77,17 @@ class PolyBoltTWAP:
     """Read-only, bounded verified TWAP snapshots. No account/order actions."""
 
     def __init__(self, *, api_key: str | None, secret: str | None,
-                 passphrase: str | None):
+                 passphrase: str | None,
+                 chainlink_api_key: str | None = None):
         self._creds = (api_key, secret, passphrase)
+        # Chainlink Data Streams key (the value the Chainlink app
+        # labels "Username"). Since 2026-11-30 the venue admits
+        # Chainlink-served subscriptions (TWAP included) only on a
+        # connection whose first auth frame carried this key as the
+        # top-level chainlink_api_key field; without it every TWAP
+        # subscription is refused with chainlink_key_required. Held
+        # only to build the auth frame; never logged or exposed.
+        self._chainlink_api_key = chainlink_api_key
         self._ticks: dict[str, deque[TWAPTick]] = {
             asset: deque(maxlen=220) for asset in ASSETS
         }
@@ -112,6 +122,57 @@ class PolyBoltTWAP:
     @property
     def configured(self) -> bool:
         return all(isinstance(x, str) and bool(x.strip()) for x in self._creds)
+
+    @property
+    def chainlink_key_configured(self) -> bool:
+        return (
+            isinstance(self._chainlink_api_key, str)
+            and bool(self._chainlink_api_key.strip())
+        )
+
+    def _auth_frame(self) -> dict:
+        """The connection's first frame, per the venue's contract.
+
+        CLOB credentials ride under "auth"; a configured Chainlink
+        key rides as the top-level sibling field chainlink_api_key
+        (the contract also accepts chainlinkApiKey, but sending both
+        spellings is a bad_op, so exactly one is ever sent). With no
+        key configured the frame is exactly what it was before the
+        key existed.
+        """
+        key, secret, passphrase = self._creds
+        frame: dict = {
+            "op": "auth", "rid": "rival-auth",
+            "auth": {
+                "apiKey": key, "secret": secret,
+                "passphrase": passphrase,
+            },
+        }
+        if self.chainlink_key_configured:
+            frame["chainlink_api_key"] = self._chainlink_api_key
+        return frame
+
+    def _subscribe_frame(self) -> dict:
+        """The TWAP subscription frame sent after auth.
+
+        With a Chainlink key configured, each filter also pins
+        provider "chainlink" as the venue's contract requires for
+        Chainlink-served channels. Without a key the filters are
+        exactly what they were before the key existed.
+        """
+        subscriptions = []
+        for asset in ASSETS:
+            filter_: dict = {
+                "symbol": asset.lower()+"usd",
+                "window_seconds": 60,
+            }
+            if self.chainlink_key_configured:
+                filter_["provider"] = "chainlink"
+            subscriptions.append({"channel": CHANNEL, "filter": filter_})
+        return {
+            "op": "subscribe", "rid": "rival-twap",
+            "subscriptions": subscriptions,
+        }
 
     @property
     def subscription_lost(self) -> bool:
@@ -446,14 +507,7 @@ class PolyBoltTWAP:
                     WS, max_size=65536, open_timeout=10,
                     ping_interval=None, close_timeout=4,
                 ) as socket:
-                    key, secret, passphrase = self._creds
-                    await socket.send(json.dumps({
-                        "op": "auth", "rid": "rival-auth",
-                        "auth": {
-                            "apiKey": key, "secret": secret,
-                            "passphrase": passphrase,
-                        },
-                    }))
+                    await socket.send(json.dumps(self._auth_frame()))
                     auth = json.loads(await asyncio.wait_for(socket.recv(), timeout=8))
                     if not isinstance(auth, dict):
                         self._last_error = "PolyBolt invalid auth response"
@@ -480,15 +534,7 @@ class PolyBoltTWAP:
                         return  # Invalid authorization won't fix itself on retry.
                     self.accept(auth)
                     _LOG.info("RivaL PolyBolt CLOB authentication verified")
-                    await socket.send(json.dumps({
-                        "op": "subscribe", "rid": "rival-twap",
-                        "subscriptions": [
-                            {"channel": CHANNEL, "filter": {
-                                "symbol": asset.lower()+"usd",
-                                "window_seconds": 60,
-                            }} for asset in ASSETS
-                        ],
-                    }))
+                    await socket.send(json.dumps(self._subscribe_frame()))
                     backoff = 1.
                     async for raw in socket:
                         self.accept(json.loads(raw))

@@ -277,6 +277,12 @@ class Settings(BaseSettings):
     polymarket_clob_api_key: SecretStr | None = Field(default=None)
     polymarket_clob_api_secret: SecretStr | None = Field(default=None)
     polymarket_clob_api_passphrase: SecretStr | None = Field(default=None)
+    # Chainlink Data Streams key (the value the Chainlink app labels
+    # "Username"), from CHAINLINK_API_KEY. Sent as chainlink_api_key in
+    # the PolyBolt auth frame so Chainlink-served TWAP subscriptions
+    # are admitted (venue requirement since 2026-11-30). Read-only
+    # feed auth only; never logged.
+    chainlink_api_key: SecretStr | None = Field(default=None)
 
     # Kalshi API credentials (key id + RSA private key PEM), used ONLY to
     # authenticate the read-only BRTI index websocket. No order actions.

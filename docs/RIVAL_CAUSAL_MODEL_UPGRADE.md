@@ -97,7 +97,7 @@ just to get a higher call volume.
 No orders, new paid API, or new Discord permissions are introduced.
 
 Polymarket's October 2026 developer changelog documents the licensed
-PolyBolt `price.crypto.twap` channel (CLOB credentials required). The older
+PolyBolt `price.crypto.twap` channel (CLOB credentials and a Chainlink Data Streams Username required). The older
 RTDS reference-price topics are legacy; they must not be presented as the
 new authoritative live adapter. This PR does not add either stream without
 verified access, timestamps and source-specific matching.

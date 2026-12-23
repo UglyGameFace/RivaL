@@ -14,9 +14,14 @@ from parlay_bot.research.contract_probability import (
 from parlay_bot.storage.hot import SQLiteHotStore
 from tests.test_polymarket_contract_research import notice
 
+USERNAME = "00000000-0000-4000-8000-000000000001"
+BTC_ACK = {"op": "subscribed", "channel": CHANNEL, "rid": "rival-twap-btc",
+           "provider": "chainlink"}
+
 
 def stream():
-    return PolyBoltTWAP(api_key="read-only-test", secret="secret", passphrase="passphrase")
+    return PolyBoltTWAP(api_key="read-only-test", secret="secret", passphrase="passphrase",
+                        chainlink_api_key=USERNAME)
 
 
 def snapshot(now, *, source="chainlink", symbol="btcusd"):
@@ -42,16 +47,150 @@ def validated_market(now):
     )
 
 
-def test_polybolt_connect_requires_three_clob_credentials():
-    assert not PolyBoltTWAP(api_key="abc", secret=None, passphrase="abc").configured
+def test_polybolt_requires_clob_and_chainlink_credentials():
+    assert not PolyBoltTWAP(api_key="abc", secret=None, passphrase="abc",
+                            chainlink_api_key=USERNAME).configured
+    for value in (None, "", "  ", "wrong-key", "a" * 64):
+        feed = PolyBoltTWAP(api_key="abc", secret="secret", passphrase="abc",
+                            chainlink_api_key=value)
+        assert not feed.configured
+        assert "CHAINLINK_API_KEY" in feed.status()["last_error"]
+        if value and value.strip():
+            assert value not in str(feed.status())
+            assert "UUID" in feed.status()["last_error"]
     assert stream().configured
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason,status", [
+    ("chainlink_key_required", 4010),
+    ("provider_required", 4011),
+    ("chainlink_not_entitled", 4012),
+])
+async def test_polybolt_host_settings_and_subscription(monkeypatch, tmp_path, caplog,
+                                                        reason, status):
+    import asyncio
+    import json
+
+    from parlay_bot.config import Settings
+    from parlay_bot.discord_app.bot import RivalDiscordClient
+    from parlay_bot.perpetuals import polybolt_twap
+
+    env = tmp_path / ".env"
+    env.write_text(f"CHAINLINK_API_KEY={USERNAME}\n")
+    monkeypatch.delenv("CHAINLINK_API_KEY", raising=False)
+    settings = Settings(
+        _env_file=env, rival_storage_backend="sqlite",
+        rival_db_path=str(tmp_path / "test.sqlite"),
+        polymarket_clob_api_key="test-clob-key", polymarket_clob_api_secret="test-secret",
+        polymarket_clob_api_passphrase="test-passphrase",
+    )
+    client = RivalDiscordClient(settings)
+    frames = []
+
+    class Socket:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def send(self, data):
+            frames.append(json.loads(data))
+
+        async def recv(self):
+            return json.dumps({"op": "authed"})
+
+        async def __aiter__(self):
+            yield json.dumps({"op": "error", "code": reason, "status": status})
+
+    monkeypatch.setattr(polybolt_twap, "connect", lambda *a, **kw: Socket())
+    try:
+        feed = client.polybolt
+        await asyncio.wait_for(feed.run(), timeout=2)
+        auth, *requests = frames
+        assert auth["chainlink_api_key"] == USERNAME
+        assert auth["auth"] == {"apiKey": "test-clob-key", "secret": "test-secret",
+                                "passphrase": "test-passphrase"}
+        assert requests == [
+            {"op": "subscribe", "rid": f"rival-twap-{asset}", "channel": CHANNEL,
+             "filter": {"provider": "chainlink", "window_seconds": 60, "symbol": asset + "usd"}}
+            for asset in ("btc", "eth", "sol", "xrp")
+        ]
+        assert reason in feed.status()["access_error"]
+        assert not feed.auth_rejected and not feed.status()["valid_twap_live"]
+        assert feed.status()["reconnects"] == 1
+        for value in [auth["chainlink_api_key"], *auth["auth"].values()]:
+            assert value not in caplog.text + str(feed.status()) + repr(settings)
+    finally:
+        await client.close()
+
+
+def test_partial_access_isolated_by_request_and_reset_on_reconnect(caplog):
+    now = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+    feed = stream()
+    feed.accept({"op": "authed"}, received_at=now)
+    denied = {"op": "error", "status": 4012, "rid": "rival-twap-eth",
+              "channel": CHANNEL, "message": USERNAME}
+    feed.accept(denied, received_at=now)
+    feed.accept(denied, received_at=now)
+    assert not feed.access_error and not feed.subscription_lost
+    assert not feed.status(now=now)["connected"]
+    feed.accept(BTC_ACK, received_at=now)
+    # Neither a late ack for a denied asset nor a tick without an ack is trusted.
+    feed.accept({**BTC_ACK, "rid": "rival-twap-eth"}, received_at=now)
+    assert feed.accept(snapshot(now, symbol="ethusd"), received_at=now) == 0
+    assert feed.accept({**snapshot(now, symbol="solusd"), "seq": 2}, received_at=now) == 0
+    assert feed.accept({**snapshot(now), "seq": 3}, received_at=now) == 12
+    state = feed.status(now=now)
+    assert state["assets_denied"] == ["ETH"]
+    assert state["assets_fresh"] == ["BTC"] and state["valid_twap_live"]
+    assert USERNAME not in str(state) + caplog.text
+    assert feed.reference(validated_market(now), now=now) is not None
+    market = replace(validated_market(now), asset="ETH")
+    assert feed.reference_diagnostic(market, now=now) == (None, "chainlink_not_entitled")
+    feed.reset()
+    assert not feed.status(now=now)["assets_denied"]
+    feed.accept({"op": "authed"}, received_at=now)
+    feed.accept({**BTC_ACK, "rid": "rival-twap-eth"}, received_at=now)
+    assert feed.accept(snapshot(now, symbol="ethusd"), received_at=now) == 12
+    assert feed.status(now=now)["assets_fresh"] == ["ETH"]
+
+
+def test_all_four_refused_stops_worker_and_redacts_errors(caplog):
+    feed = stream()
+    feed.accept({"op": "authed"})
+    for asset in ("btc", "eth", "sol", "xrp"):
+        assert not feed.subscription_lost
+        feed.accept({"op": "error", "code": "chainlink_not_entitled",
+                     "rid": f"rival-twap-{asset}"})
+    assert feed.subscription_lost and not feed.auth_rejected
+    assert "chainlink_not_entitled" in feed.access_error
+    assert feed.status()["assets_denied"] == ["BTC", "ETH", "SOL", "XRP"]
+    stream().accept({"op": "error", "code": USERNAME})
+    assert USERNAME not in caplog.text
+
+
+def test_only_requested_chainlink_twap_is_accepted():
+    now = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+    feed = stream()
+    feed.accept({"op": "authed"}, received_at=now)
+    feed.accept({**BTC_ACK, "rid": "unknown"}, received_at=now)
+    assert not feed.status(now=now)["connected"]
+    feed.accept(BTC_ACK, received_at=now)
+    bad = snapshot(now)
+    bad["payload"]["window_seconds"] = 30
+    assert feed.accept(bad, received_at=now) == 0
+    feed.accept({**BTC_ACK, "provider": "pyth"}, received_at=now)
+    assert "Unexpected provider" in feed.access_error
+    assert not feed.status(now=now)["valid_twap_live"]
 
 
 def test_chainlink_twap_source_creates_real_threshold_features_and_math(tmp_path):
     now = datetime(2026, 10, 30, 12, 2, 30, tzinfo=UTC)
     feed = stream()
     feed.accept({"op": "authed", "rid": "a1"}, received_at=now)
-    feed.accept({"op": "subscribed", "channel": CHANNEL}, received_at=now)
+    feed.accept(BTC_ACK, received_at=now)
     assert feed.accept(snapshot(now), received_at=now) == 12
     market = validated_market(now)
     reference = feed.reference(market, now=now)
@@ -89,12 +228,12 @@ def test_feed_disagreement_stale_snapshots_and_sequence_gaps_cannot_train():
     market = validated_market(now)
     feed = stream()
     feed.accept({"op": "authed"}, received_at=now)
-    feed.accept({"op": "subscribed", "channel": CHANNEL}, received_at=now)
+    feed.accept(BTC_ACK, received_at=now)
     assert feed.accept(snapshot(now, source="pyth"), received_at=now) == 0
     assert feed.reference(market, now=now) is None
     feed.reset()
     feed.accept({"op": "authed"}, received_at=now)
-    feed.accept({"op": "subscribed", "channel": CHANNEL}, received_at=now)
+    feed.accept(BTC_ACK, received_at=now)
     feed.accept(snapshot(now), received_at=now)
     assert feed.reference(market, now=now) is not None
     assert feed.reference(market, now=now+timedelta(seconds=9)) is None
@@ -114,12 +253,12 @@ def test_unsupported_twap_payload_never_substitutes_unrelated_asset():
     now = datetime(2026, 10, 30, 12, 2, 30, tzinfo=UTC)
     feed = stream()
     feed.accept({"op": "authed"}, received_at=now)
-    feed.accept({"op": "subscribed", "channel": CHANNEL}, received_at=now)
+    feed.accept(BTC_ACK, received_at=now)
     assert feed.accept(snapshot(now, symbol="dogeusd"), received_at=now) == 0
     assert feed.reference(validated_market(now), now=now) is None
     feed.reset()
     feed.accept({"op": "authed"}, received_at=now)
-    feed.accept({"op": "subscribed", "channel": CHANNEL}, received_at=now)
+    feed.accept(BTC_ACK, received_at=now)
     altered = snapshot(now)
     altered["payload"]["data"][0]["full_accuracy_value"] = "nan"
     assert feed.accept(altered, received_at=now) == 11
@@ -163,7 +302,7 @@ def test_polybolt_health_reports_real_twap_not_just_configuration():
     feed.accept({"op": "authed"}, received_at=now)
     assert feed.status(now=now)["authenticated"] is True
     assert feed.status(now=now)["valid_twap_live"] is False
-    feed.accept({"op": "subscribed", "channel": CHANNEL}, received_at=now)
+    feed.accept(BTC_ACK, received_at=now)
     assert feed.status(now=now)["connected"] is True
     assert feed.status(now=now)["valid_twap_live"] is False
     assert feed.accept(snapshot(now), received_at=now) == 12
@@ -217,7 +356,7 @@ async def test_worker_marks_itself_terminal_when_login_is_rejected(monkeypatch):
 def _live_feed(now, snap=None):
     feed = stream()
     feed.accept({"op": "authed"}, received_at=now)
-    feed.accept({"op": "subscribed", "channel": CHANNEL}, received_at=now)
+    feed.accept(BTC_ACK, received_at=now)
     feed.accept(snapshot(now) if snap is None else snap, received_at=now)
     return feed
 
@@ -296,7 +435,7 @@ def _boundary_feed():
     boundary = datetime.fromtimestamp(BOUNDARY, UTC)
     feed = stream()
     feed.accept({"op": "authed"}, received_at=boundary)
-    feed.accept({"op": "subscribed", "channel": CHANNEL},
+    feed.accept(BTC_ACK,
                 received_at=boundary)
     return feed, boundary
 
@@ -419,7 +558,7 @@ def test_provider_error_marks_subscription_lost_for_the_worker():
     now = datetime(2026, 12, 21, 17, 50, 20, tzinfo=UTC)
     feed = stream()
     feed.accept({"op": "authed"}, received_at=now)
-    feed.accept({"op": "subscribed", "channel": CHANNEL}, received_at=now)
+    feed.accept(BTC_ACK, received_at=now)
     assert feed.subscription_lost is False
     feed.accept(
         {"op": "error", "code": "unsupported-provider-message"},
@@ -473,12 +612,13 @@ async def test_worker_reconnects_after_provider_error_clears_subscription(
         now = datetime.now(UTC)
         if len(attempts) == 1:
             return Socket([
-                {"op": "subscribed", "channel": CHANNEL},
+                BTC_ACK,
                 snapshot(now),
                 {"op": "error", "code": "unsupported-provider-message"},
             ])
         return Socket([
-            {"op": "subscribed", "channel": CHANNEL},
+            {"op": "error", "rid": "rival-twap-eth", "code": "chainlink_not_entitled"},
+            BTC_ACK,
             snapshot(now),
         ])
 
@@ -488,13 +628,15 @@ async def test_worker_reconnects_after_provider_error_clears_subscription(
     try:
         deadline = _asyncio.get_running_loop().time() + 10
         while _asyncio.get_running_loop().time() < deadline:
-            if len(attempts) >= 2 and feed.status()["connected"]:
+            if len(attempts) >= 2 and feed.status()["valid_twap_live"]:
                 break
             await _asyncio.sleep(0.05)
         assert len(attempts) >= 2, (
             "worker never reconnected after the provider error ended "
             "its subscription")
         assert feed.status()["connected"] is True
+        assert feed.status()["assets_denied"] == ["ETH"]
+        assert feed.status()["assets_fresh"] == ["BTC"]
     finally:
         worker.cancel()
         with pytest.raises(_asyncio.CancelledError):
@@ -507,7 +649,7 @@ def test_unlisted_provider_error_code_is_logged_verbatim(caplog):
     now = datetime(2026, 12, 21, 21, 14, 24, tzinfo=UTC)
     feed = stream()
     feed.accept({"op": "authed"}, received_at=now)
-    feed.accept({"op": "subscribed", "channel": CHANNEL}, received_at=now)
+    feed.accept(BTC_ACK, received_at=now)
     with caplog.at_level(_logging.WARNING, logger="parlay_bot.perpetuals.polybolt_twap"):
         feed.accept(
             {"op": "error", "code": "venue_specific_reason"},

@@ -1,6 +1,13 @@
 # RivaL ACTIVE_TASK — canonical execution plan
 
-Updated 2026-12-19. This checkpoint preserves independent work and its history.
+Updated 2026-12-22. This checkpoint preserves independent work and its history.
+
+## December 22 · Trading Desk price feed
+
+- Branch `fix/polybolt-chainlink-access` based on main `4cd9e6b1`. After #1086 and #1087 the client still omitted the Data Streams Username and provider required by PolyBolt. The original production rejection code remains unverified.
+- Read the host-only `CHAINLINK_API_KEY` at startup, send it at authentication and request Chainlink separately for each asset on one socket. Isolate per-asset refusals and report persistent access failures separately from CLOB login failures. Preserve decision thresholds and the existing price source.
+- Local checks passed for 315 targeted tests on SQLite and PostgreSQL 16 plus Ruff. Tests use synthetic credentials and simulated feed responses. No overlapping open PR or duplicate issue found. Unrelated work preserved.
+- Release verification requires main CI, matching Discloud source and recent price evidence. The read-only release report now counts assets with recent TWAP observations. Check private Runtime diagnostics for individual failures and verify new trigger reads before claiming recovery.
 
 ## December 19 · Composed replay and qualification
 

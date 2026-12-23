@@ -52,6 +52,29 @@ def _display_text(embeds) -> str:
     return "\n".join(parts)
 
 
+def _recent_twap_assets(store):
+    """Count recently recorded PolyBolt assets without opening a second feed."""
+    from datetime import UTC, datetime, timedelta
+
+    from parlay_bot.storage.query_scope import statement_timeout
+
+    now = datetime.now(UTC)
+    bounds = ((now - timedelta(seconds=120)).isoformat(), now.isoformat())
+    # The recorder writes UTC source timestamps. Restrict both index prefixes
+    # and the timestamp range, and never read prices or account details.
+    try:
+        with statement_timeout(2_000), store.connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(DISTINCT asset) AS recent FROM rival_settlement_index_ticks"
+                " WHERE venue='polymarket' AND asset IN ('BTC','ETH','SOL','XRP')"
+                " AND source_at BETWEEN ? AND ? AND received_at BETWEEN ? AND ?",
+                (*bounds, *bounds),
+            ).fetchone()
+            return row["recent"]
+    except Exception:  # noqa: BLE001 - missing recorder or timeout is unknown, never zero
+        return None
+
+
 def host_report():
     import asyncio
     import hashlib
@@ -104,6 +127,7 @@ def host_report():
         return panels, btc_lifecycle
 
     try:
+        output["twap_assets_120s"] = _recent_twap_assets(store)
         files = tuple("src/parlay_bot/discord_app/" + name + ".py"
                       for name in ("home", "performance_panels", "xmarket_status"))
         output["source_sha256"] = {p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
@@ -179,7 +203,11 @@ def checked_report(stdout: str, expected: dict) -> dict:
         scopes.append({"asset": asset, "horizon_minutes": horizon, **counts})
     if len({(s["asset"], s["horizon_minutes"]) for s in scopes}) != 12:
         raise ValueError("incomplete lifecycle read")
+    recent = report.get("twap_assets_120s")
+    if recent is not None and (type(recent) is not int or not 0 <= recent <= 4):
+        raise ValueError("invalid TWAP count")
     return {"read_only": True, "proves_edge": False, "scopes": scopes,
+            "twap_assets_120s": recent,
             "panels": {k: {n: panels[k][n] for n in (
                 "embeds", "characters", "xmarket_absent")}
                 for k in ("models",)}}
@@ -194,6 +222,7 @@ def main() -> int:
     expected = {p: hashlib.sha256((root / p).read_bytes()).hexdigest() for p in FILES}
     program = ("import json\n" + f"WORKBENCH_FIELD = {WORKBENCH_FIELD!r}\n"
                + inspect.getsource(_display_text) + "\n"
+               + inspect.getsource(_recent_twap_assets) + "\n"
                + inspect.getsource(host_report)) + (
         f"\nprint({MARKER!r}+json.dumps(host_report()))\n")
     encoded = base64.b64encode(gzip.compress(program.encode())).decode()

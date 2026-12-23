@@ -2,7 +2,7 @@
 
 ## Official source integration
 
-Official Polymarket [PolyBolt WebSocket](https://docs.polymarket.com/api-reference/live-data/overview) runs at `wss://ws-live-v2.polymarket.com/ws`. The `price.crypto.twap` channel returns 60-second Chainlink BTC/ETH/SOL/XRP TWAP prices, **not** cryptocurrency perpetual futures or tradeable YES prices. Auth uses the *three CLOB API credentials* (key, secret, passphrase), never a wallet private key.
+Official Polymarket [PolyBolt WebSocket](https://docs.polymarket.com/api-reference/live-data/overview) runs at `wss://ws-live-v2.polymarket.com/ws`. The `price.crypto.twap` channel returns 60-second Chainlink BTC/ETH/SOL/XRP TWAP prices, **not** cryptocurrency perpetual futures or tradeable YES prices. Authentication requires the three CLOB credentials and the Chainlink Data Streams Username.
 
 Configure only in the **Discloud environment**, not GitHub code, DMs, logs or public files:
 
@@ -11,11 +11,12 @@ RIVAL_POLYBOLT_ENABLED=true
 POLYMARKET_CLOB_API_KEY=<your authenticated CLOB API key>
 POLYMARKET_CLOB_API_SECRET=<your authenticated CLOB API secret>
 POLYMARKET_CLOB_API_PASSPHRASE=<your CLOB API passphrase>
+CHAINLINK_API_KEY=<your Data Streams Username>
 ```
 
-The bot does **not** derive keys, access wallets, trade, share credentials or automate account registration. All three are required, and credentials must have permission to receive licensed PolyBolt quotes. Without them the new worker does not start and its status correctly says 'credentials needed'. Official auth rejection similarly leaves the feed inactive, preserving book-only studies. `/rival-tools status` (view: Runtime diagnostics) reports the actual configured/connected/fresh state without disclosing secrets.
+The bot does **not** derive keys, access wallets, trade, share credentials or automate account registration. All four are required, and credentials must have permission to receive licensed PolyBolt quotes. Without them the new worker does not start and its status correctly says 'credentials needed'. Official auth rejection similarly leaves the feed inactive, preserving book-only studies. `/rival-tools status` (view: Runtime diagnostics) reports the actual configured/connected/fresh state without disclosing secrets.
 
-A single read-only socket authenticates, subscribes to 60-second Chainlink TWAPs for four coins, validates exact source, channel, symbol, timestamps, sequence continuity and dropped frames. Missing sequence numbers reset the volatility sample; reconnects reauthenticate, discard stale observations and use bounded backoff. Snapshots may supply at most the preceding two minutes and are **not** execution history. The ephemeral buffer is bounded, no tick-by-tick PostgreSQL writes.
+A single read-only socket authenticates and requests 60-second Chainlink TWAPs separately for four coins. A denial for one coin leaves the other approved subscriptions running. The receiver validates the acknowledgement, source, channel, symbol, timestamps, sequence continuity and dropped frames. Missing sequence numbers reset the volatility sample. Reconnects reauthenticate, discard stale observations and use bounded backoff. Snapshots supply the preceding two minutes of prices. The optional settlement recorder periodically stores the newest accepted observation for each asset.
 
 The PolyBolt cache supplies a reference only when the current, published Polymarket event has the matching Chainlink TWAP source and published 60-second rule, a verified opening price-to-beat, a recently observed TWAP (<=8 seconds old), fresh matching contract books and a valid settlement window. The last ~120 seconds of original same-source 60s TWAP is sampled in non-overlapping ten-second steps and converted into an exploratory *remaining-to-expiry* volatility estimate. Thin, constant, stale, wrong-source or gapped feeds abstain. The sha256 stored is a digest of provider-delivered data over TLS, **not a cryptographically signed Chainlink proof**; these data still require independent hosted observation for production validation.
 

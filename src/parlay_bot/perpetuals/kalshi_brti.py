@@ -349,9 +349,14 @@ class KalshiBRTI:
             self._reconnects += 1
             try:
                 headers = kalshi_auth_headers(self._key_id, self._pem)
+                # compression=None: permessage-deflate inflation runs
+                # synchronously on the event loop inside the library's
+                # receive path (measured in the loop watchdog's stall
+                # samples, 2026-12-23); frames are identical uncompressed.
                 async with connect(
                         WS_URL, additional_headers=headers, max_size=65536,
                         open_timeout=10, ping_interval=10, close_timeout=4,
+                        compression=None,
                 ) as socket:
                     await socket.send(json.dumps({
                         "id": 1, "cmd": "subscribe",

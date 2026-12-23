@@ -575,10 +575,15 @@ class StreamingBookHub:
                     # backoff below instead of opening an unauthenticated socket.
                     token, endpoint = await fetch_kucoin_bullet_token()
                     connect_url = f"{endpoint}?token={token}&connectId={uuid.uuid4().hex}"
+                # compression=None: permessage-deflate inflation runs
+                # synchronously on the event loop inside the library's
+                # receive path (measured in the loop watchdog's stall
+                # samples, 2026-12-23); frames are identical uncompressed.
                 async with websockets.connect(
                     connect_url, open_timeout=10, close_timeout=5,
                     ping_interval=20, ping_timeout=20,
                     max_size=1_048_576, max_queue=32,
+                    compression=None,
                 ) as socket:
                     self._connected[venue] = True
                     self._blocked_until[venue] = None
@@ -726,10 +731,13 @@ class StreamingBookHub:
         while True:
             backoff_override = 0.0
             try:
+                # compression=None: see the quote socket above —
+                # deflate inflation must not run on the event loop.
                 async with websockets.connect(
                     url, open_timeout=10, close_timeout=5,
                     ping_interval=20, ping_timeout=20,
                     max_size=1_048_576, max_queue=64,
+                    compression=None,
                 ) as socket:
                     attempts = 0
                     if subscribe is not None:

@@ -729,6 +729,7 @@ class RivalDiscordClient(discord.Client):
             api_key=secret_value(settings.polymarket_clob_api_key),
             secret=secret_value(settings.polymarket_clob_api_secret),
             passphrase=secret_value(settings.polymarket_clob_api_passphrase),
+            chainlink_api_key=secret_value(settings.chainlink_api_key),
         )
         self._polybolt_task: asyncio.Task[None] | None = None
         # Settlement-index recording for the fair-value pre-test: persist

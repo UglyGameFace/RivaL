@@ -3561,6 +3561,9 @@ class RivalDiscordClient(discord.Client):
             polymarket_composed as _composed,
         )
         from parlay_bot.perpetuals import (
+            polymarket_composite_shadow as _composite_shadow,
+        )
+        from parlay_bot.perpetuals import (
             polymarket_learner_race as _learner_race,
         )
         from parlay_bot.perpetuals import polymarket_tournament as _tournament
@@ -3581,6 +3584,8 @@ class RivalDiscordClient(discord.Client):
             self.store,
             entry_price_cap_enabled=bool(
                 self.settings.rival_composed_entry_price_cap_enabled))
+        composite_shadow = _composite_shadow.CompositeShadowRecorder(
+            self.store)
         race = _learner_race.LearnerRaceRecorder(self.store)
         parity = _trigger_ws.TriggerParityRecorder(self.store)
         spot_parity = _trigger.TriggerSpotParityRecorder(self.store)
@@ -3600,6 +3605,7 @@ class RivalDiscordClient(discord.Client):
             await asyncio.to_thread(tournament.initialize)
             await asyncio.to_thread(tournament_slots.initialize)
             await asyncio.to_thread(composed.initialize)
+            await asyncio.to_thread(composite_shadow.initialize)
             await asyncio.to_thread(race.initialize)
             await asyncio.to_thread(parity.initialize)
             await asyncio.to_thread(spot_parity.initialize)
@@ -3614,6 +3620,9 @@ class RivalDiscordClient(discord.Client):
         health.note("trigger_loop", "initialize",
                     action="stores initialized; health writer live")
         self._composed_engine = composed
+        self._composite_shadow = composite_shadow
+        self._composite_shadow_enabled = bool(
+            self.settings.rival_composed_shadow_enabled)
         # S6: the live panel gates its headline call on this engine
         # while the callmaker flag is on (the service reads the flag
         # itself; with it off the engine reference is never used).
@@ -3627,6 +3636,12 @@ class RivalDiscordClient(discord.Client):
             bool(self.settings.rival_composed_engine_callmaker),
             bool(self.settings.rival_composed_entry_price_cap_enabled),
             _composed.MODEL, _composed.PROPOSER_MODEL)
+        _LOG.info(
+            "RivaL composite shadow (backup reference) enabled=%s "
+            "model=%s method=%s — segregated ledger only, no live "
+            "surface reads it",
+            self._composite_shadow_enabled, _composite_shadow.MODEL,
+            _composite_shadow.METHOD)
         if self._composed_enabled:
             self._spawn_worker(
                 self._composed_sweep_loop(composed, race),
@@ -4125,6 +4140,38 @@ class RivalDiscordClient(discord.Client):
                     _LOG.info(
                         "RivaL composed engine slug=%s decision=%s",
                         fire["slug"], decision)
+            # Backup-reference shadow (2026-12-23): the same base
+            # fire, scored a second time from the SpotReference
+            # composite in place of the TWAP reference, into the
+            # shadow's own segregated ledger. It runs whether the
+            # primary read succeeded or failed — the failure rows
+            # are the outage record, the success rows are the
+            # overlap the fallback proofs are measured on — and it
+            # is fully guarded: a shadow failure never reaches the
+            # read or the decision above, which are already recorded
+            # exactly as they would have been without it.
+            shadow = getattr(self, "_composite_shadow", None)
+            if (shadow is not None
+                    and getattr(self, "_composite_shadow_enabled",
+                                False)):
+                from parlay_bot.perpetuals.polymarket_trigger import (
+                    MODEL as _BASE_MODEL,
+                )
+                if fire["trigger_model"] == _BASE_MODEL:
+                    self._note_loop_health(
+                        "measure_trigger_fire", "composite_shadow",
+                        action=f"slug={fire['slug']}")
+                    shadow_state = await self._record_composite_shadow(
+                        shadow, fire=fire, notice=notice,
+                        reference=reference, primary_state=state,
+                        strike_source=strike_source)
+                    self._note_loop_health(
+                        "measure_trigger_fire", "composite_shadow",
+                        action=f"slug={fire['slug']} "
+                               f"state={shadow_state}")
+                    _LOG.info(
+                        "RivaL composite shadow slug=%s state=%s",
+                        fire["slug"], shadow_state)
         except Exception as exc:  # noqa: BLE001 - measurement only, never fatal
             _LOG.exception("RivaL trigger S2 measurement failed slug=%s",
                            fire.get("slug"))
@@ -4132,6 +4179,62 @@ class RivalDiscordClient(discord.Client):
                 "measure_trigger_fire", "measure_failed",
                 action=f"slug={fire.get('slug')}",
                 error=f"{type(exc).__name__}: {exc}")
+
+    async def _composite_snapshot(self, asset: str, opens: datetime):
+        """The SpotReference composite for one asset, whole: the
+        ``combine`` result (current median price, the trailing
+        one-minute median closes, source stamps and venues) or None
+        when the composite abstains. This is the production
+        composite's own access path — the same snapshots + combine
+        the spot-parity recorder's values come from — cached per
+        asset at the composite's ~10 s snapshot cadence so the
+        measurement rate never becomes venue request rate."""
+        from parlay_bot.perpetuals.spot_reference import combine
+
+        cache = getattr(self, "_composite_snapshot_cache", None)
+        if cache is None:
+            cache = self._composite_snapshot_cache = {}
+        now_mono = time.monotonic()
+        hit = cache.get(asset)
+        if hit is not None and now_mono - hit[0] < 10.0:
+            return hit[1]
+        value = None
+        try:
+            sources = await self.spot_reference.snapshots([asset])
+            value = combine(
+                sources.get(asset, {}), opens=opens,
+                now=datetime.now(UTC))
+        except Exception:  # noqa: BLE001 - shadow never breaks a fire
+            value = None
+        cache[asset] = (now_mono, value)
+        return value
+
+    async def _record_composite_shadow(self, shadow, *, fire, notice,
+                                       reference, primary_state,
+                                       strike_source) -> str:
+        """One backup-reference shadow record for a base-variant
+        fire: fetch the composite at the fire moment (skipped when
+        there is no notice to score against — the row then records
+        that absence), then record off the event loop. Fully
+        guarded; returns the recorded state or ``error``."""
+        try:
+            composite = None
+            if notice is not None:
+                composite = await self._composite_snapshot(
+                    fire["asset"], notice.issued)
+            return await asyncio.to_thread(
+                shadow.record_for_fire,
+                fire=fire, notice=notice, composite=composite,
+                primary_reference=reference,
+                primary_read_state=primary_state,
+                strike_source=strike_source,
+                entry_price_cap_enabled=bool(
+                    self.settings.rival_composed_entry_price_cap_enabled))
+        except Exception:  # noqa: BLE001 - shadow only, never fatal
+            _LOG.exception(
+                "RivaL composite shadow record failed slug=%s",
+                fire.get("slug"))
+            return "error"
 
     async def _trigger_spot_shadow(self, asset: str, window_start: int):
         """The shadow spot value for one trigger scope: the

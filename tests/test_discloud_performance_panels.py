@@ -29,6 +29,7 @@ def test_console_result_is_allowlisted_and_cannot_claim_a_deployment_from_stale_
     clean = probe.checked_report(probe.MARKER + json.dumps(report), report["source_sha256"])
     assert "never print" not in json.dumps(clean)
     assert clean["proves_edge"] is False
+    assert clean["twap_assets_120s"] is None
     with pytest.raises(ValueError):
         probe.checked_report(probe.MARKER + json.dumps(report), {"home.py": "b" * 64})
     with pytest.raises(ValueError):
@@ -36,6 +37,34 @@ def test_console_result_is_allowlisted_and_cannot_claim_a_deployment_from_stale_
     with pytest.raises(ValueError):
         probe.checked_report((probe.MARKER + json.dumps(report) + "\n") * 2,
                              report["source_sha256"])
+
+
+@pytest.mark.parametrize("bad", [True, -1, 5, "private output", 1.0])
+def test_twap_count_is_strictly_bounded(bad):
+    report = {**_report(), "twap_assets_120s": bad}
+    with pytest.raises(ValueError, match="invalid TWAP count"):
+        probe.checked_report(probe.MARKER + json.dumps(report), report["source_sha256"])
+
+
+def test_release_counts_recent_polybolt_assets_only(learning_store):
+    from datetime import UTC, datetime, timedelta
+
+    from parlay_bot.perpetuals.settlement_index import IndexTick, SettlementIndexRecorder
+
+    assert probe._recent_twap_assets(learning_store) is None
+    recorder = SettlementIndexRecorder(learning_store)
+    recorder.initialize()
+    assert probe._recent_twap_assets(learning_store) == 0
+    now = datetime.now(UTC)
+    for venue, asset, age in [("polymarket", "BTC", 30), ("polymarket", "BTC", 5),
+                              ("polymarket", "ETH", 1), ("polymarket", "SOL", 130),
+                              ("kalshi", "XRP", 5)]:
+        stamp = now - timedelta(seconds=age)
+        recorder.note(IndexTick(venue, asset, stamp, stamp, 1.0, None, "a" * 64))
+        assert recorder.flush() == 1
+    report = {**_report(), "twap_assets_120s": probe._recent_twap_assets(learning_store)}
+    checked = probe.checked_report(probe.MARKER + json.dumps(report), report["source_sha256"])
+    assert checked["twap_assets_120s"] == 2
 
 
 @pytest.mark.parametrize("problem", ["missing_scope", "xmarket_present", "write"])

@@ -89,8 +89,13 @@ def _polybolt_snapshot(now, *, seq=1):
     }
 
 
+BTC_ACK = {"op": "subscribed", "channel": CHANNEL, "rid": "rival-twap-btc",
+           "provider": "chainlink"}
+
+
 def _feed():
-    return PolyBoltTWAP(api_key="k", secret="s", passphrase="p")
+    return PolyBoltTWAP(api_key="k", secret="s", passphrase="p",
+                        chainlink_api_key="00000000-0000-4000-8000-000000000001")
 
 
 def test_polybolt_ticks_reach_the_recorder_only_with_a_sink(tmp_path):
@@ -99,7 +104,7 @@ def test_polybolt_ticks_reach_the_recorder_only_with_a_sink(tmp_path):
 
     bare = _feed()
     bare.accept({"op": "authed"}, received_at=now)
-    bare.accept({"op": "subscribed", "channel": CHANNEL}, received_at=now)
+    bare.accept(BTC_ACK, received_at=now)
     assert bare.accept(_polybolt_snapshot(now), received_at=now) == 12
     assert recorder.flush() == 0  # no sink wired: nothing is recorded
 
@@ -109,7 +114,7 @@ def test_polybolt_ticks_reach_the_recorder_only_with_a_sink(tmp_path):
         received_at=tick.received_at, value=tick.price, avg_60s=None,
         receipt_sha256=tick.receipt_sha256))
     wired.accept({"op": "authed"}, received_at=now)
-    wired.accept({"op": "subscribed", "channel": CHANNEL}, received_at=now)
+    wired.accept(BTC_ACK, received_at=now)
     assert wired.accept(_polybolt_snapshot(now), received_at=now) == 12
     # The batch's newest print per asset is what the throttle persists.
     assert recorder.flush() == 1
@@ -126,7 +131,7 @@ def test_a_failing_sink_never_breaks_the_stream(tmp_path):
 
     feed.tick_sink = broken
     feed.accept({"op": "authed"}, received_at=now)
-    feed.accept({"op": "subscribed", "channel": CHANNEL}, received_at=now)
+    feed.accept(BTC_ACK, received_at=now)
     assert feed.accept(_polybolt_snapshot(now), received_at=now) == 12
     assert feed.status(now=now)["accepted_twap_samples"] == 12
 

@@ -729,6 +729,7 @@ class RivalDiscordClient(discord.Client):
             api_key=secret_value(settings.polymarket_clob_api_key),
             secret=secret_value(settings.polymarket_clob_api_secret),
             passphrase=secret_value(settings.polymarket_clob_api_passphrase),
+            chainlink_api_key=secret_value(settings.chainlink_api_key),
         )
         self._polybolt_task: asyncio.Task[None] | None = None
         # Settlement-index recording for the fair-value pre-test: persist
@@ -1338,7 +1339,9 @@ class RivalDiscordClient(discord.Client):
             oracle_text = (
                 "PolyBolt TWAP: "
                 + (
-                    "LIVE verified oracle samples" if oracle_status["valid_twap_live"]
+                    "disabled" if not self.settings.rival_polybolt_enabled
+                    else "feed access blocked" if oracle_status["access_error"]
+                    else "LIVE verified oracle samples" if oracle_status["valid_twap_live"]
                     else "authenticated, awaiting fresh TWAP"
                     if oracle_status["connected"]
                     else "authenticated, awaiting subscription"
@@ -1349,6 +1352,9 @@ class RivalDiscordClient(discord.Client):
                 + "\nFresh Chainlink assets: "
                 + (", ".join(oracle_status["assets_fresh"])
                    if oracle_status["assets_fresh"] else "none verified")
+                + ("\nChainlink access denied (4012): "
+                   + ", ".join(oracle_status["assets_denied"])
+                   if oracle_status["assets_denied"] else "")
                 + "\nSource samples accepted since start: "
                 + str(oracle_status["accepted_twap_samples"])
                 + "\nLast valid source update: "
@@ -1850,12 +1856,12 @@ class RivalDiscordClient(discord.Client):
             )
             _LOG.info(
                 "RivaL PolyBolt read-only worker started; "
-                "CLOB credentials configured; awaiting authenticated price proof"
+                "CLOB and Chainlink configured, awaiting verified price samples"
             )
-        elif not self.polybolt.configured:
-            _LOG.info(
-                "RivaL oracle-v2 waiting for official PolyBolt CLOB API credentials; "
-                "book-only Polymarket research remains available"
+        elif self.settings.rival_polybolt_enabled and not self.polybolt.configured:
+            _LOG.warning(
+                "RivaL PolyBolt inactive: %s. Book-only research remains available",
+                self.polybolt.configuration_error,
             )
         if self._poly_research_task is None:
             self._poly_research_task = self._spawn_worker(
@@ -5534,6 +5540,9 @@ class RivalDiscordClient(discord.Client):
 
                     if not board_receipt.env_flag(board_receipt.ENABLED_ENV):
                         continue
+                if attr == "_polybolt_task" and self.polybolt.access_error:
+                    faults[f"worker:{name}"] = self.polybolt.access_error
+                    continue
                 if attr == "_polybolt_task" and self.polybolt.auth_rejected:
                     # Stopped on purpose: Polymarket rejected the credentials.
                     # Re-presenting them 3x an hour cannot help; it needs new

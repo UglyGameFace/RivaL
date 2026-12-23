@@ -243,7 +243,7 @@ class Settings(BaseSettings):
     rival_status_channel_id: int | None = Field(default=None)
 
     # Official licensed Polymarket PolyBolt Chainlink TWAP (NOT free CLOB book).
-    # Three CLOB credentials are used ONLY for the read-only live WS auth.
+    # Three CLOB credentials and the Data Streams Username are used only for WS auth.
     # Never use a private wallet key or create/place any trading orders.
     rival_polybolt_enabled: bool = Field(default=True)
 
@@ -277,6 +277,7 @@ class Settings(BaseSettings):
     polymarket_clob_api_key: SecretStr | None = Field(default=None)
     polymarket_clob_api_secret: SecretStr | None = Field(default=None)
     polymarket_clob_api_passphrase: SecretStr | None = Field(default=None)
+    chainlink_api_key: SecretStr | None = Field(default=None)
 
     # Kalshi API credentials (key id + RSA private key PEM), used ONLY to
     # authenticate the read-only BRTI index websocket. No order actions.

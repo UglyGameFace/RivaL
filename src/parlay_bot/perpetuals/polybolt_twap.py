@@ -2,7 +2,7 @@
 
 Official v2 reference channel: price.crypto.twap, 60-second Chainlink only.
 Never substitute a perp candle, RTDS, ordinary price.crypto or stale snapshots.
-CLOB API credentials are required. The digest is of transport-received data,
+CLOB credentials and the Data Streams Username are required. The digest is of transport-received data,
 NOT a signed oracle attestation.
 """
 from __future__ import annotations
@@ -28,8 +28,22 @@ WS = "wss://ws-live-v2.polymarket.com/ws"
 CHANNEL = "price.crypto.twap"
 ASSETS = ("BTC", "ETH", "SOL", "XRP")
 SYMBOLS = {asset.lower()+"usd": asset for asset in ASSETS}
+_REQUEST_ASSETS = {f"rival-twap-{asset.lower()}": asset for asset in ASSETS}
+_USERNAME = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 MAX_AGE = timedelta(seconds=8)
 MAX_SAMPLE_AGE = timedelta(minutes=3)
+# These rejections require a configuration or access change. Repeating
+# the same request indefinitely can mask a feed outage behind a valid login.
+_ACCESS_ERRORS = {
+    "chainlink_key_required": "Check CHAINLINK_API_KEY (Data Streams Username)",
+    "provider_required": "Check the deployed Chainlink subscription filter",
+    "chainlink_not_entitled": "Verify Chainlink feed access for this Data Streams Username",
+}
+_ACCESS_STATUS = {
+    4010: "chainlink_key_required",
+    4011: "provider_required",
+    4012: "chainlink_not_entitled",
+}
 # Boundary-tick strike fallback (2026-12-15, faults #1/#2 of the full
 # audit): Gamma's price-to-beat is definitionally the Chainlink
 # TWAP-60s at the window boundary, and it measured exactly equal to
@@ -76,8 +90,10 @@ class PolyBoltTWAP:
     """Read-only, bounded verified TWAP snapshots. No account/order actions."""
 
     def __init__(self, *, api_key: str | None, secret: str | None,
-                 passphrase: str | None):
+                 passphrase: str | None, chainlink_api_key: str | None = None):
         self._creds = (api_key, secret, passphrase)
+        self._chainlink_api_key = (chainlink_api_key or "").strip()
+        self.access_error: str | None = None
         self._ticks: dict[str, deque[TWAPTick]] = {
             asset: deque(maxlen=220) for asset in ASSETS
         }
@@ -91,7 +107,8 @@ class PolyBoltTWAP:
         }
         self._sequence: int | None = None
         self._authenticated = False
-        self._subscribed = False
+        self._subscribed: set[str] = set()
+        self._denied: set[str] = set()
         self._subscription_lost = False
         self._healthy_since: datetime | None = None
         self._last_error = "not connected"
@@ -110,8 +127,18 @@ class PolyBoltTWAP:
         self.tick_sink = None
 
     @property
+    def configuration_error(self) -> str | None:
+        if not all(isinstance(x, str) and x.strip() for x in self._creds):
+            return "CLOB API credentials needed"
+        if not self._chainlink_api_key:
+            return "CHAINLINK_API_KEY needed (Data Streams Username)"
+        if not _USERNAME.fullmatch(self._chainlink_api_key):
+            return "CHAINLINK_API_KEY must be the Data Streams Username (UUID)"
+        return None
+
+    @property
     def configured(self) -> bool:
-        return all(isinstance(x, str) and bool(x.strip()) for x in self._creds)
+        return self.configuration_error is None
 
     @property
     def subscription_lost(self) -> bool:
@@ -123,7 +150,8 @@ class PolyBoltTWAP:
 
     def reset(self) -> None:
         self._sequence = None
-        self._subscribed = False
+        self._subscribed.clear()
+        self._denied.clear()
         self._subscription_lost = False
         self._authenticated = False
         self._healthy_since = None
@@ -138,15 +166,16 @@ class PolyBoltTWAP:
         checked = checked.astimezone(UTC)
         fresh = [
             asset for asset in ASSETS
-            if self._ticks[asset]
+            if asset in self._subscribed and self._ticks[asset]
             and timedelta(0) <= checked-self._ticks[asset][-1].observed_at <= MAX_AGE
         ]
         return {
             "configured": self.configured,
-            "connected": self._authenticated and self._subscribed,
+            "connected": self._authenticated and bool(self._subscribed),
             "authenticated": self._authenticated,
             "channel": CHANNEL,
             "assets_fresh": fresh,
+            "assets_denied": [asset for asset in ASSETS if asset in self._denied],
             "valid_twap_live": bool(self._authenticated and self._subscribed and fresh),
             "accepted_twap_samples": self._valid_observations,
             "last_valid_twap_at": (
@@ -155,7 +184,8 @@ class PolyBoltTWAP:
             "auth_at": self._auth_at.isoformat() if self._auth_at else None,
             "auth_rejected": self.auth_rejected,
             "reconnects": self._reconnects,
-            "last_error": self._last_error,
+            "last_error": self.access_error or self.configuration_error or self._last_error,
+            "access_error": self.access_error,
             "model_approved": False,
         }
 
@@ -168,6 +198,8 @@ class PolyBoltTWAP:
         if not isinstance(message, dict):
             raise TypeError("invalid PolyBolt frame")
         operation = message.get("op")
+        rid = message.get("rid")
+        requested = _REQUEST_ASSETS.get(rid) if isinstance(rid, str) else None
         if operation == "authed":
             self._authenticated = True
             self._auth_at = received
@@ -175,12 +207,34 @@ class PolyBoltTWAP:
             return 0
         if operation == "error":
             raw_code = message.get("code")
+            status = message.get("status")
+            access_code = (
+                raw_code if isinstance(raw_code, str) and raw_code in _ACCESS_ERRORS
+                else _ACCESS_STATUS.get(status) if type(status) is int else None
+            )
+            if access_code:
+                # A feed refusal leaves the connection and other feeds intact.
+                # Unattributed refusals cannot safely be assigned to one asset.
+                if (access_code == "chainlink_not_entitled" and requested
+                        and self._authenticated):
+                    self._denied.add(requested)
+                    self._subscribed.discard(requested)
+                    self._ticks[requested].clear()
+                    _LOG.warning("RivaL PolyBolt chainlink_not_entitled (4012) asset=%s",
+                                 requested)
+                    if len(self._denied) < len(ASSETS):
+                        return 0
+                self._subscribed.clear()
+                self._subscription_lost = True
+                self.access_error = f"{access_code} — {_ACCESS_ERRORS[access_code]}"
+                _LOG.warning("RivaL PolyBolt stopped: %s", self.access_error)
+                return 0
             code = raw_code if raw_code in (
                 "auth_invalid", "auth_required", "auth_unavailable",
                 "bad_filter", "bad_channel", "sub_limit", "rate_limited",
             ) else "provider_error"
             self._last_error = code
-            self._subscribed = False
+            self._subscribed.clear()
             self._subscription_lost = True
             if code in ("auth_invalid", "auth_required"):
                 # Not authenticated any more: status must not say so.
@@ -195,6 +249,8 @@ class PolyBoltTWAP:
                 raw_code if isinstance(raw_code, str)
                 and 0 < len(raw_code) <= 64
                 and raw_code.isprintable()
+                and not any(value and value in raw_code
+                            for value in (*self._creds, self._chainlink_api_key))
                 else None
             )
             _LOG.warning(
@@ -205,11 +261,17 @@ class PolyBoltTWAP:
             return 0
         if operation == "subscribed":
             if message.get("channel") == CHANNEL and self._authenticated:
-                if not self._subscribed:
-                    _LOG.info(
-                        "RivaL PolyBolt Chainlink TWAP subscription accepted"
-                    )
-                self._subscribed = True
+                if message.get("provider", "chainlink") != "chainlink":
+                    self._subscribed.clear()
+                    self._subscription_lost = True
+                    self.access_error = "Unexpected provider for Chainlink TWAP"
+                    _LOG.warning("RivaL PolyBolt stopped: %s", self.access_error)
+                    return 0
+                if not requested or requested in self._denied:
+                    return 0
+                self._subscribed.add(requested)
+                _LOG.info("RivaL PolyBolt Chainlink TWAP subscription accepted for %s",
+                          requested)
                 self._subscription_lost = False
             return 0
         if message.get("channel") != CHANNEL or not self._authenticated:
@@ -234,9 +296,13 @@ class PolyBoltTWAP:
         if not isinstance(payload, dict):
             return 0
         symbol = payload.get("symbol")
-        if symbol not in SYMBOLS or payload.get("source") != "chainlink":
+        if (not isinstance(symbol, str) or symbol not in SYMBOLS
+                or payload.get("source") != "chainlink"
+                or payload.get("window_seconds", 60) != 60):
             return 0
         asset = SYMBOLS[symbol]
+        if asset not in self._subscribed:
+            return 0
         batch = payload.get("data") if message.get("snapshot") else [payload]
         if not isinstance(batch, list) or len(batch) > 150:
             return 0
@@ -349,7 +415,7 @@ class PolyBoltTWAP:
 
         Returns ``(reference, None)`` on success and ``(None, reason)``
         on failure, where reason names the exact condition that failed
-        (``stream_not_ready``, ``notice_scope``, ``notice_incomplete``,
+        (``stream_not_ready``, ``chainlink_not_entitled``, ``notice_scope``, ``notice_incomplete``,
         ``rules_mismatch``, ``too_few_ticks``, ``tick_stale``,
         ``tick_ahead``, ``quote_misaligned``, ``span_insufficient``,
         ``window_remaining``, ``volatility_invalid``,
@@ -366,10 +432,12 @@ class PolyBoltTWAP:
         if current.utcoffset() is None:
             return None, "clock_unaware"
         current = current.astimezone(UTC)
-        if not self._authenticated or not self._subscribed:
-            return None, "stream_not_ready"
         if notice.asset not in ASSETS or notice.horizon not in (5, 15, 60):
             return None, "notice_scope"
+        if notice.asset in self._denied:
+            return None, "chainlink_not_entitled"
+        if not self._authenticated or notice.asset not in self._subscribed:
+            return None, "stream_not_ready"
         if not notice.price_to_beat or not notice.resolution_source:
             return None, "notice_incomplete"
         source = notice.resolution_source.lower()
@@ -429,8 +497,7 @@ class PolyBoltTWAP:
 
     async def run(self) -> None:
         """Single authenticated stream with explicit reauth and bounded backoff."""
-        if not self.configured:
-            self._last_error = "CLOB API credentials not configured"
+        if not self.configured or self.auth_rejected or self.access_error:
             return
         backoff = 1.
         while True:
@@ -449,6 +516,7 @@ class PolyBoltTWAP:
                     key, secret, passphrase = self._creds
                     await socket.send(json.dumps({
                         "op": "auth", "rid": "rival-auth",
+                        "chainlink_api_key": self._chainlink_api_key,
                         "auth": {
                             "apiKey": key, "secret": secret,
                             "passphrase": passphrase,
@@ -461,6 +529,10 @@ class PolyBoltTWAP:
                         return
                     if auth.get("op") != "authed":
                         code = auth.get("code")
+                        if auth.get("op") == "error":
+                            self.accept(auth)
+                            if self.access_error:
+                                return
                         if code == "auth_unavailable":
                             self._last_error = "PolyBolt auth temporarily unavailable"
                             raise _TransientAuthUnavailable
@@ -480,18 +552,22 @@ class PolyBoltTWAP:
                         return  # Invalid authorization won't fix itself on retry.
                     self.accept(auth)
                     _LOG.info("RivaL PolyBolt CLOB authentication verified")
-                    await socket.send(json.dumps({
-                        "op": "subscribe", "rid": "rival-twap",
-                        "subscriptions": [
-                            {"channel": CHANNEL, "filter": {
+                    # PolyBolt echoes the request ID on both success and error.
+                    # One request per feed lets a partial entitlement work.
+                    for rid, asset in _REQUEST_ASSETS.items():
+                        await socket.send(json.dumps({
+                            "op": "subscribe", "rid": rid, "channel": CHANNEL,
+                            "filter": {
                                 "symbol": asset.lower()+"usd",
+                                "provider": "chainlink",
                                 "window_seconds": 60,
-                            }} for asset in ASSETS
-                        ],
-                    }))
-                    backoff = 1.
+                            },
+                        }))
                     async for raw in socket:
-                        self.accept(json.loads(raw))
+                        if self.accept(json.loads(raw)):
+                            backoff = 1.
+                        if self.access_error:
+                            return
                         # Auth required/errors are not endlessly retried.
                         if self._last_error in ("auth_invalid", "auth_required"):
                             _LOG.warning("RivaL PolyBolt source rejected subscription")

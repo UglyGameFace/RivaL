@@ -264,6 +264,15 @@ class Settings(BaseSettings):
     # four bar legs on 2026-12-18). Recording is otherwise identical;
     # turning it off restores uncapped composition exactly.
     rival_composed_entry_price_cap_enabled: bool = Field(default=False)
+    # Backup-reference shadow (2026-12-23): while True, every
+    # base-variant trigger fire also records a segregated shadow
+    # decision computed from the SpotReference composite in place of
+    # the PolyBolt TWAP reference (polymarket_composite_shadow) —
+    # the would-be call the composed engine would have made on the
+    # backup definition, graded on real settlements, in its own
+    # table only. It writes nothing any live surface reads and
+    # changes no live decision; the flag is its kill switch.
+    rival_composed_shadow_enabled: bool = Field(default=True)
 
     # Workstream G stack sampler (2026-12-17): env-gated, OFF by
     # default. While enabled, the bot samples thread and task stacks

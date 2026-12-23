@@ -4209,6 +4209,41 @@ class RivalDiscordClient(discord.Client):
         cache[asset] = (now_mono, value)
         return value
 
+    async def _shadow_notice_with_strike(self, fire, notice):
+        """Shadow-only notice refresh: the fire-moment notice often
+        predates Gamma publishing the window's price-to-beat, and
+        while the primary stream is down the capture loop exits on
+        its first attempt (``stream_not_ready`` is non-transient),
+        so the shadow would inherit a strike-less notice and never
+        score. Re-fetch the fire's own market on a bounded budget —
+        the primary capture loop's own retry shape, at half its
+        budget — until a strike appears or the budget / window runs
+        out. The refreshed notice feeds ONLY the shadow record; the
+        live read keeps the notice it was recorded with, and the
+        shadow row's own stamps (composite_at, decided_at) keep the
+        refresh delay auditable."""
+        current = notice
+        started = time.monotonic()
+        while current is not None and current.price_to_beat is None:
+            if time.monotonic() - started >= 120:
+                break
+            if (current.expires - datetime.now(UTC)
+                    ).total_seconds() <= 40:
+                break
+            await asyncio.sleep(15)
+            try:
+                fresh = await asyncio.wait_for(
+                    self.auto_hunt.polymarket.market(
+                        fire["asset"], int(fire["horizon"]),
+                        opened=fire["issued_at"]),
+                    timeout=16)
+            except Exception:  # noqa: BLE001 - keep the prior notice
+                fresh = None
+            if fresh is None or fresh.slug != fire["slug"]:
+                break
+            current = fresh
+        return current
+
     async def _record_composite_shadow(self, shadow, *, fire, notice,
                                        reference, primary_state,
                                        strike_source) -> str:
@@ -4220,6 +4255,13 @@ class RivalDiscordClient(discord.Client):
         try:
             composite = None
             if notice is not None:
+                if notice.price_to_beat is None:
+                    notice = await self._shadow_notice_with_strike(
+                        fire, notice)
+                    if notice is not None \
+                            and notice.price_to_beat is not None \
+                            and strike_source is None:
+                        strike_source = "gamma"
                 composite = await self._composite_snapshot(
                     fire["asset"], notice.issued)
             return await asyncio.to_thread(

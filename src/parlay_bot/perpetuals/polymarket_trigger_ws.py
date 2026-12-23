@@ -377,9 +377,13 @@ class TriggerFeed:
         backoff = 1.0
         while True:
             try:
+                # compression=None: permessage-deflate inflation runs
+                # synchronously on the event loop inside the library's
+                # receive path (measured in the loop watchdog's stall
+                # samples, 2026-12-23); frames are identical uncompressed.
                 async with websockets.connect(
                         url, open_timeout=10, ping_interval=20,
-                        close_timeout=4) as socket:
+                        close_timeout=4, compression=None) as socket:
                     await socket.send(json.dumps(subscribe_payload))
                     health.on_connect()
                     backoff = 1.0

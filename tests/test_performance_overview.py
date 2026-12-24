@@ -248,6 +248,11 @@ async def test_every_model_on_trial_is_one_row_from_the_hourly_check(tmp_path, m
     _patch_live_reads(monkeypatch)
     monkeypatch.setattr(forward_audit, "ISSUE_REGIME_V1_CHALLENGERS", True)
     monkeypatch.setattr(forward_audit, "ISSUE_CROSS_V1_CHALLENGERS", True)
+    # The pooled ("6-year") trial was retired by the 2026-12-24
+    # owner kill order (pipes audit, perp programme); switch it on
+    # here like the other retired families so the table-shape
+    # coverage below still includes its row.
+    monkeypatch.setattr(forward_audit, "ISSUE_POOLED_CHALLENGERS", True)
     monkeypatch.setattr(home_module, "_trial_board_record", _real_trial_board_record)
     for venue, gain in (("okx", .004), ("bybit", .002)):
         _promotion(bot.store, venue=venue, evidence={

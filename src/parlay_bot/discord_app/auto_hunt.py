@@ -83,6 +83,10 @@ def _cap_reached(sent: int, limit: int) -> bool:
 # deduplicating exactly as before.
 QUALIFIED_KEY_PREFIX = "qualified|"
 FLIP_KEY_PREFIX = "flip|"
+# Composed-call DM keys are prefixed so a call delivery can never
+# collide with a forecast or notice delivery for the same window in
+# the shared ledger.
+COMPOSED_CALL_KEY_PREFIX = "composed|"
 # A change must cross BOTH sides of the neutral region on separate,
 # prospectively issued 5-minute reference windows. This is not a tick
 # fluctuation, and 0.62 is a model score, not a win probability.
@@ -147,6 +151,41 @@ class HuntCandidate:
     def window(self) -> tuple[str, int, datetime]:
         """The market window this forecast covers, across venues."""
         return (self.asset, self.horizon, self.expires)
+
+
+@dataclass(frozen=True)
+class ComposedCallCandidate:
+    """One composed-engine call (an agree in the composed ledger),
+    shaped for the hunt store's delivery machinery.
+
+    Direction and entry price are the ledger row's own
+    trigger_direction / entry_price — the values the engine's
+    record grades on. ``issued`` is the market window's open (the
+    slug's epoch) and ``expires`` its close, so the store's
+    window-keyed dedupe, expiry guards and review rows work exactly
+    as they do for forecast candidates. ``free_price`` marks the
+    composite-prefixed rows (composite_primary /
+    composite_fallback_biggap): while the official settlement feed
+    is refused, those calls are made from free exchange prices and
+    the DM says so, matching the Desk's exchange-price mark.
+    """
+
+    asset: str
+    horizon: int
+    venue: str
+    issued: datetime
+    expires: datetime
+    decided_at: datetime
+    direction: str
+    entry_price: float
+    probability_up: float | None
+    free_price: bool
+    slug: str
+
+    @property
+    def key(self) -> str:
+        digest = hashlib.sha256(self.slug.encode("utf-8")).hexdigest()
+        return f"{COMPOSED_CALL_KEY_PREFIX}{digest}"
 
 
 class AutoHuntStore:
@@ -1133,6 +1172,21 @@ def candidate_allowed(candidate, preferences: dict, *, now: datetime) -> bool:
             (side in ("both", "up") and candidate.up_ask <= ceiling)
             or (side in ("both", "down") and candidate.down_ask <= ceiling)
         )
+    if isinstance(candidate, ComposedCallCandidate):
+        # The notice filters, mapped onto the call of record: the
+        # side pick selects the call's direction, the ask ceiling
+        # caps the called side's entry price, and the remaining-time
+        # floor runs against the window's close.
+        if (candidate.expires - now).total_seconds() < preferences[
+            "min_remaining_seconds"
+        ]:
+            return False
+        side = preferences["side"]
+        if side == "up" and candidate.direction != "UP":
+            return False
+        if side == "down" and candidate.direction != "DOWN":
+            return False
+        return candidate.entry_price * 100 <= preferences["max_ask_pct"]
     return True
 
 
@@ -1157,6 +1211,38 @@ def hunt_embed(
             ), color=discord.Color.orange(),
         )
         embed.set_footer(text="Opt-in market shift • /rival-stop")
+        return embed
+    if isinstance(candidate, ComposedCallCandidate):
+        arrow = "⬆" if candidate.direction == "UP" else "⬇"
+        lines = [
+            (f"**{candidate.asset}** — {candidate.horizon}-minute "
+             f"Polymarket window, "
+             f"<t:{int(candidate.issued.timestamp())}:t> to "
+             f"<t:{int(candidate.expires.timestamp())}:t>."),
+            (f"Call: {arrow} **{candidate.direction}** at "
+             f"**${candidate.entry_price:.2f}/share**."),
+        ]
+        if candidate.probability_up is not None:
+            lines.append(
+                f"Model read at decision time: "
+                f"**{candidate.probability_up:.0%}** chance of UP "
+                f"(the model's own read, not calibrated odds).")
+        if candidate.free_price:
+            lines.append(
+                "Made from **free exchange prices** while the "
+                "official settlement feed is down — a free-price "
+                "call, marked the same way on the Desk.")
+        lines.append(
+            f"Window closes <t:{int(candidate.expires.timestamp())}:R>. "
+            "No bet placed — RivaL makes calls only, never orders.")
+        embed = discord.Embed(
+            title=(f"📣 RivaL call • {candidate.asset} "
+                   f"{candidate.horizon}m • {candidate.direction}"),
+            description="\n".join(lines),
+            color=discord.Color.blurple(),
+        )
+        embed.set_footer(
+            text="Opt-in Polymarket calls • /rival-stop to stop alerts")
         return embed
     if isinstance(candidate, PolymarketNotice):
         call = candidate.research
@@ -1462,10 +1548,49 @@ class AutoHuntActions(discord.ui.View):
         await interaction.message.edit(view=None)
 
 
+def _composed_candidate_from_row(row) -> ComposedCallCandidate | None:
+    """Map one composed-ledger agree row to a DM candidate, or
+    None when the row cannot carry a call (malformed slug, no
+    direction, unusable price). The window open is the slug's own
+    epoch segment — the same identity the ledger grades on."""
+    try:
+        slug = str(row["slug"])
+        opened = int(slug.rsplit("-", 1)[1])
+        horizon = int(row["horizon"])
+        direction = str(row["trigger_direction"]).upper()
+        if direction not in ("UP", "DOWN") or horizon not in (5, 15, 60):
+            return None
+        issued = datetime.fromtimestamp(opened, UTC)
+        detail = str(row["state_detail"] or "")
+        return ComposedCallCandidate(
+            asset=str(row["asset"]).upper(), horizon=horizon,
+            venue="polymarket", issued=issued,
+            expires=issued + timedelta(minutes=horizon),
+            decided_at=_instant(str(row["decided_at"])),
+            direction=direction,
+            entry_price=float(row["entry_price"]),
+            probability_up=(
+                None if row["probability_up"] is None
+                else float(row["probability_up"])),
+            free_price=detail.startswith("composite_"),
+            slug=slug,
+        )
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+
+
 class AutoHuntService:
     def __init__(self, *, bot: discord.Client, market, quotes, store: AutoHuntStore,
-                 stream_shadow=None, alerts_enabled: bool = False) -> None:
+                 stream_shadow=None, alerts_enabled: bool = False,
+                 composed_dm_enabled: bool = False) -> None:
         self.alerts_enabled = alerts_enabled
+        # Composed-call DMs (2026-12-24) run under their own gate,
+        # not the retired forecast-alert gate: the bot wires this
+        # from rival_composed_call_dm_enabled ANDed with the
+        # composed engine's callmaker flag.
+        self.composed_dm_enabled = composed_dm_enabled
+        self._composed_watermark_id: int | None = None
+        self._composed_pending: dict[str, ComposedCallCandidate] = {}
         self.bot = bot
         self.market = market
         self.quotes = quotes
@@ -1854,6 +1979,184 @@ class AutoHuntService:
             task.add_done_callback(self._contract_update_tasks.discard)
         return message
 
+    def _poll_composed_calls(self, now: datetime) -> list[ComposedCallCandidate]:
+        """Discover new composed-engine agrees; return every
+        still-open pending call, oldest decision first.
+
+        Discovery is an id-watermark range read on the composed
+        ledger (primary-key order, bounded) — cheap enough for the
+        DM loop's 15-second cadence and immune to the ledger's
+        TEXT timestamps. The watermark primes at the ledger's
+        current tip on first use, so a (re)start never replays
+        history. A discovered call stays pending until its window
+        closes, so a claim deferred by the per-user cooldown is
+        retried on later polls while the claim ledger keeps
+        delivery exactly-once. A read failure fails soft: pending
+        calls still return, the miss is logged, nothing is sent
+        from a guessed state."""
+        try:
+            with self.store.store.connect() as conn:
+                if self._composed_watermark_id is None:
+                    tip = conn.execute(
+                        "SELECT COALESCE(MAX(id), 0) AS tip "
+                        "FROM rival_poly_composed_decisions",
+                    ).fetchone()
+                    self._composed_watermark_id = int(tip["tip"])
+                rows = conn.execute(
+                    """SELECT id, slug, asset, horizon,
+                              trigger_direction, entry_price,
+                              probability_up, decided_at, state_detail
+                       FROM rival_poly_composed_decisions
+                       WHERE id > ? AND decision = 'agree'
+                       ORDER BY id ASC LIMIT 500""",
+                    (self._composed_watermark_id,),
+                ).fetchall()
+            discovered = 0
+            for row in rows:
+                self._composed_watermark_id = max(
+                    self._composed_watermark_id, int(row["id"]))
+                candidate = _composed_candidate_from_row(row)
+                if candidate is not None and candidate.expires > now:
+                    self._composed_pending[candidate.slug] = candidate
+                    discovered += 1
+            if discovered:
+                _LOG.info(
+                    "RivaL composed call DM poll new=%d pending=%d",
+                    discovered, len(self._composed_pending))
+        except Exception:  # noqa: BLE001 - fail soft, logged, no sends
+            _LOG.warning(
+                "RivaL composed call DM poll unavailable", exc_info=True)
+        self._composed_pending = {
+            slug: call for slug, call in self._composed_pending.items()
+            if call.expires > now
+        }
+        return sorted(
+            self._composed_pending.values(),
+            key=lambda call: (call.decided_at, call.slug))
+
+    async def _deliver_composed_calls(
+        self, subscribers: list[dict],
+        pending: list[ComposedCallCandidate],
+    ) -> int:
+        """Deliver pending composed calls, one per subscriber per
+        pass, through the hunt store's claim/finish exactly-once
+        machinery, per-user preferences, tiers and daily caps —
+        the same delivery contract the retired notice pipeline
+        used, with the engine's calls as the source."""
+        budget = self._delivery_budget
+
+        async def deliver_one(subscriber: dict) -> int:
+            if not subscriber.get("polymarket"):
+                return 0
+            user_id = str(subscriber["user_id"])
+            async with budget, self._user_lock(user_id):
+                if not (await asyncio.to_thread(
+                        self.store.tiers, user_id))["polymarket"]:
+                    return 0
+                preferences = await asyncio.to_thread(
+                    self.store.preferences, user_id)
+                for candidate in pending:
+                    stamp = datetime.now(UTC)
+                    if not candidate_allowed(
+                            candidate, preferences, now=stamp):
+                        continue
+                    if preferences["daily_limit"] > 0 and _cap_reached(
+                        await asyncio.to_thread(
+                            self.store.count_sent_today,
+                            user_id, "polymarket", stamp),
+                        preferences["daily_limit"],
+                    ):
+                        break
+                    if not await asyncio.to_thread(
+                            self.store.claim, user_id, candidate,
+                            now=stamp):
+                        continue
+                    message = await self._send_dm(
+                        user_id, candidate, stamp, tier=None)
+                    await asyncio.to_thread(
+                        self.store.finish, user_id, candidate,
+                        sent=message is not None,
+                        message_id=(
+                            str(message.id) if message is not None
+                            else None),
+                    )
+                    return int(message is not None)
+            return 0
+
+        outcomes = await asyncio.gather(
+            *(deliver_one(sub) for sub in subscribers),
+            return_exceptions=True)
+        total = 0
+        for result in outcomes:
+            if isinstance(result, BaseException):
+                if isinstance(result, asyncio.CancelledError):
+                    raise result
+                _LOG.error(
+                    "Auto-Hunt composed delivery failed safely: %s",
+                    type(result).__name__,
+                    exc_info=(type(result), result, result.__traceback__))
+            else:
+                total += result
+        return total
+
+    async def composed_call_cycle(self) -> int:
+        """One composed-call DM pass under the composed-DM gate
+        alone (the retired forecast alerts gate does not govern
+        this path). Returns the number of DMs sent."""
+        if not self.composed_dm_enabled:
+            return 0
+        async with self._poly_cycle_lock:
+            now = datetime.now(UTC)
+            pending = await asyncio.to_thread(
+                self._poll_composed_calls, now)
+            subscribers = [
+                sub for sub in await asyncio.to_thread(
+                    self.store.subscribers)
+                if sub.get("polymarket")
+            ]
+            if not subscribers or not pending:
+                return 0
+            configs = await asyncio.gather(*(
+                asyncio.to_thread(
+                    self.store.preferences, str(sub["user_id"]))
+                for sub in subscribers
+            ))
+            daily = await asyncio.to_thread(
+                self.store.daily_sent_counts_many,
+                tuple(str(sub["user_id"]) for sub in subscribers),
+                now=now,
+            )
+            want_poly = any(
+                not _cap_reached(
+                    daily[str(sub["user_id"])]["polymarket"],
+                    prefs["daily_limit"])
+                for sub, prefs in zip(subscribers, configs, strict=True)
+            )
+            if not want_poly:
+                return 0
+            return await self._deliver_composed_calls(
+                subscribers, pending)
+
+    async def run_composed_call_loop(
+        self, *, should_stop=None, interval: float = 15.0,
+    ) -> None:
+        """Drive composed-call DM delivery for the life of the
+        process. A 15-second poll plus the engine's own fire-time
+        composition keeps decided-to-DM latency under the
+        60-second line for 5-minute windows; a fault in one pass
+        is logged and the loop continues — delivery is never
+        allowed to take the bot down."""
+        while should_stop is None or not should_stop():
+            try:
+                sent = await self.composed_call_cycle()
+                if sent:
+                    _LOG.info("RivaL composed call DMs sent=%d", sent)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - one bad pass, logged
+                _LOG.exception("RivaL composed call DM cycle failed")
+            await asyncio.sleep(interval)
+
     async def live_cycle(self, notices: list[LiveShiftNotice]) -> int:
         """Deliver new live market shifts from one shared five-second scan.
 
@@ -1997,51 +2300,26 @@ class AutoHuntService:
                               int((time.monotonic() - started) * 1000))
 
             async def polymarket_pipeline() -> int:
-                if not want_poly:
+                # Composed-call DMs (2026-12-24): the polymarket
+                # tier's DMs carry the composed engine's own calls,
+                # delivered through the shared composed delivery
+                # path. The market-notice scan is no longer a DM
+                # source — the reader still serves the panels and
+                # boards, but no subscriber can receive a notice DM
+                # alongside (or instead of) a call DM for the same
+                # window, and the standing driver is
+                # run_composed_call_loop under its own gate.
+                if not want_poly or not self.composed_dm_enabled:
                     return 0
-                markets = await scan("polymarket", self.polymarket.active())
-                _LOG.info("RivaL Auto-Hunt poly_markets=%d", len(markets))
-
-                async def deliver_poly(subscriber: dict) -> int:
-                    if not subscriber.get("polymarket"):
-                        return 0
-                    user_id = str(subscriber["user_id"])
-                    async with budget, self._user_lock(user_id):
-                        if not (await asyncio.to_thread(self.store.tiers, user_id))["polymarket"]:
-                            return 0
-                        preferences = await asyncio.to_thread(self.store.preferences, user_id)
-                        for candidate in markets:
-                            stamp = datetime.now(UTC)
-                            if (
-                                not candidate_allowed(candidate, preferences, now=stamp)
-                                or not self.polymarket._usable(
-                                    candidate, now=stamp, display_only=False,
-                                )
-                            ):
-                                continue
-                            if preferences["daily_limit"] > 0 and _cap_reached(
-                                await asyncio.to_thread(
-                                    self.store.count_sent_today, user_id, "polymarket", stamp,
-                                ), preferences["daily_limit"],
-                            ):
-                                break
-                            if not await asyncio.to_thread(
-                                self.store.claim, user_id, candidate, now=stamp,
-                            ):
-                                continue
-                            message = await self._send_dm(user_id, candidate, stamp, tier=None)
-                            await asyncio.to_thread(
-                                self.store.finish, user_id, candidate,
-                                sent=message is not None,
-                                message_id=str(message.id) if message is not None else None,
-                            )
-                            return int(message is not None)
+                pending = await asyncio.to_thread(
+                    self._poll_composed_calls, scan_at)
+                _LOG.info(
+                    "RivaL Auto-Hunt composed calls pending=%d",
+                    len(pending))
+                if not pending:
                     return 0
-
-                outcomes = await asyncio.gather(
-                    *(deliver_poly(sub) for sub in subscribers), return_exceptions=True,
-                )
-                return delivered(outcomes)
+                return await self._deliver_composed_calls(
+                    subscribers, pending)
 
             def delivered(outcomes) -> int:
                 total = 0

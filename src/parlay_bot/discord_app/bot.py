@@ -718,6 +718,15 @@ class RivalDiscordClient(discord.Client):
         self.auto_hunt.contract_research = self.polymarket_research
         self.auto_hunt.composed_callmaker = bool(
             self.settings.rival_composed_engine_callmaker)
+        # Composed-call DM signals (2026-12-24, owner-ordered): the
+        # polymarket tier's DMs carry the composed engine's calls.
+        # The gate is the dedicated flag ANDed with the callmaker
+        # flag — the DMs present the engine's calls only while the
+        # engine is the presented call-maker. The retired forecast
+        # alerts gate above stays exactly as it is.
+        self.auto_hunt.composed_dm_enabled = bool(
+            self.settings.rival_composed_call_dm_enabled
+            and self.settings.rival_composed_engine_callmaker)
         if self.perp_collector is not None:
             from parlay_bot.perpetuals.polymarket_pooled import PolymarketPooledForecaster
             self.polymarket_research.learner.pooled_forecaster = PolymarketPooledForecaster(
@@ -3702,6 +3711,18 @@ class RivalDiscordClient(discord.Client):
             self._spawn_worker(
                 self._composed_sweep_loop(composed, race),
                 name="composed-engine-sweep")
+        if self.auto_hunt.composed_dm_enabled:
+            # Spawned with the trigger chain it reads: the loop
+            # polls the composed ledger the engine writes here.
+            # Its own flag is the kill switch; a delivery fault
+            # must never reach the bot (the service loop is fully
+            # guarded, this wrapper is the second wall).
+            self._spawn_worker(
+                self._composed_call_dm_loop(),
+                name="composed-call-dm")
+            _LOG.info(
+                "RivaL composed call DM signals live — polymarket "
+                "tier DMs carry the composed engine's calls")
         self._spawn_worker(
             self._trigger_read_sweep_loop(
                 measurement, tournament, tournament_slots),
@@ -3803,6 +3824,19 @@ class RivalDiscordClient(discord.Client):
             await sampler.run_forever(should_stop=self.is_closed)
         except Exception:  # noqa: BLE001 - measurement never fatal
             _LOG.exception("RivaL composite TWAP sampler loop failed")
+
+    async def _composed_call_dm_loop(self) -> None:
+        """Run the Auto-Hunt composed-call DM loop for the life of
+        the process (2026-12-24). Delivery only: the loop reads the
+        composed ledger and sends opted-in subscribers their call
+        DMs; it decides nothing and writes nothing but delivery
+        records. Guarded like the TWAP sampler loop — a delivery
+        fault must never reach the bot."""
+        try:
+            await self.auto_hunt.run_composed_call_loop(
+                should_stop=self.is_closed)
+        except Exception:  # noqa: BLE001 - delivery never fatal
+            _LOG.exception("RivaL composed call DM loop failed")
 
     async def _composed_sweep_loop(self, composed, race=None) -> None:
         """Slice S5 replay sweep: compose any base-variant S2 read

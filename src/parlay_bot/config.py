@@ -335,6 +335,22 @@ class Settings(BaseSettings):
     # lane's rows (the big-gap fallback consults the base model's
     # rows only). The flag is the test's kill switch.
     rival_composed_offset_lanes_enabled: bool = Field(default=True)
+    # Composed-call DM signals (2026-12-24, owner-ordered): while
+    # True, the Auto-Hunt polymarket tier's DMs carry the composed
+    # engine's own calls — each new agree in the composed ledger
+    # (primary, composite_primary, or composite_fallback_biggap) is
+    # delivered once per opted-in subscriber through the hunt
+    # store's existing claim/finish exactly-once machinery, daily
+    # caps and per-user preferences. This replaces the retired
+    # notice-scan DM source (live market notices with no engine
+    # direction); the notice reader still serves the panels and
+    # boards, it is simply no longer a DM source. The bot wires
+    # this flag ANDed with rival_composed_engine_callmaker: the
+    # DMs present the engine's calls only while the engine is the
+    # presented call-maker. Turning it off stops call DMs exactly;
+    # the forecast/research alert tiers stay under their own
+    # retired alerts_enabled gate, untouched by this flag.
+    rival_composed_call_dm_enabled: bool = Field(default=True)
 
     # Workstream G stack sampler (2026-12-17): env-gated, OFF by
     # default. While enabled, the bot samples thread and task stacks

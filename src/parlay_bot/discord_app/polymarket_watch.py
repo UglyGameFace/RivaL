@@ -633,13 +633,19 @@ class PolymarketReader:
                 async def read() -> PolymarketNotice | None:
                     started = time.monotonic()
                     try:
-                        notice = await asyncio.wait_for(
-                            self._lookup(slug=slug, asset=asset, horizon=horizon,
-                                         now=instant, opened=opened,
-                                         refresh=refresh or opened is not None,
-                                         cache_bust=cache_bust),
-                            timeout=READ_TIMEOUT,
+                        lookup = (
+                            self._lookup(slug=slug, asset=asset,
+                                         horizon=horizon, now=instant,
+                                         opened=opened, cache_bust=True,
+                                         refresh=refresh or opened is not None)
+                            if cache_bust else
+                            self._lookup(slug=slug, asset=asset,
+                                         horizon=horizon, now=instant,
+                                         opened=opened,
+                                         refresh=refresh or opened is not None)
                         )
+                        notice = await asyncio.wait_for(
+                            lookup, timeout=READ_TIMEOUT)
                         self._reasons.pop(key, None)
                         self._timeout_streak = 0
                     except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError) as exc:
@@ -695,8 +701,14 @@ class PolymarketReader:
         opened: datetime | None = None,
         refresh: bool = False, cache_bust: bool = False,
     ) -> PolymarketNotice:
-        event = await self._event(slug, now=now, refresh=refresh,
-                                  cache_bust=cache_bust)
+        # The plain path calls _event with its historic argument
+        # shape exactly; the cache_bust kwarg is passed only when
+        # it is actually requested.
+        if cache_bust:
+            event = await self._event(slug, now=now, refresh=refresh,
+                                      cache_bust=True)
+        else:
+            event = await self._event(slug, now=now, refresh=refresh)
         period = horizon * 60
         start = datetime.fromtimestamp(int((opened or now).timestamp()) // period * period, UTC)
         window = self._window(event, asset=asset, horizon=horizon, start=start, now=now)

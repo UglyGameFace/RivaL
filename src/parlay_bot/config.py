@@ -289,6 +289,20 @@ class Settings(BaseSettings):
     # primary-only composition exactly; it can never trigger while
     # the primary stream is up.
     rival_composed_biggap_fallback_enabled: bool = Field(default=True)
+    # Composite-TWAP sampler (2026-12-24): while enabled, a standing
+    # loop samples the production SpotReference composite through
+    # its own access path (snapshots + combine, uncached) every
+    # 2 s per asset and records the composite price, its venue set
+    # and every venue's book price/age to a container-local SQLite
+    # staging file (polymarket_composite_twap_sampler). The file is
+    # measurement infrastructure only: an off-box collector pulls
+    # it into the research store where the samples are scored
+    # against Gamma strikes (the deciding measurement for whether
+    # a book-sampled composite-TWAP can serve as the primary
+    # reference). It writes nothing any live surface reads, feeds
+    # no decision, and the flag is its kill switch — off, the loop
+    # is never spawned and the file is never touched.
+    rival_composite_twap_sampler_enabled: bool = Field(default=True)
     # Fire-offset test (pre-registered 2026-12-24,
     # rival-fire-offset-test-preregistration-20261223): while True,
     # the composite shadow also records the fires of the three

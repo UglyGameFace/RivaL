@@ -30,9 +30,16 @@ variant's record is read off another's):
     polymarket-desk-trigger-early30-v1  earliest fire 120s -> 30s
     polymarket-desk-trigger-early60-v1  earliest fire 120s -> 60s
     polymarket-desk-trigger-late180-v1  earliest fire 120s -> 180s
-    polymarket-desk-trigger-disp03-v1   displacement floor 0.05% -> 0.03%
-    polymarket-desk-trigger-disp08-v1   displacement floor 0.05% -> 0.08%
-    polymarket-desk-trigger-cap80-v1    entry cap mid <= 0.90 -> 0.80
+
+RETIRED 2026-12-24 on the owner's kill order (pipes audit): the
+disp03 / disp08 / cap80 variants and both window-fitted variants
+(winfit5, winfit60) were removed from VARIANTS below — they wrote
+~89k ungraded shadow rows, had no graded record and no
+preregistration, and cost an extra evaluation on every fire. Their
+ledger rows stay as history; nothing reads them as live evidence.
+The surviving matrix is the base plus the fire-offset test's three
+timing lanes (early30 / early60 / late180), which the preregistered
+offset test still owns. Rollback: restore the removed entries.
 
 Coverage is BTC/ETH/SOL/XRP x 5m/15m/60m: ONE watcher per
 (asset, window) scope evaluating every variant on each shared poll.
@@ -42,8 +49,7 @@ knob. Every variant starts at zero, shadow first, same gate.
 
 One interaction is on the record, not smoothed over: the frozen
 Skeptic's coin-flip check keeps its own floor (``COINFLIP_MIN_MOVE``
-0.05%), so disp03 trigger hits in the 0.03–0.05% band are still
-rejected when the mid sits in the coin-flip band — the variant
+0.05%) regardless of any variant's displacement floor — a variant
 changes one setting, and this is what that means in practice.
 
 Shadow only: this challenger writes its own tables, is graded on
@@ -184,48 +190,21 @@ VARIANTS = (
     BASE_VARIANT,
     TriggerVariant("polymarket-desk-trigger-early60-v1", min_elapsed_s=60),
     TriggerVariant("polymarket-desk-trigger-late180-v1", min_elapsed_s=180),
-    TriggerVariant("polymarket-desk-trigger-disp03-v1",
-                   min_displacement=0.0003),
-    TriggerVariant("polymarket-desk-trigger-disp08-v1",
-                   min_displacement=0.0008),
-    TriggerVariant("polymarket-desk-trigger-cap80-v1", max_mid=0.80),
     # Fire-offset test (pre-registered 2026-12-24,
     # rival-fire-offset-test-preregistration-20261223): the +30 s
     # lane of the earliest-fire-floor matrix, appended after the
-    # S1b six so the frozen matrix's order is untouched. It exists
+    # S1b entries so the frozen matrix's order is untouched. It exists
     # only for that test — the bot evaluates it in-bot only while
     # the test's flag is on (RIVAL_COMPOSED_OFFSET_LANES_ENABLED).
     TriggerVariant(EARLY30_MODEL, min_elapsed_s=30),
-    # ---- Window-fitted variants (owner order 2026-12-03): the base
-    # constants are the 15-minute numbers, and the S1b matrix carried
-    # them unchanged onto the 5m and 60m windows. These two variants
-    # fit all three settings per window, from production measurements
-    # (full derivation in the slice report,
-    # rival-engine-rebuild-20261201/WINDOW-FIT-REPORT.md):
-    # * displacement floor — equal poll-moment selectivity: the
-    #   floor sits at the same point of each window's own
-    #   |displacement| distribution (recorded Polymarket
-    #   settlement-index ticks, 401,324 ticks 2026-11-20..12-03).
-    #   The base 0.05% sits at CDF 0.3014 of the 15m distribution;
-    #   that quantile is 0.024% at 5m and 0.106% at 60m (the rule
-    #   returns exactly 0.05% on its 15m anchor).
-    # * earliest fire / latest fire — the base constants are 13.3%
-    #   and 5.0% of the 900s window; the fractions are held constant
-    #   (40s/15s at 5m, 480s/180s at 60m).
-    # * entry cap — fitted so the variant's median entry mid matches
-    #   the 15m base's measured 0.65: the recorded 5m cap response
-    #   (cap 0.80 -> median mid 0.73; cap 0.90 -> 0.79) puts that at
-    #   0.67. At 60m the measured median is 0.58 at both recorded
-    #   caps — already cheaper than the anchor — so the cap stays
-    #   at the base 0.90.
-    # The 15m scopes need no fitted variant: the base rule IS the
-    # 15-minute fit (the floor rule reproduces 0.05% exactly there).
-    TriggerVariant("polymarket-desk-trigger-winfit5-v1",
-                   min_elapsed_s=40, min_displacement=0.00024,
-                   max_mid=0.67, min_remaining_s=15, windows=(300,)),
-    TriggerVariant("polymarket-desk-trigger-winfit60-v1",
-                   min_elapsed_s=480, min_displacement=0.00106,
-                   max_mid=0.90, min_remaining_s=180, windows=(3600,)),
+    # RETIRED 2026-12-24 (owner kill order, pipes audit): the S1b
+    # disp03 / disp08 / cap80 variants and the 2026-12-03
+    # window-fitted variants (winfit5: 40s / 0.024% / cap 0.67 /
+    # 15s-remaining, 5m scopes only; winfit60: 480s / 0.106% /
+    # cap 0.90 / 180s-remaining, 60m scopes only) were removed from
+    # this registry. They are no longer evaluated on any fire; their
+    # historical ledger rows remain. Restore the entries above to
+    # roll this kill back.
 )
 VARIANTS_BY_MODEL = {variant.model: variant for variant in VARIANTS}
 

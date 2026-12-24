@@ -291,184 +291,92 @@ def test_watch_window_skeptic_rejection_keeps_watching(tmp_path):
 
 # ---- S1b: the variant matrix ----
 
-def test_variant_matrix_is_six_one_setting_variants():
-    # The S1b six lead the registry, in order, unchanged: each is the
-    # base rule with exactly one setting changed, evaluated in every
-    # scope (no window scoping, the base remaining floor).
-    s1b = VARIANTS[:6]
-    assert [v.model for v in s1b] == [
+KILLED_MODELS = (
+    "polymarket-desk-trigger-disp03-v1",
+    "polymarket-desk-trigger-disp08-v1",
+    "polymarket-desk-trigger-cap80-v1",
+    "polymarket-desk-trigger-winfit5-v1",
+    "polymarket-desk-trigger-winfit60-v1",
+)
+
+
+def test_variant_matrix_after_20261224_kill():
+    # Owner kill order 2026-12-24 (pipes audit): the disp03 / disp08
+    # / cap80 variants and both window-fitted variants are retired —
+    # ungraded shadow rows with no record and no preregistration.
+    # The surviving registry is the base plus the fire-offset test's
+    # three timing lanes, in order, each evaluated in every scope
+    # with the base remaining floor.
+    assert [v.model for v in VARIANTS] == [
         "polymarket-desk-trigger-v1",
         "polymarket-desk-trigger-early60-v1",
         "polymarket-desk-trigger-late180-v1",
-        "polymarket-desk-trigger-disp03-v1",
-        "polymarket-desk-trigger-disp08-v1",
-        "polymarket-desk-trigger-cap80-v1",
+        "polymarket-desk-trigger-early30-v1",
     ]
     base = (BASE_VARIANT.min_elapsed_s, BASE_VARIANT.min_displacement,
             BASE_VARIANT.max_mid)
     assert base == (120, 0.0005, 0.90)
-    for variant in s1b:
+    for variant in VARIANTS:
         assert variant.windows == ()
         assert variant.min_remaining_s == 45
-    for variant in s1b[1:]:
+    for variant in VARIANTS[1:]:
         changed = sum(
             getattr(variant, field) != getattr(BASE_VARIANT, field)
             for field in ("min_elapsed_s", "min_displacement", "max_mid"))
         assert changed == 1, variant.model
-    assert VARIANTS_BY_MODEL["polymarket-desk-trigger-disp03-v1"] \
-        .min_displacement == 0.0003
+    for model in KILLED_MODELS:
+        assert model not in VARIANTS_BY_MODEL
 
 
 def test_evaluate_trigger_variant_axes():
     early = VARIANTS_BY_MODEL["polymarket-desk-trigger-early60-v1"]
     late = VARIANTS_BY_MODEL["polymarket-desk-trigger-late180-v1"]
-    disp03 = VARIANTS_BY_MODEL["polymarket-desk-trigger-disp03-v1"]
-    disp08 = VARIANTS_BY_MODEL["polymarket-desk-trigger-disp08-v1"]
-    cap80 = VARIANTS_BY_MODEL["polymarket-desk-trigger-cap80-v1"]
+    early30 = VARIANTS_BY_MODEL["polymarket-desk-trigger-early30-v1"]
     assert evaluate_trigger(poll(elapsed_s=60), early)[0]
     assert not evaluate_trigger(poll(elapsed_s=60), BASE_VARIANT)[0]
     assert not evaluate_trigger(poll(elapsed_s=179), late)[0]
     assert evaluate_trigger(poll(elapsed_s=180), late)[0]
-    assert evaluate_trigger(poll(displacement=0.0004), disp03)[0]
-    assert not evaluate_trigger(poll(displacement=0.0004), BASE_VARIANT)[0]
-    assert not evaluate_trigger(poll(displacement=0.0006), disp08)[0]
-    assert evaluate_trigger(poll(displacement=0.0008), disp08)[0]
-    assert not evaluate_trigger(poll(mid=0.85), cap80)[0]
-    assert evaluate_trigger(poll(mid=0.85), BASE_VARIANT)[0]
+    assert evaluate_trigger(poll(elapsed_s=30), early30)[0]
+    assert not evaluate_trigger(poll(elapsed_s=29), early30)[0]
     # The shared frozen legs bind every variant identically; the
-    # remaining-seconds leg is the base 45 s for the whole S1b six
-    # (the window-fitted variants carry their own — tested below).
+    # remaining-seconds leg is the base 45 s for the whole registry.
     for variant in VARIANTS:
         assert not evaluate_trigger(poll(book_age_s=10.5), variant)[0]
         assert not evaluate_trigger(poll(ask_depth=99.0), variant)[0]
-    for variant in VARIANTS[:6]:
         assert not evaluate_trigger(poll(remaining_s=44), variant)[0]
 
 
-def test_disp03_coinflip_interaction_is_preserved():
-    """Recorded S1b interaction: disp03 changes the trigger's floor,
-    not the Skeptic's. A 0.03–0.05% move with the mid inside the
-    coin-flip band passes disp03's trigger and is still rejected by
-    the unchanged final check; outside the band it passes both."""
-    disp03 = VARIANTS_BY_MODEL["polymarket-desk-trigger-disp03-v1"]
-    in_band = poll(displacement=0.0004, mid=0.50)
-    assert evaluate_trigger(in_band, disp03)[0]
-    rejection = final_skeptic_check(in_band, 0.50)
-    assert rejection is not None and "coin-flip" in rejection
-    out_of_band = poll(displacement=0.0004, mid=0.40)
-    assert evaluate_trigger(out_of_band, disp03)[0]
-    assert final_skeptic_check(out_of_band, 0.40) is None
-
-
-# ---- Window-fitted variants (owner order 2026-12-03) ----
+# ---- Window-fitted variants: RETIRED 2026-12-24 (owner kill) ----
 
 WINFIT5 = "polymarket-desk-trigger-winfit5-v1"
 WINFIT60 = "polymarket-desk-trigger-winfit60-v1"
 
 
-def test_winfit_variants_carry_the_fitted_constants():
-    """The fitted constants are the measured ones, pinned so a
-    silent retune fails the suite: floors at the base floor's own
-    CDF point (0.3014) of each window's recorded |displacement|
-    distribution; gates at the base gates' window fractions
-    (120/900 and 45/900); the 5m cap from the recorded cap response
-    against the 15m base's median entry mid; the 60m cap unchanged
-    (its measured median is already cheaper than the anchor's)."""
-    winfit5 = VARIANTS_BY_MODEL[WINFIT5]
-    assert (winfit5.min_elapsed_s, winfit5.min_remaining_s,
-            winfit5.min_displacement, winfit5.max_mid,
-            winfit5.windows) == (40, 15, 0.00024, 0.67, (300,))
-    winfit60 = VARIANTS_BY_MODEL[WINFIT60]
-    assert (winfit60.min_elapsed_s, winfit60.min_remaining_s,
-            winfit60.min_displacement, winfit60.max_mid,
-            winfit60.windows) == (480, 180, 0.00106, 0.90, (3600,))
-    assert winfit5.applies_to(300) and not winfit5.applies_to(900)
-    assert not winfit5.applies_to(3600)
-    assert winfit60.applies_to(3600) and not winfit60.applies_to(300)
-    assert not winfit60.applies_to(900)
-    assert BASE_VARIANT.applies_to(300) and BASE_VARIANT.applies_to(900)
-    assert BASE_VARIANT.applies_to(3600)
-
-
-def test_winfit_evaluate_axes():
-    winfit5 = VARIANTS_BY_MODEL[WINFIT5]
-    winfit60 = VARIANTS_BY_MODEL[WINFIT60]
-    # 5m fit: earlier gate, smaller fitted floor, tighter cap and
-    # remaining floor than the base — each leg discriminates.
-    assert evaluate_trigger(poll(
-        elapsed_s=40, remaining_s=100, displacement=0.0003,
-        mid=0.60), winfit5)[0]
-    assert not evaluate_trigger(poll(
-        elapsed_s=40, remaining_s=100, displacement=0.0003,
-        mid=0.60), BASE_VARIANT)[0]  # base is still too early at 40s
-    assert not evaluate_trigger(poll(
-        elapsed_s=39, remaining_s=100, displacement=0.0003,
-        mid=0.60), winfit5)[0]
-    assert not evaluate_trigger(poll(
-        elapsed_s=40, remaining_s=14, displacement=0.0003,
-        mid=0.60), winfit5)[0]
-    assert not evaluate_trigger(poll(
-        elapsed_s=40, remaining_s=100, displacement=0.0002,
-        mid=0.60), winfit5)[0]
-    assert not evaluate_trigger(poll(
-        elapsed_s=40, remaining_s=100, displacement=0.0003,
-        mid=0.68), winfit5)[0]  # over the fitted 0.67 cap
-    # 60m fit: later gate, larger fitted floor, longer remaining
-    # floor; the cap is the base's.
-    assert evaluate_trigger(poll(
-        elapsed_s=480, remaining_s=200, displacement=0.0011,
-        mid=0.85), winfit60)[0]
-    assert not evaluate_trigger(poll(
-        elapsed_s=479, remaining_s=200, displacement=0.0011,
-        mid=0.85), winfit60)[0]
-    assert evaluate_trigger(poll(
-        elapsed_s=479, remaining_s=200, displacement=0.0011,
-        mid=0.85), BASE_VARIANT)[0]  # base fires where winfit60 waits
-    assert not evaluate_trigger(poll(
-        elapsed_s=480, remaining_s=179, displacement=0.0011,
-        mid=0.85), winfit60)[0]
-    assert not evaluate_trigger(poll(
-        elapsed_s=480, remaining_s=200, displacement=0.001,
-        mid=0.85), winfit60)[0]  # 0.10% is under the fitted floor
-
-
-def test_watch_window_five_minute_scope_evaluates_winfit5_only(tmp_path):
+def test_killed_variants_are_never_evaluated(tmp_path):
+    """The retired variants (winfit5 / winfit60 / disp03 / disp08 /
+    cap80) are absent from the registry, so no scope's watch ever
+    evaluates them: a 5m window that would have fired winfit5 and a
+    60m window that would have fired winfit60 produce rows only
+    under surviving identities."""
     _, challenger = _challenger(tmp_path)
     clock = _Clock(WS + 45)
     result = asyncio.run(_watch(
         challenger, clock, displacement=0.001, variants=VARIANTS,
         window_seconds=300, window_start=WS,
         slug=f"btc-updown-5m-{WS}"))
-    assert result["variants"][WINFIT5]["outcome"] == "fired"
-    assert WINFIT60 not in result["variants"]
-    assert challenger.summary(WINFIT5)["calls"] == 1
-    # winfit60 was never evaluated in this scope: no call, and not
-    # even a no_trigger row under its identity.
-    assert challenger.summary(WINFIT60)["calls"] == 0
-    assert challenger.summary(WINFIT60)["no_trigger_windows"] == 0
-    # The fire's evidence carries the full fitted constant set.
-    with challenger.store.connect() as conn:
-        row = conn.execute(
-            "SELECT evidence_json FROM rival_poly_trigger_calls "
-            "WHERE model=?", (WINFIT5,)).fetchone()
-    evidence = json.loads(row["evidence_json"])
-    assert evidence["variant"] == {
-        "min_elapsed_s": 40, "min_displacement": 0.00024,
-        "max_mid": 0.67, "min_remaining_s": 15, "windows": [300]}
-
-
-def test_watch_window_hour_scope_evaluates_winfit60_only(tmp_path):
-    _, challenger = _challenger(tmp_path)
+    for model in KILLED_MODELS:
+        assert model not in result["variants"]
+        assert challenger.summary(model)["calls"] == 0
+        assert challenger.summary(model)["no_trigger_windows"] == 0
     clock = _Clock(WS + 500)
     result = asyncio.run(_watch(
         challenger, clock, displacement=0.0011, variants=VARIANTS,
         window_seconds=3600, window_start=WS,
         slug=f"btc-updown-1h-{WS}"))
-    assert result["variants"][WINFIT60]["outcome"] == "fired"
-    assert WINFIT5 not in result["variants"]
-    assert challenger.summary(WINFIT60)["calls"] == 1
-    assert challenger.summary(WINFIT5)["calls"] == 0
-    assert challenger.summary(WINFIT5)["no_trigger_windows"] == 0
+    for model in KILLED_MODELS:
+        assert model not in result["variants"]
+        assert challenger.summary(model)["calls"] == 0
+        assert challenger.summary(model)["no_trigger_windows"] == 0
 
 
 def test_ledger_identities_are_per_variant(tmp_path):
@@ -583,16 +491,19 @@ def test_watch_window_matrix_fires_each_variant_on_shared_polls(tmp_path):
             assert challenger.summary(variant.model)["calls"] == 1
 
 
-def test_watch_window_matrix_cap80_keeps_its_own_no_trigger(tmp_path):
+def test_watch_window_matrix_base_fires_at_mid_085(tmp_path):
+    # Was the cap80 no-trigger matrix test; cap80 was retired
+    # 2026-12-24 (owner kill order). The surviving point stands: at
+    # mid 0.85 the base rule (cap 0.90) still fires, and every
+    # surviving variant records its own row for the window.
     _, challenger = _challenger(tmp_path)
     clock = _Clock(WS + 130)
     result = asyncio.run(_watch(
         challenger, clock, displacement=0.001, mid=0.85, variants=VARIANTS))
-    cap80 = "polymarket-desk-trigger-cap80-v1"
-    assert result["variants"][cap80]["outcome"] == "no_trigger"
-    assert challenger.summary(cap80)["calls"] == 0
-    assert challenger.summary(cap80)["no_trigger_windows"] == 1
+    assert result["variants"][MODEL]["outcome"] == "fired"
     assert challenger.summary()["calls"] == 1  # base fired at mid 0.85
+    for model in KILLED_MODELS:
+        assert model not in result["variants"]
 
 
 def test_watch_window_five_minute_scope_records_its_own_horizon(tmp_path):

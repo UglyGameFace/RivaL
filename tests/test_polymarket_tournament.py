@@ -148,15 +148,18 @@ def test_registry_covers_twelve_scopes_with_frozen_roster(tmp_path):
     scopes = {key for key, _engine in registrations()}
     assert len(scopes) == 12
     # The incumbent and the learner-direction challenger contest
-    # every scope; the window-fitted variants only their window.
+    # every scope. The window-fitted variants (winfit5 / winfit60)
+    # and the disp03 / disp08 / cap80 variants were retired
+    # 2026-12-24 (owner kill order, pipes audit): they are absent
+    # from VARIANTS, so the registry built from it holds no slot
+    # for them in any scope.
     for key in scopes:
         assert (key, INCUMBENT_ENGINE_ID) in pairs
         assert (key, LEARNER_DIRECTION_ENGINE_ID) in pairs
         assert (key, "trigger-base") in pairs
-    assert ("BTC:5", "trigger-winfit5") in pairs
-    assert ("BTC:15", "trigger-winfit5") not in pairs
-    assert ("BTC:60", "trigger-winfit60") in pairs
-    assert ("BTC:5", "trigger-winfit60") not in pairs
+    for retired in ("trigger-winfit5", "trigger-winfit60",
+                    "trigger-disp03", "trigger-disp08", "trigger-cap80"):
+        assert all(engine_id != retired for _key, engine_id in pairs)
     # No no-band control: no record exists for it in RivaL's
     # ledgers, so it is not registered (the registration rule).
     assert all("noband" not in engine.engine_id for engine in ENGINES)

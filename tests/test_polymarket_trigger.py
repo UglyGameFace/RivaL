@@ -5,7 +5,6 @@ price at issuance as the baseline). The S1b matrix adds five
 one-setting variants as separate challenger identities on shared
 polls; each variant's record stays its own."""
 import asyncio
-import json
 from datetime import UTC, datetime
 
 import pytest

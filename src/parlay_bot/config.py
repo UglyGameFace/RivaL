@@ -273,6 +273,22 @@ class Settings(BaseSettings):
     # table only. It writes nothing any live surface reads and
     # changes no live decision; the flag is its kill switch.
     rival_composed_shadow_enabled: bool = Field(default=True)
+    # Big-gap fallback (2026-12-23, owner-approved): while the
+    # PolyBolt Chainlink TWAP stream is refused — the primary read
+    # dies as no_oracle_reference:stream_not_ready and the composed
+    # engine can only record unavailable — composition may instead
+    # write a LIVE agree from the composite shadow's recorded
+    # recomputation of the same fire, but only when that
+    # recomputation agrees AND its fired gap exceeds
+    # BIGGAP_FALLBACK_MIN_GAP_BP (25 bp, above the composite's worst
+    # measured deviation from the index). The decision is written
+    # once, in the composed ledger, in its final form, carrying the
+    # composite_fallback_biggap marker at the head of its
+    # state_detail so fallback calls stay separable from
+    # primary-fired calls forever. Turning it off restores
+    # primary-only composition exactly; it can never trigger while
+    # the primary stream is up.
+    rival_composed_biggap_fallback_enabled: bool = Field(default=True)
 
     # Workstream G stack sampler (2026-12-17): env-gated, OFF by
     # default. While enabled, the bot samples thread and task stacks

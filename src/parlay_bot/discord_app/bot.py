@@ -3583,7 +3583,9 @@ class RivalDiscordClient(discord.Client):
         composed = _composed.PolymarketComposedEngine(
             self.store,
             entry_price_cap_enabled=bool(
-                self.settings.rival_composed_entry_price_cap_enabled))
+                self.settings.rival_composed_entry_price_cap_enabled),
+            biggap_fallback_enabled=bool(
+                self.settings.rival_composed_biggap_fallback_enabled))
         composite_shadow = _composite_shadow.CompositeShadowRecorder(
             self.store)
         race = _learner_race.LearnerRaceRecorder(self.store)
@@ -3631,10 +3633,11 @@ class RivalDiscordClient(discord.Client):
             self.settings.rival_composed_engine_enabled)
         _LOG.info(
             "RivaL composed engine (shadow) enabled=%s callmaker=%s "
-            "entry_price_cap=%s model=%s proposer=%s",
+            "entry_price_cap=%s biggap_fallback=%s model=%s proposer=%s",
             self._composed_enabled,
             bool(self.settings.rival_composed_engine_callmaker),
             bool(self.settings.rival_composed_entry_price_cap_enabled),
+            bool(self.settings.rival_composed_biggap_fallback_enabled),
             _composed.MODEL, _composed.PROPOSER_MODEL)
         _LOG.info(
             "RivaL composite shadow (backup reference) enabled=%s "
@@ -4118,60 +4121,86 @@ class RivalDiscordClient(discord.Client):
             _LOG.info(
                 "RivaL trigger S2 measurement slug=%s variant=%s state=%s",
                 fire["slug"], fire["trigger_model"], state)
-            # Slice S5: compose the base variant's fires into the
-            # composed engine's shadow ledger, from the read just
-            # recorded. Other variants are measured, not composed —
-            # the base rule is the proposer. Flag off = no writes.
-            composed = getattr(self, "_composed_engine", None)
-            if (composed is not None
-                    and getattr(self, "_composed_enabled", False)):
-                from parlay_bot.perpetuals.polymarket_trigger import (
-                    MODEL as _BASE_MODEL,
-                )
-                if fire["trigger_model"] == _BASE_MODEL:
-                    self._note_loop_health(
-                        "measure_trigger_fire", "compose_decision",
-                        action=f"slug={fire['slug']}")
-                    decision = await asyncio.to_thread(
-                        composed.compose_for_slug, fire["slug"])
-                    self._note_loop_health(
-                        "measure_trigger_fire", "compose_decision",
-                        action=f"slug={fire['slug']} decision={decision}")
-                    _LOG.info(
-                        "RivaL composed engine slug=%s decision=%s",
-                        fire["slug"], decision)
-            # Backup-reference shadow (2026-12-23): the same base
-            # fire, scored a second time from the SpotReference
-            # composite in place of the TWAP reference, into the
-            # shadow's own segregated ledger. It runs whether the
-            # primary read succeeded or failed — the failure rows
-            # are the outage record, the success rows are the
-            # overlap the fallback proofs are measured on — and it
-            # is fully guarded: a shadow failure never reaches the
-            # read or the decision above, which are already recorded
-            # exactly as they would have been without it.
-            shadow = getattr(self, "_composite_shadow", None)
-            if (shadow is not None
-                    and getattr(self, "_composite_shadow_enabled",
-                                False)):
-                from parlay_bot.perpetuals.polymarket_trigger import (
-                    MODEL as _BASE_MODEL,
-                )
-                if fire["trigger_model"] == _BASE_MODEL:
-                    self._note_loop_health(
-                        "measure_trigger_fire", "composite_shadow",
-                        action=f"slug={fire['slug']}")
-                    shadow_state = await self._record_composite_shadow(
-                        shadow, fire=fire, notice=notice,
-                        reference=reference, primary_state=state,
-                        strike_source=strike_source)
-                    self._note_loop_health(
-                        "measure_trigger_fire", "composite_shadow",
-                        action=f"slug={fire['slug']} "
-                               f"state={shadow_state}")
-                    _LOG.info(
-                        "RivaL composite shadow slug=%s state=%s",
-                        fire["slug"], shadow_state)
+            async def _compose_step():
+                # Slice S5: compose the base variant's fires into
+                # the composed engine's shadow ledger, from the read
+                # just recorded. Other variants are measured, not
+                # composed — the base rule is the proposer. Flag
+                # off = no writes.
+                composed = getattr(self, "_composed_engine", None)
+                if (composed is not None
+                        and getattr(self, "_composed_enabled", False)):
+                    from parlay_bot.perpetuals.polymarket_trigger import (
+                        MODEL as _BASE_MODEL,
+                    )
+                    if fire["trigger_model"] == _BASE_MODEL:
+                        self._note_loop_health(
+                            "measure_trigger_fire", "compose_decision",
+                            action=f"slug={fire['slug']}")
+                        decision = await asyncio.to_thread(
+                            composed.compose_for_slug, fire["slug"])
+                        self._note_loop_health(
+                            "measure_trigger_fire", "compose_decision",
+                            action=f"slug={fire['slug']} "
+                                   f"decision={decision}")
+                        _LOG.info(
+                            "RivaL composed engine slug=%s decision=%s",
+                            fire["slug"], decision)
+
+            async def _shadow_step():
+                # Backup-reference shadow (2026-12-23): the same
+                # base fire, scored a second time from the
+                # SpotReference composite in place of the TWAP
+                # reference, into the shadow's own segregated
+                # ledger. It runs whether the primary read succeeded
+                # or failed — the failure rows are the outage record,
+                # the success rows are the overlap the fallback
+                # proofs are measured on — and it is fully guarded:
+                # a shadow failure never reaches the read or the
+                # decision, which are recorded exactly as they would
+                # have been without it.
+                shadow = getattr(self, "_composite_shadow", None)
+                if (shadow is not None
+                        and getattr(self, "_composite_shadow_enabled",
+                                    False)):
+                    from parlay_bot.perpetuals.polymarket_trigger import (
+                        MODEL as _BASE_MODEL,
+                    )
+                    if fire["trigger_model"] == _BASE_MODEL:
+                        self._note_loop_health(
+                            "measure_trigger_fire", "composite_shadow",
+                            action=f"slug={fire['slug']}")
+                        shadow_state = \
+                            await self._record_composite_shadow(
+                                shadow, fire=fire, notice=notice,
+                                reference=reference,
+                                primary_state=state,
+                                strike_source=strike_source)
+                        self._note_loop_health(
+                            "measure_trigger_fire", "composite_shadow",
+                            action=f"slug={fire['slug']} "
+                                   f"state={shadow_state}")
+                        _LOG.info(
+                            "RivaL composite shadow slug=%s state=%s",
+                            fire["slug"], shadow_state)
+
+            # Big-gap fallback ordering (2026-12-23): composition
+            # consults the shadow's recorded recomputation when the
+            # primary read died on the refused TWAP stream, so in
+            # exactly that state the shadow records FIRST and its row
+            # exists by composition time. In every other state the
+            # order is the original one — compose, then shadow — and
+            # the fallback cannot trigger. (In the stream-down state
+            # the shadow row's primary_decision context reads None:
+            # no composed decision exists yet at its write time. Its
+            # own computation, decision and grading are unchanged.)
+            if (notice is not None and reference is None
+                    and reference_reason == "stream_not_ready"):
+                await _shadow_step()
+                await _compose_step()
+            else:
+                await _compose_step()
+                await _shadow_step()
         except Exception as exc:  # noqa: BLE001 - measurement only, never fatal
             _LOG.exception("RivaL trigger S2 measurement failed slug=%s",
                            fire.get("slug"))

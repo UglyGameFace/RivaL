@@ -4310,27 +4310,55 @@ class RivalDiscordClient(discord.Client):
         out. The refreshed notice feeds ONLY the shadow record; the
         live read keeps the notice it was recorded with, and the
         shadow row's own stamps (composite_at, decided_at) keep the
-        refresh delay auditable."""
+        refresh delay auditable.
+
+        Latency (measured 2026-12-24, rival-shadow-latency profile):
+        the old loop's wait was mostly NOT Gamma's publication. The
+        events endpoint is CDN-cached (max-age=300), so plain polls
+        kept reading the copy cached before the strike existed —
+        the strike was visible at Gamma's origin while this loop
+        still saw "not yet", on top of a 15 s first sleep and a 15 s
+        poll granularity. The loop therefore polls the ORIGIN state
+        directly — the reader's cache-busting probe, a junk query
+        parameter the API ignores — every 5 s with no initial sleep,
+        and once the strike is visible there, fetches the notice
+        itself through the same origin-fresh read so the notice
+        actually carries it. The strike value, the notice, the
+        120 s budget and the 40 s expiry abort are unchanged; only
+        the freshness of the reads differs."""
         current = notice
         started = time.monotonic()
+        reader = self.auto_hunt.polymarket
         while current is not None and current.price_to_beat is None:
             if time.monotonic() - started >= 120:
                 break
             if (current.expires - datetime.now(UTC)
                     ).total_seconds() <= 40:
                 break
-            await asyncio.sleep(15)
             try:
-                fresh = await asyncio.wait_for(
-                    self.auto_hunt.polymarket.market(
-                        fire["asset"], int(fire["horizon"]),
-                        opened=fire["issued_at"]),
-                    timeout=16)
-            except Exception:  # noqa: BLE001 - keep the prior notice
-                fresh = None
-            if fresh is None or fresh.slug != fire["slug"]:
-                break
-            current = fresh
+                published = await reader.published_price_to_beat(
+                    fire["slug"], cache_bust=True)
+            except Exception:  # noqa: BLE001 - a failed probe is a miss
+                published = None
+            if published is not None:
+                try:
+                    fresh = await asyncio.wait_for(
+                        reader.market(
+                            fire["asset"], int(fire["horizon"]),
+                            opened=fire["issued_at"], cache_bust=True),
+                        timeout=16)
+                except Exception:  # noqa: BLE001 - keep the prior notice
+                    fresh = None
+                if fresh is None or fresh.slug != fire["slug"]:
+                    break
+                current = fresh
+                if current.price_to_beat is not None:
+                    break
+                # The origin probe saw the strike but this read did
+                # not (a shared in-flight plain read supplied it):
+                # the strike provably exists, so keep polling rather
+                # than abandoning the refresh on a stale read.
+            await asyncio.sleep(5)
         return current
 
     async def _record_composite_shadow(self, shadow, *, fire, notice,

@@ -361,15 +361,30 @@ class PolymarketReader:
             await self._client.aclose()
             self._client = None
 
-    async def _event(self, slug: str, *, now: datetime, refresh: bool) -> dict:
+    async def _event(self, slug: str, *, now: datetime, refresh: bool,
+                     cache_bust: bool = False) -> dict:
+        # cache_bust reads Gamma's origin state directly. The events
+        # endpoint is served through a CDN cache (Cache-Control:
+        # public, max-age=300 — measured live 2026-12-24: a plain
+        # read at window-open +134 s was a 131 s-old cache hit still
+        # lacking the price-to-beat the origin already served). A
+        # junk query parameter, which the API ignores, misses that
+        # cache. Only the composite shadow's strike refresh asks for
+        # this: it neither serves nor fills the shared event cache
+        # and never joins a shared in-flight plain read, so every
+        # other reader's behaviour is byte-for-byte unchanged.
         cached = self._event_cache.get(slug)
-        if not refresh and cached is not None and cached[0] > now:
+        if not refresh and not cache_bust and cached is not None \
+                and cached[0] > now:
             event = cached[1]
         else:
-            pending = self._event_pending.get(slug)
+            pending = None if cache_bust else self._event_pending.get(slug)
             if pending is None:
                 async def fetch() -> dict | None:
-                    response = await self._http().get(f"{GAMMA}/events/slug/{slug}")
+                    url = f"{GAMMA}/events/slug/{slug}"
+                    if cache_bust:
+                        url = f"{url}?cb={int(now.timestamp() * 1000)}"
+                    response = await self._http().get(url)
                     if response.status_code == 404:
                         result = None
                     else:
@@ -377,18 +392,21 @@ class PolymarketReader:
                         result = response.json()
                         if not isinstance(result, dict):
                             raise MarketUnavailable("event_shape")
-                    # Cache only bounded raw metadata, then validate it for the
-                    # caller's current window. Pre-open flags never stay frozen
-                    # when a previously-next contract becomes current.
-                    self._event_cache[slug] = (
-                        now + timedelta(seconds=5), result,
-                    )
-                    while len(self._event_cache) > 48:
-                        self._event_cache.pop(next(iter(self._event_cache)))
+                    if not cache_bust:
+                        # Cache only bounded raw metadata, then validate
+                        # it for the caller's current window. Pre-open
+                        # flags never stay frozen when a previously-next
+                        # contract becomes current.
+                        self._event_cache[slug] = (
+                            now + timedelta(seconds=5), result,
+                        )
+                        while len(self._event_cache) > 48:
+                            self._event_cache.pop(next(iter(self._event_cache)))
                     return result
 
                 pending = asyncio.create_task(fetch())
-                self._event_pending[slug] = pending
+                if not cache_bust:
+                    self._event_pending[slug] = pending
 
                 def completed(task: asyncio.Task) -> None:
                     if self._event_pending.get(slug) is task:
@@ -510,7 +528,9 @@ class PolymarketReader:
             )
             return None
 
-    async def published_price_to_beat(self, slug: str) -> float | None:
+    async def published_price_to_beat(self, slug: str, *,
+                                      cache_bust: bool = False
+                                      ) -> float | None:
         """The price-to-beat Gamma has published for a closed window.
 
         Gamma publishes ``eventMetadata.priceToBeat`` only after the
@@ -523,9 +543,19 @@ class PolymarketReader:
         value is Polymarket's own published figure for that exact
         market -- never a spot price or a computed proxy. Anything
         missing or malformed stays unknown (None), fail-closed.
+
+        ``cache_bust`` reads Gamma's origin state (see _event): the
+        composite shadow's strike refresh polls with it, because a
+        CDN-cached copy can keep answering "not yet" for minutes
+        after the origin has published the value. The returned value
+        is the same published figure either way -- only its
+        freshness differs.
         """
         try:
-            response = await self._http().get(f"{GAMMA}/events/slug/{slug}")
+            url = f"{GAMMA}/events/slug/{slug}"
+            if cache_bust:
+                url = f"{url}?cb={int(time.time() * 1000)}"
+            response = await self._http().get(url)
             response.raise_for_status()
             event = response.json()
         except (httpx.HTTPError, ValueError, TypeError) as exc:
@@ -576,30 +606,46 @@ class PolymarketReader:
     async def market(
         self, asset: str, horizon: int, *, now: datetime | None = None,
         opened: datetime | None = None, refresh: bool = False,
-        display_only: bool = False,
+        display_only: bool = False, cache_bust: bool = False,
     ) -> PolymarketNotice | None:
+        # cache_bust threads the origin-fresh event read (see _event)
+        # through the lookup: the notice is built and validated
+        # exactly as a plain read builds it, but its Gamma event
+        # payload comes from the origin rather than a possibly stale
+        # CDN copy. A cache-busting read neither serves nor fills
+        # this reader's result cache and never joins a shared
+        # in-flight plain read. Only the composite shadow's strike
+        # refresh asks for it.
         instant = (now or datetime.now(UTC)).astimezone(UTC)
         slug = market_slug(asset, horizon, opened or instant)
         key = (asset, horizon)
         cached = self._cache.get(key)
         candidate = None
         if (
-            not refresh and opened is None and cached is not None
+            not refresh and not cache_bust and opened is None
+            and cached is not None
             and cached[0] > instant and cached[1] == slug
         ):
             candidate = cached[2]
         else:
-            pending = self._quote_pending.get(slug)
+            pending = None if cache_bust else self._quote_pending.get(slug)
             if pending is None:
                 async def read() -> PolymarketNotice | None:
                     started = time.monotonic()
                     try:
-                        notice = await asyncio.wait_for(
-                            self._lookup(slug=slug, asset=asset, horizon=horizon,
-                                         now=instant, opened=opened,
-                                         refresh=refresh or opened is not None),
-                            timeout=READ_TIMEOUT,
+                        lookup = (
+                            self._lookup(slug=slug, asset=asset,
+                                         horizon=horizon, now=instant,
+                                         opened=opened, cache_bust=True,
+                                         refresh=refresh or opened is not None)
+                            if cache_bust else
+                            self._lookup(slug=slug, asset=asset,
+                                         horizon=horizon, now=instant,
+                                         opened=opened,
+                                         refresh=refresh or opened is not None)
                         )
+                        notice = await asyncio.wait_for(
+                            lookup, timeout=READ_TIMEOUT)
                         self._reasons.pop(key, None)
                         self._timeout_streak = 0
                     except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError) as exc:
@@ -619,12 +665,13 @@ class PolymarketReader:
                         )
                         notice = None
                     completed = now or datetime.now(UTC)
-                    if opened is None:
+                    if opened is None and not cache_bust:
                         self._cache[key] = (completed + timedelta(seconds=5), slug, notice)
                     return notice
 
                 pending = asyncio.create_task(read())
-                self._quote_pending[slug] = pending
+                if not cache_bust:
+                    self._quote_pending[slug] = pending
 
                 def finished(task: asyncio.Task) -> None:
                     if self._quote_pending.get(slug) is task:
@@ -652,9 +699,16 @@ class PolymarketReader:
     async def _lookup(
         self, *, slug: str, asset: str, horizon: int, now: datetime,
         opened: datetime | None = None,
-        refresh: bool = False,
+        refresh: bool = False, cache_bust: bool = False,
     ) -> PolymarketNotice:
-        event = await self._event(slug, now=now, refresh=refresh)
+        # The plain path calls _event with its historic argument
+        # shape exactly; the cache_bust kwarg is passed only when
+        # it is actually requested.
+        if cache_bust:
+            event = await self._event(slug, now=now, refresh=refresh,
+                                      cache_bust=True)
+        else:
+            event = await self._event(slug, now=now, refresh=refresh)
         period = horizon * 60
         start = datetime.fromtimestamp(int((opened or now).timestamp()) // period * period, UTC)
         window = self._window(event, asset=asset, horizon=horizon, start=start, now=now)

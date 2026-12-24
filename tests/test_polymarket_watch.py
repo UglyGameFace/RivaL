@@ -462,6 +462,93 @@ def test_published_price_to_beat_rejects_a_mismatched_event(monkeypatch):
         run(reader.aclose())
 
 
+def _cdn_reader(monkeypatch):
+    """A reader behind a simulated Gamma CDN: plain reads serve the
+    copy cached before the strike existed; a cache-busting read (the
+    junk cb= query) reaches the origin, which already has it. This is
+    the live 2026-12-24 measurement in miniature: the events endpoint
+    is served with Cache-Control max-age=300, so a plain poll can
+    keep answering 'no strike yet' minutes after Gamma published it.
+    """
+    now = datetime.fromtimestamp(1793349000 + 60, UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz is not None else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(polymarket_watch, "datetime", Clock)
+    slug = polymarket_watch.market_slug("BTC", 5, now)
+    start = datetime.fromtimestamp(1793349000, UTC)
+    expire = start + timedelta(minutes=5)
+    tokens = ["1" * 60, "2" * 60]
+    base = {
+        "slug": slug, "active": True, "closed": False, "archived": False,
+        "eventStartTime": start.isoformat(), "endDate": expire.isoformat(),
+        "markets": [{
+            "active": True, "closed": False, "enableOrderBook": True,
+            "acceptingOrders": True, "resolutionSource": f"https://data.chain.link/streams/{slug.split('-')[0]}-usd-twap-60s-streams", "description": "Resolves on the Chainlink 60-second TWAP data stream.", "outcomes": '["Up","Down"]',
+            "clobTokenIds": json.dumps(tokens),
+            "conditionId": "0x" + "a" * 64,
+        }],
+    }
+    origin = json.loads(json.dumps(base))
+    origin["eventMetadata"] = {"priceToBeat": 47160.161570819306}
+    requested = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        requested.append(str(req.url))
+        if req.url.host == "gamma-api.polymarket.com":
+            busted = "cb" in req.url.params
+            return httpx.Response(200, json=origin if busted else base)
+        if req.url.host == "clob.polymarket.com":
+            token_id = req.url.params["token_id"]
+            price = 0.56 if token_id == tokens[0] else 0.48
+            return httpx.Response(200, json={
+                "timestamp": str(int(now.timestamp() * 1000)),
+                "asset_id": req.url.params["token_id"], "market": "0x" + "a" * 64,
+                "asks": [{"price": str(price), "size": "20"}],
+            })
+        return httpx.Response(400)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        polymarket_watch.httpx, "AsyncClient",
+        lambda *a, **k: real_client(
+            transport=httpx.MockTransport(handler), timeout=k["timeout"],
+        ),
+    )
+    return polymarket_watch.PolymarketReader(), now, start, slug, requested
+
+
+def test_cache_bust_market_reads_the_origin_strike(monkeypatch):
+    reader, now, start, slug, requested = _cdn_reader(monkeypatch)
+    try:
+        plain = run(reader.market("BTC", 5, now=now, opened=start))
+        assert plain is not None and plain.price_to_beat is None
+        busted = run(reader.market(
+            "BTC", 5, now=now, opened=start, cache_bust=True))
+        assert busted is not None
+        assert busted.price_to_beat == pytest.approx(47160.161570819306)
+        assert any("cb=" in url for url in requested)
+        # The busted read must not leak into the shared event cache:
+        # a later plain event read still serves the plain payload.
+        event = run(reader._event(slug, now=now, refresh=False))
+        assert "eventMetadata" not in event
+    finally:
+        run(reader.aclose())
+
+
+def test_cache_bust_published_price_to_beat_reads_origin(monkeypatch):
+    reader, _now, _start, slug, _requested = _cdn_reader(monkeypatch)
+    try:
+        assert run(reader.published_price_to_beat(slug)) is None
+        assert run(reader.published_price_to_beat(
+            slug, cache_bust=True)) == pytest.approx(47160.161570819306)
+    finally:
+        run(reader.aclose())
+
+
 def test_market_timeout_is_counted_with_host_and_kind(monkeypatch, caplog):
     """Step 0 of the loop-stall fix: a reader timeout used to surface
     only as an INFO line and a streak increment; the timeout counter

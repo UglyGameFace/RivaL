@@ -289,6 +289,25 @@ class Settings(BaseSettings):
     # primary-only composition exactly; it can never trigger while
     # the primary stream is up.
     rival_composed_biggap_fallback_enabled: bool = Field(default=True)
+    # Composite-primary mode (2026-12-24, owner-ordered): while
+    # True, the composite shadow is the composed engine's caller
+    # of record for exactly as long as the PolyBolt TWAP stream
+    # stays refused: in the no_oracle_reference:stream_not_ready
+    # state, ANY composite-shadow agreement for the fire — at any
+    # fired gap, no minimum — is written once as the live agree,
+    # carrying the composite_primary marker at the head of its
+    # state_detail so the set stays separable from primary-fired
+    # and big-gap-fallback calls forever. The big-gap fallback is
+    # subsumed while this is on (its >25 bp agreements are a
+    # subset); with this off and the fallback on, behaviour is
+    # exactly the big-gap fallback; with both off, primary-only
+    # composition exactly. The mode can only engage on the
+    # stream-refusal state, so a returning primary stream takes
+    # over automatically. The entry-price cap needs no second
+    # enforcement here: the shadow's own decide runs under the
+    # same cap flag and records an over-cap agreement as capped,
+    # never agree, so it can never carry a call in this mode.
+    rival_composed_composite_primary_enabled: bool = Field(default=True)
     # Composite-TWAP sampler (2026-12-24): while enabled, a standing
     # loop samples the production SpotReference composite through
     # its own access path (snapshots + combine, uncached) every

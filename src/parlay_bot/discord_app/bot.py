@@ -3590,7 +3590,10 @@ class RivalDiscordClient(discord.Client):
             biggap_fallback_enabled=bool(
                 self.settings.rival_composed_biggap_fallback_enabled),
             biggap_fallback_shadow_expected=bool(
-                self.settings.rival_composed_shadow_enabled))
+                self.settings.rival_composed_shadow_enabled),
+            composite_primary_enabled=bool(
+                self.settings
+                .rival_composed_composite_primary_enabled))
         composite_shadow = _composite_shadow.CompositeShadowRecorder(
             self.store)
         # Composite-TWAP sampler (2026-12-24): standing 2 s sampling
@@ -3650,11 +3653,14 @@ class RivalDiscordClient(discord.Client):
             self.settings.rival_composed_engine_enabled)
         _LOG.info(
             "RivaL composed engine (shadow) enabled=%s callmaker=%s "
-            "entry_price_cap=%s biggap_fallback=%s model=%s proposer=%s",
+            "entry_price_cap=%s biggap_fallback=%s "
+            "composite_primary=%s model=%s proposer=%s",
             self._composed_enabled,
             bool(self.settings.rival_composed_engine_callmaker),
             bool(self.settings.rival_composed_entry_price_cap_enabled),
             bool(self.settings.rival_composed_biggap_fallback_enabled),
+            bool(self.settings
+                 .rival_composed_composite_primary_enabled),
             _composed.MODEL, _composed.PROPOSER_MODEL)
         _LOG.info(
             "RivaL composite shadow (backup reference) enabled=%s "
@@ -4264,7 +4270,10 @@ class RivalDiscordClient(discord.Client):
             # exactly that state the shadow records FIRST and its row
             # exists by composition time. In every other state the
             # order is the original one — compose, then shadow — and
-            # the fallback cannot trigger. (In the stream-down state
+            # the fallback cannot trigger. The composite-primary
+            # mode (2026-12-24) consults the same row in the same
+            # state and rides this same ordering. (In the
+            # stream-down state
             # the shadow row's primary_decision context reads None:
             # no composed decision exists yet at its write time. Its
             # own computation, decision and grading are unchanged.)

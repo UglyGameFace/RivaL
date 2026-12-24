@@ -94,14 +94,30 @@ def test_config_defaults_freeze_the_variation_intakes(monkeypatch):
 
 
 def test_issuance_switches_default_to_issuing():
+    # Archive / gbm / volcal stay on: the live vector they gate is
+    # the same one M9's factory-timing issuance rides, so the
+    # 2026-12-24 perp-programme kill could not flip them without
+    # stopping a protected test. Pooled + competition moved to the
+    # retired list in test_retired_families_stay_off below.
     for name in (
         "ISSUE_ARCHIVE_V1_CHALLENGERS",
         "ISSUE_GBM_V1_CHALLENGERS",
         "ISSUE_VOLCAL_V1_CHALLENGERS",
-        "ISSUE_POOLED_CHALLENGERS",
-        "ISSUE_COMPETITION_CHALLENGERS",
     ):
         assert getattr(forward_audit, name) is True, name
+
+
+def test_pipe_kill_flags_default_off(monkeypatch):
+    """Owner kill order 2026-12-24 (pipes audit): the Kalshi
+    up/down forecast loop and the advance-forecast stage ship
+    retired — their Settings flags default off, and only an
+    explicit env opt-in revives them."""
+    for name in ("RIVAL_KALSHI_UPDOWN_ENABLED",
+                 "RIVAL_ADVANCE_FORECASTS_ENABLED"):
+        monkeypatch.delenv(name, raising=False)
+    settings = Settings(_env_file=None)
+    assert settings.rival_kalshi_updown_enabled is False
+    assert settings.rival_advance_forecasts_enabled is False
 
 
 def test_retired_families_stay_off():
@@ -110,7 +126,9 @@ def test_retired_families_stay_off():
     # 2026-11-30 (owner's waste-stop directive, cleanup audit A5):
     # fits frozen at 2026-11-13, 0 of 40 scopes qualified. The
     # 2026-12-12 dead-family retirement added the remaining promotion
-    # trial families' own switches to the off list.
+    # trial families' own switches to the off list. The 2026-12-24
+    # owner kill order (pipes audit, perp programme) added the
+    # pooled and competition issuance switches.
     for name in (
         "ISSUE_FLOW_CHALLENGERS",
         "ISSUE_FLOW_V3_CHALLENGERS",
@@ -124,6 +142,8 @@ def test_retired_families_stay_off():
         "ISSUE_CROSS_V1_CHALLENGERS",
         "ISSUE_LAB_CHALLENGERS",
         "ISSUE_CALIBRATED_CHALLENGERS",
+        "ISSUE_POOLED_CHALLENGERS",
+        "ISSUE_COMPETITION_CHALLENGERS",
     ):
         assert getattr(forward_audit, name) is False, name
 

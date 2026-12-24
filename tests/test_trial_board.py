@@ -361,17 +361,16 @@ def test_issuance_off_follows_the_forward_audit_switches(monkeypatch):
     from parlay_bot.discord_app.trial_board import issuance_off
     from parlay_bot.perpetuals import forward_audit
 
-    # At the shipped defaults the funnel's own switches are on; the
-    # families retired on 2026-12-12 are off at their own switches
+    # Shipped defaults after the 2026-12-24 owner kill order (pipes
+    # audit, perp programme): the competition and pooled switches are
+    # off, so their families read off the board; the families retired
+    # on 2026-12-12 were already off at their own switches
     # (cross_all_v1 shares the cross switch, as _FAMILY_ISSUE_FLAGS
-    # has always mapped it).
-    assert not issuance_off("gaussian_nb_v1")
-    assert not issuance_off("knn21_v1")
-    assert not issuance_off("pooled_5m_1273de73aa15")
+    # has always mapped it), and an unknown family is never hidden.
+    assert issuance_off("gaussian_nb_v1")
+    assert issuance_off("knn21_v1")
+    assert issuance_off("pooled_5m_1273de73aa15")
     assert not issuance_off("some_future_family_v1")
-    # Families retired before the stop stay off on their own records,
-    # joined on 2026-12-12 by the lab designs, the calibrated
-    # incumbent and both cross families at their own switches.
     assert issuance_off("lab_5m_24a17f9781")
     assert issuance_off("calib_incumbent_v1")
     assert issuance_off("cross_all_v1")
@@ -379,9 +378,12 @@ def test_issuance_off_follows_the_forward_audit_switches(monkeypatch):
     assert issuance_off("flow_v1")
     assert issuance_off("liq_v1")
     assert issuance_off("regime_v2")
-    monkeypatch.setattr(forward_audit, "ISSUE_COMPETITION_CHALLENGERS", False)
-    assert issuance_off("gaussian_nb_v1")
-    assert not issuance_off("pooled_5m_1273de73aa15")   # its own switch still on
+    # The board follows the switches live: re-enabling the
+    # competition switch returns its families to the board, while
+    # the pooled family stays off on its own (still-off) switch.
+    monkeypatch.setattr(forward_audit, "ISSUE_COMPETITION_CHALLENGERS", True)
+    assert not issuance_off("gaussian_nb_v1")
+    assert issuance_off("pooled_5m_1273de73aa15")   # its own switch still off
 
 
 def _board_with_evidence(tmp_path, evidence, name="board.sqlite"):

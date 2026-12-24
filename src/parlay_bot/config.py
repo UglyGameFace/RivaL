@@ -81,6 +81,24 @@ class Settings(BaseSettings):
     rival_polybolt_recorder_enabled: bool = Field(default=True)
     rival_kalshi_brti_enabled: bool = Field(default=True)
     rival_settlement_index_seconds: int = Field(default=10, ge=5, le=30)
+    # Kalshi up/down forecast loop (rival_kalshi_updown issuance).
+    # RETIRED 2026-12-24 on the owner's kill order (pipes audit):
+    # 18,874 settled forecasts at 49.6% accuracy — a coin flip on a
+    # huge sample, with no money grading. The loop no longer spawns
+    # while this is off; its ledger rows stay as history. Rollback:
+    # set RIVAL_KALSHI_UPDOWN_ENABLED=true and redeploy.
+    rival_kalshi_updown_enabled: bool = Field(default=False)
+    # Advance-forecast issuance (AdvanceForecastMonitor ->
+    # rival_advance_forecasts). RETIRED 2026-12-24 on the owner's
+    # kill order (pipes audit): 1.09M forecasts issued, model Brier
+    # worse than its own baseline, and zero deliveries ever
+    # (rival_advance_deliveries has 0 rows). The perp loop's advance
+    # stage no longer runs while this is off; existing rows keep
+    # settling through the monitor's own settlement path being
+    # equally stopped — history is preserved, production stops.
+    # Rollback: set RIVAL_ADVANCE_FORECASTS_ENABLED=true and
+    # redeploy.
+    rival_advance_forecasts_enabled: bool = Field(default=False)
     # Forward collection for the N1 options-implied pre-test (design +
     # amendment 2026-11-19): the historical Deribit surface archive the
     # design wanted is paid-only (step 0), so the owner chose the free route

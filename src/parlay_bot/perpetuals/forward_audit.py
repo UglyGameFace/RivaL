@@ -275,13 +275,22 @@ ISSUE_CALIBRATED_CHALLENGERS = False
 # Pooled multi-year ("6-year") shadow issuance: _pooled_calls rows enter
 # the same competition ledger as every other challenger family. Kill
 # switch for issuance only; existing rows keep settling either way.
-ISSUE_POOLED_CHALLENGERS = True
+# RETIRED 2026-12-24 on the owner's kill order (pipes audit, perp
+# programme): the switch is off, so no new pooled rows are issued;
+# existing rows keep settling. Flip back only with a fresh owner
+# decision.
+ISSUE_POOLED_CHALLENGERS = False
 # Shadow-model competition issuance (model_competition.py): the NB/kNN
 # pattern families plus the imported boosted/historical artifact
 # candidates all enter through ShadowModelCompetition.issue(). Kill
 # switch for that call (and its prepare()) only; competition settlement
 # keeps grading existing rows either way.
-ISSUE_COMPETITION_CHALLENGERS = True
+# RETIRED 2026-12-24 on the owner's kill order (pipes audit, perp
+# programme: ~14,700 held evaluations, 0 promotions ever, every
+# scope's conservative mean negative at the 14 bps gate): the switch
+# is off, so no new competition rows are issued; existing rows keep
+# settling. Flip back only with a fresh owner decision.
+ISSUE_COMPETITION_CHALLENGERS = False
 
 # The per-cycle fast pass grades recent targets; the hourly full pass (same
 # place) still grades anything older. 3 days made every batch walk ~19k

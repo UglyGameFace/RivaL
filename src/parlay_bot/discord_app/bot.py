@@ -2035,7 +2035,11 @@ class RivalDiscordClient(discord.Client):
                 self._context_task = self._spawn_worker(
                     self._context_loop(), name="rival-binance-context",
                 )
-            if self._kalshi_updown_task is None:
+            # Kalshi up/down forecasts retired 2026-12-24 (owner
+            # kill order, pipes audit): the loop spawns only while
+            # RIVAL_KALSHI_UPDOWN_ENABLED is on (default off).
+            if self._kalshi_updown_task is None \
+                    and self.settings.rival_kalshi_updown_enabled:
                 self._kalshi_updown_task = self._spawn_worker(
                     self._kalshi_updown_loop(), name="rival-kalshi-updown",
                 )
@@ -5155,7 +5159,11 @@ class RivalDiscordClient(discord.Client):
             # The separate lead head needs only native completed candles.
             # Issue it BEFORE optional spike analysis and heavyweight research;
             # the incumbent's causal spike-before-forecast ordering stays intact.
-            if self.autonomous is not None:
+            # Advance-forecast issuance retired 2026-12-24 (owner kill
+            # order, pipes audit): the stage runs only while
+            # RIVAL_ADVANCE_FORECASTS_ENABLED is on (default off).
+            if self.autonomous is not None \
+                    and self.settings.rival_advance_forecasts_enabled:
                 try:
                     advance_issued, advance_settled = await asyncio.wait_for(
                         self.autonomous.advance_cycle(), timeout=PERP_ADVANCE_TIMEOUT_SECONDS,

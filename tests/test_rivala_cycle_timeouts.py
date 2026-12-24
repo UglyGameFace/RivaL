@@ -137,7 +137,14 @@ def test_postgres_background_lock_wait_is_cancelled_after_limit():
 def _perp_client(monkeypatch, *, collector=None, autonomous=None):
     """One-iteration _perp_loop client: is_closed flips True after the first pass."""
     client = object.__new__(RivalDiscordClient)
-    client.settings = SimpleNamespace(rival_perp_collection_seconds=300)
+    # The advance stage is retired in production (2026-12-24 owner
+    # kill order: RIVAL_ADVANCE_FORECASTS_ENABLED defaults off);
+    # these tests exercise the stage's own timeout/ordering
+    # machinery, so the client opts in explicitly.
+    client.settings = SimpleNamespace(
+        rival_perp_collection_seconds=300,
+        rival_advance_forecasts_enabled=True,
+    )
     client.store = SimpleNamespace()
     client.perp_collector = SimpleNamespace(
         assets=("BTC",), providers=("binance",),

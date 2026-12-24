@@ -168,9 +168,13 @@ def test_retired_named_families_are_stopped_at_their_cycle_switches():
     """The named challenger families are prepared by the bot cycle
     under their own ISSUE_* switches; the retirement flips those
     switches off (xmarket's was already off since 2026-11-30). The
-    switches of everything outside the dead set stay on -- including
-    the funnel's master competition switch and the factory timing
-    switch (M9's own ledger)."""
+    2026-12-24 owner kill order (pipes audit) added the perp
+    programme's two remaining issuance switches -- the competition
+    funnel's master switch and the pooled switch -- to the off list.
+    The switches of everything outside the dead set stay on,
+    including the factory timing switch (M9's own ledger) and the
+    archive / gbm / volcal switches (the live-vector path M9's
+    timing issuance rides)."""
     for name in (
         "ISSUE_CALIBRATED_CHALLENGERS",
         "ISSUE_CROSS_V1_CHALLENGERS",
@@ -180,11 +184,11 @@ def test_retired_named_families_are_stopped_at_their_cycle_switches():
         "ISSUE_REGIME_LIVE_FAST_V1_CHALLENGERS",
         "ISSUE_LAB_CHALLENGERS",
         "ISSUE_XMARKET_V1_CHALLENGERS",
+        "ISSUE_COMPETITION_CHALLENGERS",
+        "ISSUE_POOLED_CHALLENGERS",
     ):
         assert getattr(forward_audit, name) is False, name
     for name in (
-        "ISSUE_COMPETITION_CHALLENGERS",
-        "ISSUE_POOLED_CHALLENGERS",
         "ISSUE_ARCHIVE_V1_CHALLENGERS",
         "ISSUE_GBM_V1_CHALLENGERS",
         "ISSUE_VOLCAL_V1_CHALLENGERS",

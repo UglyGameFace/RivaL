@@ -65,9 +65,13 @@ dies as ``missing_features`` /
 ``unavailable`` — the state that has silenced the engine since
 2026-12-21. While ``RIVAL_COMPOSED_BIGGAP_FALLBACK_ENABLED`` is on,
 composition consults the composite shadow's recorded recomputation
-of the SAME fire (``polymarket_composite_shadow``; in that state
-the bot records the shadow first, so its row exists by composition
-time): when the shadow's decision is ``agree`` and its fired gap —
+of the SAME fire (``polymarket_composite_shadow``): in that state
+the bot's live path records the shadow first, and the replay sweep
+defers a refusal read until its shadow row exists (or the bounded
+defer window lapses) — so whichever composer reaches the read, its
+shadow row is there to consult (the two-sided guarantee the
+2026-12-24 sweep-race miss proved necessary): when the shadow's
+decision is ``agree`` and its fired gap —
 |distance_pct| of the composite against the strike — exceeds
 ``BIGGAP_FALLBACK_MIN_GAP_BP`` (25 bp, above the composite's worst
 measured deviation from the index, 21.7 bp), the decision is
@@ -252,6 +256,28 @@ BIGGAP_FALLBACK_MIN_GAP_BP = 25.0
 BIGGAP_FALLBACK_MARKER = "composite_fallback_biggap"
 BIGGAP_FALLBACK_PRIMARY_DETAIL = "no_oracle_reference:stream_not_ready"
 
+# How long the replay sweep (``compose_pending``) defers a
+# stream-refusal read whose composite-shadow row has not landed
+# yet. In that one state the bot's live path records the shadow
+# BEFORE composing, but the shadow step can take minutes — its
+# notice refresh waits out Gamma's strike publication on a
+# hard-bounded 120 s budget, plus a final fetch, the composite
+# snapshot and the write (~180 s worst case) — while the sweep
+# replays pending reads every 120 s. Without this deferral the
+# sweep composes the read first, the fallback's consult finds no
+# shadow row, stands down fail-safe, and the one qualifying call
+# shape is written as a plain ``unavailable``, final, because
+# composition is write-once: the 2026-12-24 miss of
+# eth-updown-1h-1798077600 (shadow agree at 31.7 bp; the composed
+# row was written 51 s after its read, 29 s before its shadow
+# row). 300 s clears the shadow step's bounded worst case with
+# headroom. A refusal read whose shadow row never lands (the live
+# task died mid-flight; a restart straddled the fire) is released
+# by age and composes on the primary read alone, exactly as it
+# would have before the fallback existed — deferral can delay a
+# refusal decision by minutes, never lose one.
+BIGGAP_FALLBACK_SHADOW_DEFER_SECONDS = 300.0
+
 
 def decide(*, learner_state: str, learner_direction,
            trigger_direction: str, edge: float | None = None,
@@ -322,7 +348,8 @@ class PolymarketComposedEngine:
     trigger fire, derived from that fire's S2 learner read."""
 
     def __init__(self, store, *, entry_price_cap_enabled: bool = False,
-                 biggap_fallback_enabled: bool = False):
+                 biggap_fallback_enabled: bool = False,
+                 biggap_fallback_shadow_expected: bool = False):
         self.store = store
         # The entry-price cap's live state for this instance, wired
         # from Settings by the bot; False (the default) composes
@@ -332,6 +359,15 @@ class PolymarketComposedEngine:
         # from Settings by the bot; False (the default) composes
         # exactly as the engine did before the fallback existed.
         self._biggap_fallback_enabled = bool(biggap_fallback_enabled)
+        # Whether the composite shadow is recording for this
+        # instance (wired from the shadow's own Settings flag by the
+        # bot). The replay sweep defers a young stream-refusal read
+        # only while a shadow row is genuinely expected for it; with
+        # no shadow recording, no row can ever land, so nothing is
+        # ever deferred and the sweep behaves exactly as it did
+        # before the fallback existed.
+        self._biggap_fallback_shadow_expected = bool(
+            biggap_fallback_shadow_expected)
         self._lock = threading.RLock()
         self._initialized = False
         self._standing_cache: tuple[float, dict] | None = None
@@ -882,11 +918,32 @@ class PolymarketComposedEngine:
         decision yet (the S2 backlog, watcher-raced fires, restarts).
         Deterministic — a decision is a pure function of the recorded
         read and call, so replay reproduces exactly what live
-        composition would have written. Returns counts by decision."""
+        composition would have written. Returns counts by decision.
+
+        One bounded exception, for the big-gap fallback: in the
+        stream-refusal state a decision is ALSO a function of the
+        fire's composite-shadow row, which the live path records
+        seconds-to-minutes after the read. While that row is still
+        outstanding and the read is younger than
+        ``BIGGAP_FALLBACK_SHADOW_DEFER_SECONDS``, this sweep defers
+        the read to a later pass instead of composing it — composing
+        it now would write the fail-safe ``unavailable`` the live
+        path would not have written, final, because composition is
+        write-once (the 2026-12-24 eth-updown-1h-1798077600 miss:
+        this sweep composed a 31.7 bp qualifying fire 29 s before
+        its shadow row landed). Once the shadow row exists the read
+        composes with the fallback consult satisfied; once the defer
+        window lapses it composes on the primary read alone. The
+        deferral is armed only when the fallback is enabled AND the
+        shadow is recording (both wired from Settings by the bot);
+        otherwise this method is byte-for-byte the pre-fallback
+        sweep."""
         self.initialize()
         with self.store.connect() as conn:
             pairs = conn.execute(
-                """SELECT r.slug AS read_slug
+                """SELECT r.slug AS read_slug,
+                          r.state_detail AS read_detail,
+                          r.recorded_at AS read_recorded_at
                    FROM rival_poly_trigger_learner_reads r
                    LEFT JOIN rival_poly_composed_decisions d
                      ON d.trigger_model=r.trigger_model AND d.slug=r.slug
@@ -894,14 +951,76 @@ class PolymarketComposedEngine:
                    ORDER BY r.recorded_at LIMIT ?""",
                 (PROPOSER_MODEL, int(limit)),
             ).fetchall()
+        deferred = self._biggap_shadow_deferred_slugs(pairs)
         counts = {decision: 0 for decision in DECISIONS}
         counts["composed"] = 0
         for row in pairs:
+            if row["read_slug"] in deferred:
+                continue
             result = self.compose_for_slug(row["read_slug"])
             if result in counts:
                 counts[result] += 1
                 counts["composed"] += 1
         return counts
+
+    def _biggap_shadow_deferred_slugs(self, pairs) -> set:
+        """The pending reads this sweep pass must not compose yet:
+        stream-refusal reads (the fallback's one trigger state)
+        younger than the defer window whose composite-shadow row
+        has not landed. Empty unless the fallback is enabled and
+        the shadow is recording for this instance. An unparseable
+        recorded_at never defers — the read composes as it always
+        has rather than risk sticking on a bad stamp."""
+        if not (self._biggap_fallback_enabled
+                and self._biggap_fallback_shadow_expected):
+            return set()
+        now = datetime.now(UTC)
+        candidates = []
+        for row in pairs:
+            if row["read_detail"] != BIGGAP_FALLBACK_PRIMARY_DETAIL:
+                continue
+            try:
+                recorded = row["read_recorded_at"]
+                if not isinstance(recorded, datetime):
+                    recorded = datetime.fromisoformat(str(recorded))
+            except (TypeError, ValueError):
+                continue
+            if recorded.tzinfo is None:
+                recorded = recorded.replace(tzinfo=UTC)
+            if (now - recorded).total_seconds() \
+                    < BIGGAP_FALLBACK_SHADOW_DEFER_SECONDS:
+                candidates.append(row["read_slug"])
+        if not candidates:
+            return set()
+        try:
+            with self.store.connect() as conn:
+                if not _table_columns(
+                        conn, self.store.database.backend,
+                        "rival_poly_composite_shadow_decisions"):
+                    return set()
+                marks = ",".join("?" for _ in candidates)
+                present = {
+                    row["slug"]
+                    for row in conn.execute(
+                        """SELECT slug
+                           FROM rival_poly_composite_shadow_decisions
+                           WHERE trigger_model=? AND slug IN ("""
+                        + marks + ")",
+                        (PROPOSER_MODEL, *candidates),
+                    ).fetchall()
+                }
+        except Exception:  # noqa: BLE001 - deferral never breaks the sweep
+            _LOG.exception(
+                "RivaL composed big-gap deferral check failed; "
+                "composing without deferral this pass")
+            return set()
+        deferred = set(candidates) - present
+        if deferred:
+            _LOG.info(
+                "RivaL composed sweep deferred %d stream-refusal "
+                "read(s) pending their composite-shadow rows "
+                "(big-gap fallback)", len(deferred))
+        return deferred
 
     # ---- presentation reads (S6 callmaker) ---------------------------
 

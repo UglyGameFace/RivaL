@@ -3585,7 +3585,9 @@ class RivalDiscordClient(discord.Client):
             entry_price_cap_enabled=bool(
                 self.settings.rival_composed_entry_price_cap_enabled),
             biggap_fallback_enabled=bool(
-                self.settings.rival_composed_biggap_fallback_enabled))
+                self.settings.rival_composed_biggap_fallback_enabled),
+            biggap_fallback_shadow_expected=bool(
+                self.settings.rival_composed_shadow_enabled))
         composite_shadow = _composite_shadow.CompositeShadowRecorder(
             self.store)
         race = _learner_race.LearnerRaceRecorder(self.store)
@@ -4194,6 +4196,16 @@ class RivalDiscordClient(discord.Client):
             # the shadow row's primary_decision context reads None:
             # no composed decision exists yet at its write time. Its
             # own computation, decision and grading are unchanged.)
+            # The ordering alone does not close the race, though:
+            # this step's shadow can spend minutes in its notice
+            # refresh while the 120 s replay sweep reaches the same
+            # pending read — the 2026-12-24 eth-updown-1h miss,
+            # composed by the sweep 29 s before its shadow row
+            # landed. The sweep therefore defers a stream-refusal
+            # read until its shadow row exists or the defer window
+            # lapses (polymarket_composed's
+            # BIGGAP_FALLBACK_SHADOW_DEFER_SECONDS), so no composer
+            # can reach the consult before the shadow does.
             if (notice is not None and reference is None
                     and reference_reason == "stream_not_ready"):
                 await _shadow_step()

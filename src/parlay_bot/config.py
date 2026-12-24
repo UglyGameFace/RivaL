@@ -303,6 +303,19 @@ class Settings(BaseSettings):
     # no decision, and the flag is its kill switch — off, the loop
     # is never spawned and the file is never touched.
     rival_composite_twap_sampler_enabled: bool = Field(default=True)
+    # Fire-offset test (pre-registered 2026-12-24,
+    # rival-fire-offset-test-preregistration-20261223): while True,
+    # the composite shadow also records the fires of the three
+    # non-base offset lanes (+30s/+60s/+180s earliest-fire trigger
+    # variants) alongside the +120s base control, each under its
+    # own trigger-model identity in the shadow's table, graded on
+    # real settlements by the shadow's lane summary. The +30s
+    # variant is evaluated in-bot only while this flag is on.
+    # Turning it off stops all offset-lane recording and restores
+    # the base-only shadow exactly; no live decision reads any
+    # lane's rows (the big-gap fallback consults the base model's
+    # rows only). The flag is the test's kill switch.
+    rival_composed_offset_lanes_enabled: bool = Field(default=True)
 
     # Workstream G stack sampler (2026-12-17): env-gated, OFF by
     # default. While enabled, the bot samples thread and task stacks

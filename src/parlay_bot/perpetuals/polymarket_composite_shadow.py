@@ -94,6 +94,24 @@ METHOD = "spot-composite-median-1m"
 PROVENANCE = "composite_shadow"
 FEATURE_CONTRACT = "book10-oracle3-xvenue4-context3-v1"
 
+# Fire-offset test lanes (pre-registered 2026-12-24,
+# rival-fire-offset-test-preregistration-20261223): the trigger
+# models whose fires this recorder also shadows when the test's
+# flag is on, mapped to their earliest-fire floor in seconds. Each
+# lane is the base trigger rule with exactly that one setting
+# changed; the base model is the +120 s CONTROL lane. Rows stay
+# keyed by trigger model — the ledger separation every RivaL
+# challenger uses — and no live surface reads any lane's rows:
+# the big-gap fallback consults the base model's rows only, by
+# its own key, exactly as before.
+OFFSET_LANES = {
+    "polymarket-desk-trigger-early30-v1": 30,
+    "polymarket-desk-trigger-early60-v1": 60,
+    "polymarket-desk-trigger-v1": 120,
+    "polymarket-desk-trigger-late180-v1": 180,
+}
+OFFSET_CONTROL_MODEL = "polymarket-desk-trigger-v1"
+
 # The shadow volatility's frozen shape: log returns between the
 # trailing one-minute median closes (at most VOL_MAX_CLOSES closes =
 # VOL_MAX_CLOSES-1 returns), scaled to the window's remaining life.
@@ -705,6 +723,208 @@ class CompositeShadowRecorder:
             },
             "promoted": False,
         }
+
+    def lane_summary(self, *, since: str | None = None) -> dict:
+        """The fire-offset test's grader (pre-registered
+        2026-12-24): the per-scope evidence fields of ``summary()``
+        computed per offset lane (``OFFSET_LANES``), plus the
+        paired same-window comparison against the +120 s control
+        lane the preregistration's verdict leg reads.
+
+        ``since`` (an ISO stamp) restricts the sample to rows
+        decided at or after it — the preregistration's prospective
+        sample starts at its registration epoch, which excludes
+        the control lane's pre-registration tape by construction.
+        The paired set for a scope is the slugs where BOTH the
+        lane and the control recorded a settled agree in the
+        sample; the comparison reports each side's mean net on
+        that set, the mean difference, and its day-clustered 95%
+        interval. ``promoted`` is always False: a lane verdict
+        licenses a written proposal, never a change."""
+        self.initialize()
+        models = sorted(OFFSET_LANES)
+        marks = ",".join("?" for _ in models)
+        query = f"""SELECT s.*, o.direction AS outcome,
+                          o.resolved_at AS outcome_resolved_at
+                   FROM rival_poly_composite_shadow_decisions s
+                   LEFT JOIN rival_polymarket_ai_outcomes o
+                     ON o.slug=s.slug AND o.condition_id=s.condition_id
+                   WHERE s.trigger_model IN ({marks})"""
+        params: list = list(models)
+        if since is not None:
+            query += " AND s.decided_at>=?"
+            params.append(str(since))
+        with self.store.connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        by_lane: dict[str, list] = {model: [] for model in models}
+        for row in rows:
+            by_lane[str(row["trigger_model"])].append(row)
+        stats = {model: _lane_scope_stats(lane_rows)
+                 for model, lane_rows in by_lane.items()}
+        control_stats = stats.get(OFFSET_CONTROL_MODEL, {})
+
+        def _scope_report(scope: dict) -> dict:
+            nets = [net for _day, net in scope["nets"]]
+            return {
+                "decisions": scope["decisions"],
+                "agrees": scope["agrees"],
+                "settled_agrees": scope["settled_agrees"],
+                "settled_days": len(scope["days"]),
+                "halves_settled": _halves(
+                    scope["nets"], scope["days"])["counts"],
+                "halves_mean_net_cents": _halves(
+                    scope["nets"], scope["days"])["mean_net_cents"],
+                "mean_net_cents": (
+                    sum(nets) / len(nets) * 100 if nets else None),
+                "day_clustered_ci95_low_cents": _day_clustered_ci_low(
+                    scope["nets"]),
+                "brier": (sum(scope["brier"]) / len(scope["brier"])
+                          if scope["brier"] else None),
+            }
+
+        lanes: dict[str, dict] = {}
+        for model in models:
+            lane_scopes: dict[str, dict] = {}
+            for (asset, horizon), scope in sorted(
+                    stats[model].items()):
+                report = _scope_report(scope)
+                if model != OFFSET_CONTROL_MODEL:
+                    control_scope = control_stats.get(
+                        (asset, horizon))
+                    paired = None
+                    if control_scope is not None:
+                        shared = sorted(
+                            set(scope["slug_nets"])
+                            & set(control_scope["slug_nets"]))
+                        if shared:
+                            lane_nets = [scope["slug_nets"][slug][1]
+                                         for slug in shared]
+                            control_nets = [
+                                control_scope["slug_nets"][slug][1]
+                                for slug in shared]
+                            diffs = [
+                                (scope["slug_nets"][slug][0],
+                                 scope["slug_nets"][slug][1]
+                                 - control_scope["slug_nets"][slug][1])
+                                for slug in shared]
+                            paired = {
+                                "paired_settled_agrees": len(shared),
+                                "lane_mean_net_cents": (
+                                    sum(lane_nets) / len(lane_nets)
+                                    * 100),
+                                "control_mean_net_cents": (
+                                    sum(control_nets)
+                                    / len(control_nets) * 100),
+                                "difference_cents": (
+                                    sum(lane_nets) / len(lane_nets)
+                                    - sum(control_nets)
+                                    / len(control_nets)) * 100,
+                                "difference_ci95": _day_clustered_ci(
+                                    diffs),
+                            }
+                    report["paired_vs_control"] = paired
+                lane_scopes[f"{asset}-{horizon}m"] = report
+            lanes[model] = {
+                "offset_seconds": OFFSET_LANES[model],
+                "control": model == OFFSET_CONTROL_MODEL,
+                "rows": len(by_lane[model]),
+                "scopes": lane_scopes,
+            }
+        return {
+            "shadow_model": MODEL, "method": METHOD,
+            "provenance": PROVENANCE,
+            "test": "fire-offset-v1",
+            "since": since,
+            "control_model": OFFSET_CONTROL_MODEL,
+            "lanes": lanes,
+            "promoted": False,
+        }
+
+
+def _lane_scope_stats(rows) -> dict:
+    """Per-scope grading for one lane's rows: the settled-agree
+    nets (per slug and as (day, net) pairs), the day set, and the
+    Brier inputs — computed with exactly the conditions and the
+    fee formula ``summary()`` grades by (an equivalence test pins
+    the two to each other on the control lane). Rows are the
+    outcome-joined shadow rows ``summary()`` reads."""
+    from parlay_bot.perpetuals.polymarket_learning import (
+        polymarket_fee,
+        polymarket_scheduled_fee_rate,
+    )
+
+    scopes: dict[tuple[str, int], dict] = {}
+    for row in rows:
+        scope = scopes.setdefault(
+            (row["asset"], int(row["horizon"])),
+            {"decisions": 0, "agrees": 0, "settled_agrees": 0,
+             "nets": [], "slug_nets": {}, "days": set(), "brier": []})
+        scope["decisions"] += 1
+        if row["decision"] == "agree":
+            scope["agrees"] += 1
+        if row["outcome"] not in ("UP", "DOWN"):
+            continue
+        if row["learner_state"] == "ok" \
+                and row["probability_up"] is not None:
+            scope["brier"].append(
+                (float(row["probability_up"])
+                 - (1.0 if row["outcome"] == "UP" else 0.0)) ** 2)
+        if row["decision"] != "agree" \
+                or row["entry_price"] is None:
+            continue
+        try:
+            rate = polymarket_scheduled_fee_rate(
+                asset=row["asset"], horizon=int(row["horizon"]),
+                issued_at=datetime.fromisoformat(
+                    str(row["decided_at"])))
+            entry = float(row["entry_price"])
+            won = row["outcome"] == row["trigger_direction"]
+            net = (1.0 if won else 0.0) - entry \
+                - polymarket_fee(entry, rate)
+        except (ValueError, TypeError, OverflowError):
+            continue
+        day = str(row["decided_at"])[:10]
+        scope["settled_agrees"] += 1
+        scope["nets"].append((day, net))
+        scope["slug_nets"][str(row["slug"])] = (day, net)
+        scope["days"].add(day)
+    return scopes
+
+
+def _halves(nets: list, days: set) -> dict:
+    """The chronological-halves split ``summary()`` reports —
+    ordered distinct days, mid = days[count // 2], first half is
+    day <= mid — with each half's settled-agree count and mean
+    net (the fire-offset preregistration's 'both halves positive'
+    leg reads the means; ``summary()`` reports the counts)."""
+    if not days:
+        return {"counts": [0, 0], "mean_net_cents": [None, None]}
+    ordered_days = sorted(days)
+    mid = ordered_days[len(ordered_days) // 2]
+    first = [net for day, net in nets if day <= mid]
+    second = [net for day, net in nets if day > mid]
+    return {
+        "counts": [len(first), len(second)],
+        "mean_net_cents": [
+            (sum(first) / len(first) * 100 if first else None),
+            (sum(second) / len(second) * 100 if second else None),
+        ],
+    }
+
+
+def _day_clustered_ci(nets_by_day: list) -> list | None:
+    """[low, high] day-clustered 95% interval on the mean, from
+    ``_day_clustered_ci_low`` applied to the values and their
+    negations. None when the low bound is undefined (< 2 day
+    clusters)."""
+    low = _day_clustered_ci_low(nets_by_day)
+    if low is None:
+        return None
+    neg_low = _day_clustered_ci_low(
+        [(day, -net) for day, net in nets_by_day])
+    if neg_low is None:
+        return None
+    return [low, -neg_low]
 
 
 def _day_clustered_ci_low(nets_by_day: list) -> float | None:

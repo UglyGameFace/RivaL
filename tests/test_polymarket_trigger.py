@@ -561,21 +561,26 @@ def test_watch_window_matrix_fires_each_variant_on_shared_polls(tmp_path):
     result = asyncio.run(_watch(
         challenger, clock, displacement=0.001, variants=VARIANTS))
     assert result["outcome"] == "fired"
-    # This is a 900s window: the S1b six are evaluated and fire; the
-    # window-fitted variants are not evaluated here at all.
-    for variant in VARIANTS[:6]:
-        assert result["variants"][variant.model]["outcome"] == "fired"
-        assert challenger.summary(variant.model)["calls"] == 1
-    for variant in VARIANTS[6:]:
-        assert variant.model not in result["variants"]
-        assert challenger.summary(variant.model)["calls"] == 0
+    # This is a 900s window: every unscoped variant (the S1b six
+    # and the fire-offset test's +30 s lane) is evaluated and
+    # fires; the window-fitted variants are scoped to other window
+    # lengths and are not evaluated here at all.
+    for variant in VARIANTS:
+        if variant.windows:
+            assert variant.model not in result["variants"]
+            assert challenger.summary(variant.model)["calls"] == 0
+        else:
+            assert result["variants"][variant.model][
+                "outcome"] == "fired"
+            assert challenger.summary(variant.model)["calls"] == 1
     # A second watch of the same window is fully deduped per variant.
     clock2 = _Clock(WS + 200)
     result = asyncio.run(_watch(
         challenger, clock2, displacement=0.001, variants=VARIANTS))
     assert result["outcome"] == "already_fired"
-    for variant in VARIANTS[:6]:
-        assert challenger.summary(variant.model)["calls"] == 1
+    for variant in VARIANTS:
+        if not variant.windows:
+            assert challenger.summary(variant.model)["calls"] == 1
 
 
 def test_watch_window_matrix_cap80_keeps_its_own_no_trigger(tmp_path):

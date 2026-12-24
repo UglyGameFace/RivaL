@@ -119,6 +119,12 @@ _REJECTION_LOOKUP_CHUNK = 200
 
 _TRIGGER_ENGINE_IDS = {
     "polymarket-desk-trigger-v1": "trigger-base",
+    # Fire-offset test lane (pre-registered 2026-12-24): a
+    # challenger registration like every other variant's — the
+    # composed engine's proposer stays the base model regardless
+    # of any tournament standing, so this record can never become
+    # a live call.
+    "polymarket-desk-trigger-early30-v1": "trigger-early30",
     "polymarket-desk-trigger-early60-v1": "trigger-early60",
     "polymarket-desk-trigger-late180-v1": "trigger-late180",
     "polymarket-desk-trigger-disp03-v1": "trigger-disp03",

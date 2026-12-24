@@ -27,6 +27,7 @@ exactly ONE setting off the base and keeps its own ledger identity
 variant's record is read off another's):
 
     polymarket-desk-trigger-v1          BASE (120s / 0.05% / mid <= 0.90)
+    polymarket-desk-trigger-early30-v1  earliest fire 120s -> 30s
     polymarket-desk-trigger-early60-v1  earliest fire 120s -> 60s
     polymarket-desk-trigger-late180-v1  earliest fire 120s -> 180s
     polymarket-desk-trigger-disp03-v1   displacement floor 0.05% -> 0.03%
@@ -77,6 +78,10 @@ from parlay_bot.perpetuals.polymarket_learning import (
 _LOG = logging.getLogger(__name__)
 
 MODEL = "polymarket-desk-trigger-v1"
+# The fire-offset test's +30 s lane model (see VARIANTS below):
+# a named constant because the bot's scope loops gate this one
+# variant's in-bot evaluation on the test's kill-switch flag.
+EARLY30_MODEL = "polymarket-desk-trigger-early30-v1"
 ASSET = "BTC"
 COINBASE_PAIR = "BTC-USD"
 WINDOW_SECONDS = 900  # the Desk lane is BTC 15m only
@@ -184,6 +189,13 @@ VARIANTS = (
     TriggerVariant("polymarket-desk-trigger-disp08-v1",
                    min_displacement=0.0008),
     TriggerVariant("polymarket-desk-trigger-cap80-v1", max_mid=0.80),
+    # Fire-offset test (pre-registered 2026-12-24,
+    # rival-fire-offset-test-preregistration-20261223): the +30 s
+    # lane of the earliest-fire-floor matrix, appended after the
+    # S1b six so the frozen matrix's order is untouched. It exists
+    # only for that test — the bot evaluates it in-bot only while
+    # the test's flag is on (RIVAL_COMPOSED_OFFSET_LANES_ENABLED).
+    TriggerVariant(EARLY30_MODEL, min_elapsed_s=30),
     # ---- Window-fitted variants (owner order 2026-12-03): the base
     # constants are the 15-minute numbers, and the S1b matrix carried
     # them unchanged onto the 5m and 60m windows. These two variants

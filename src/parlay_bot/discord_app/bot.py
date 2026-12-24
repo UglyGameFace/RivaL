@@ -3640,6 +3640,8 @@ class RivalDiscordClient(discord.Client):
         self._composite_shadow = composite_shadow
         self._composite_shadow_enabled = bool(
             self.settings.rival_composed_shadow_enabled)
+        self._offset_lanes_enabled = bool(
+            self.settings.rival_composed_offset_lanes_enabled)
         # S6: the live panel gates its headline call on this engine
         # while the callmaker flag is on (the service reads the flag
         # itself; with it off the engine reference is never used).
@@ -3684,6 +3686,12 @@ class RivalDiscordClient(discord.Client):
                 "surface reads it",
                 _twap_sampler.MODEL, _twap_sampler.GRID_S,
                 ",".join(_twap_sampler.ASSETS))
+        _LOG.info(
+            "RivaL fire-offset test lanes enabled=%s lanes=%s — "
+            "pre-registered 2026-12-24, shadow rows only, no live "
+            "surface reads them",
+            self._offset_lanes_enabled,
+            sorted(_composite_shadow.OFFSET_LANES))
         if self._composed_enabled:
             self._spawn_worker(
                 self._composed_sweep_loop(composed, race),
@@ -4213,10 +4221,26 @@ class RivalDiscordClient(discord.Client):
                 if (shadow is not None
                         and getattr(self, "_composite_shadow_enabled",
                                     False)):
+                    from parlay_bot.perpetuals import (
+                        polymarket_composite_shadow as _shadow_mod,
+                    )
                     from parlay_bot.perpetuals.polymarket_trigger import (
                         MODEL as _BASE_MODEL,
                     )
-                    if fire["trigger_model"] == _BASE_MODEL:
+                    # Fire-offset test (pre-registered 2026-12-24):
+                    # with the test's flag on, the shadow also
+                    # records the offset lanes' fires, each under
+                    # its own trigger-model identity; the base lane
+                    # (the +120 s control) is recorded exactly as
+                    # before, and with the flag off the gate is the
+                    # original base-only one.
+                    _shadow_lane = (
+                        fire["trigger_model"] == _BASE_MODEL
+                        or (getattr(self, "_offset_lanes_enabled",
+                                    False)
+                            and fire["trigger_model"]
+                            in _shadow_mod.OFFSET_LANES))
+                    if _shadow_lane:
                         self._note_loop_health(
                             "measure_trigger_fire", "composite_shadow",
                             action=f"slug={fire['slug']}")
@@ -4525,6 +4549,16 @@ class RivalDiscordClient(discord.Client):
                 self._note_loop_health(
                     scope_loop, "watch_window",
                     action=f"slug={notice.slug} window={window_start}")
+                # Fire-offset test kill switch (pre-registered
+                # 2026-12-24): the test-only +30 s variant is
+                # evaluated in-bot only while the test's flag is
+                # on; every other variant is evaluated exactly as
+                # before, flag or no flag.
+                _watch_variants = _trigger.VARIANTS
+                if not getattr(self, "_offset_lanes_enabled", False):
+                    _watch_variants = tuple(
+                        variant for variant in _watch_variants
+                        if variant.model != _trigger.EARLY30_MODEL)
                 summary = await _trigger.watch_window(
                     challenger,
                     slug=notice.slug, condition_id=notice.condition_id,
@@ -4532,7 +4566,7 @@ class RivalDiscordClient(discord.Client):
                     window_start=window_start,
                     up_token_id=notice.up_token_id,
                     down_token_id=notice.down_token_id,
-                    variants=_trigger.VARIANTS,
+                    variants=_watch_variants,
                     window_seconds=window_seconds, asset=asset,
                     fire_observer=fire_observer,
                     feed_factory=feed_factory, parity_recorder=parity,

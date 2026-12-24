@@ -58,6 +58,32 @@ with no recorded entry price is never capped. The cap is governed
 by ``RIVAL_COMPOSED_ENTRY_PRICE_CAP_ENABLED``; while it is off,
 composition is exactly what it was before the cap existed.
 
+The big-gap fallback (owner-approved 2026-12-23): while the
+PolyBolt Chainlink TWAP stream is refused, a fire's primary read
+dies as ``missing_features`` /
+``no_oracle_reference:stream_not_ready`` and composition records
+``unavailable`` — the state that has silenced the engine since
+2026-12-21. While ``RIVAL_COMPOSED_BIGGAP_FALLBACK_ENABLED`` is on,
+composition consults the composite shadow's recorded recomputation
+of the SAME fire (``polymarket_composite_shadow``; in that state
+the bot records the shadow first, so its row exists by composition
+time): when the shadow's decision is ``agree`` and its fired gap —
+|distance_pct| of the composite against the strike — exceeds
+``BIGGAP_FALLBACK_MIN_GAP_BP`` (25 bp, above the composite's worst
+measured deviation from the index, 21.7 bp), the decision is
+written ONCE as a live ``agree`` on the shadow's read — its
+probability, direction and weights — carrying
+``composite_fallback_biggap`` at the head of its state_detail and
+the fallback's full provenance in its evidence, so the fallback
+set stays separable from primary-fired calls forever. The decision
+is written in its final form by composition itself, never upgraded
+after the fact, so every downstream reader (Desk, tournament,
+grading) sees exactly one decision per fire, exactly as for a
+primary fire. The fallback can only trigger on the stream-refusal
+state: a primary read that produced any other outcome composes
+exactly as before, and with the flag off composition is exactly
+what it was before the fallback existed.
+
 This module writes its own table, graded on
 ``rival_polymarket_ai_outcomes`` exactly like the trigger challenger
 (market price at issuance is the baseline; RivaL's scheduled fee).
@@ -207,6 +233,25 @@ COMPOSED_SKIP_MIN_EDGE = 0.0
 # not a tuning knob.
 COMPOSED_ENTRY_PRICE_CAP = 0.75
 
+# The big-gap fallback (owner-approved 2026-12-23): the fired gap a
+# composite-shadow agreement must exceed before the fallback may
+# write it as a live call while the primary TWAP stream is down.
+# 25 bp sits above the composite's worst measured deviation from
+# the Chainlink index (21.7 bp; median 3.8, p90 9.4 — the 2026-12-23
+# backup-feed investigation), so a fallback call fires only where
+# the composite's own error cannot account for the gap. The
+# historical band above this line: 514 calls, +8.47¢/call, 85% won.
+# Frozen as the approved rule, not a tuning knob.
+BIGGAP_FALLBACK_MIN_GAP_BP = 25.0
+
+# The provenance marker at the head of a fallback decision's
+# state_detail, followed by the primary read's own detail — anyone
+# can split fallback calls from primary calls on this prefix
+# forever. And the primary state_detail the fallback keys on: the
+# PolyBolt stream refusal in force since 2026-12-21.
+BIGGAP_FALLBACK_MARKER = "composite_fallback_biggap"
+BIGGAP_FALLBACK_PRIMARY_DETAIL = "no_oracle_reference:stream_not_ready"
+
 
 def decide(*, learner_state: str, learner_direction,
            trigger_direction: str, edge: float | None = None,
@@ -276,12 +321,17 @@ class PolymarketComposedEngine:
     """The composed engine's own ledger: one decision per base-variant
     trigger fire, derived from that fire's S2 learner read."""
 
-    def __init__(self, store, *, entry_price_cap_enabled: bool = False):
+    def __init__(self, store, *, entry_price_cap_enabled: bool = False,
+                 biggap_fallback_enabled: bool = False):
         self.store = store
         # The entry-price cap's live state for this instance, wired
         # from Settings by the bot; False (the default) composes
         # exactly as the engine did before the cap existed.
         self._entry_price_cap_enabled = bool(entry_price_cap_enabled)
+        # The big-gap fallback's live state for this instance, wired
+        # from Settings by the bot; False (the default) composes
+        # exactly as the engine did before the fallback existed.
+        self._biggap_fallback_enabled = bool(biggap_fallback_enabled)
         self._lock = threading.RLock()
         self._initialized = False
         self._standing_cache: tuple[float, dict] | None = None
@@ -462,8 +512,46 @@ class PolymarketComposedEngine:
             strike_source = read["strike_source"]
         except (KeyError, IndexError):
             strike_source = None
+        # Big-gap fallback (owner-approved 2026-12-23): the primary
+        # read died on the refused TWAP stream and composition is
+        # about to record unavailable on that state alone. While the
+        # fallback is enabled, the composite shadow's recorded
+        # recomputation of this same fire may carry the call instead
+        # — only on its own agree, only above the big-gap line. The
+        # row below is then written once, in its final form, on the
+        # shadow's read: probability, direction and weights are the
+        # shadow's, the marker heads the state_detail, and the
+        # evidence carries the primary read's state beside the
+        # fallback's full provenance. Any other primary outcome —
+        # and every outcome while the flag is off — composes exactly
+        # as it did before the fallback existed.
+        fallback = None
+        if (decision == "unavailable"
+                and self._biggap_fallback_enabled
+                and read["state_detail"]
+                == BIGGAP_FALLBACK_PRIMARY_DETAIL):
+            fallback = self._biggap_fallback_read(read, call)
+        eff_learner_state = read["learner_state"]
+        eff_state_detail = read["state_detail"]
+        eff_probability_up = read["probability_up"]
+        eff_learner_direction = read["learner_direction"]
+        eff_weights_sha256 = read["weights_sha256"]
+        eff_weights_updates = read["weights_updates"]
+        eff_strike_source = strike_source
+        if fallback is not None:
+            decision = "agree"
+            edge, fee = fallback["edge"], fallback["fee"]
+            edge_probability_up = fallback["probability_up"]
+            eff_learner_state = fallback["learner_state"]
+            eff_state_detail = (
+                f"{BIGGAP_FALLBACK_MARKER}:{read['state_detail']}")
+            eff_probability_up = fallback["probability_up"]
+            eff_learner_direction = fallback["learner_direction"]
+            eff_weights_sha256 = fallback["weights_sha256"]
+            eff_weights_updates = fallback["weights_updates"]
+            eff_strike_source = fallback["strike_source"]
         stamp = datetime.now(UTC)
-        evidence = canonical({
+        evidence_fields = {
             "model": MODEL, "trigger_model": read["trigger_model"],
             "slug": read["slug"], "condition_id": read["condition_id"],
             "trigger_direction": call["direction"],
@@ -471,16 +559,16 @@ class PolymarketComposedEngine:
             "issued_at": str(call["issued_at"]),
             "read_recorded_at": str(read["recorded_at"]),
             "read_provenance": provenance,
-            "strike_source": strike_source,
+            "strike_source": eff_strike_source,
             "read_evidence_sha256": read["evidence_sha256"],
             "call_evidence_sha256": call["evidence_sha256"],
             "learner_model": LEARNER_MODEL,
-            "learner_state": read["learner_state"],
-            "state_detail": read["state_detail"],
-            "probability_up": read["probability_up"],
-            "learner_direction": read["learner_direction"],
-            "weights_sha256": read["weights_sha256"],
-            "weights_updates": read["weights_updates"],
+            "learner_state": eff_learner_state,
+            "state_detail": eff_state_detail,
+            "probability_up": eff_probability_up,
+            "learner_direction": eff_learner_direction,
+            "weights_sha256": eff_weights_sha256,
+            "weights_updates": eff_weights_updates,
             "decision": decision,
             "skip_edge": edge,
             "skip_fee": fee,
@@ -489,7 +577,27 @@ class PolymarketComposedEngine:
             "entry_price_cap_enabled": self._entry_price_cap_enabled,
             "edge_probability_up": edge_probability_up,
             "calibration_promoted": calibration_promoted,
-        })
+        }
+        if fallback is not None:
+            evidence_fields["primary_learner_state"] = \
+                read["learner_state"]
+            evidence_fields["primary_state_detail"] = \
+                read["state_detail"]
+            evidence_fields["fallback"] = {
+                "marker": BIGGAP_FALLBACK_MARKER,
+                "min_gap_bp": BIGGAP_FALLBACK_MIN_GAP_BP,
+                "gap_bp": fallback["gap_bp"],
+                "distance_pct": fallback["distance_pct"],
+                "shadow_model": fallback["shadow_model"],
+                "shadow_method": fallback["shadow_method"],
+                "shadow_provenance": fallback["shadow_provenance"],
+                "shadow_evidence_sha256":
+                    fallback["shadow_evidence_sha256"],
+                "composite_price": fallback["composite_price"],
+                "composite_volatility_pct":
+                    fallback["composite_volatility_pct"],
+            }
+        evidence = canonical(evidence_fields)
         digest = hashlib.sha256(evidence.encode()).hexdigest()
         with self._lock, self.store.connect() as conn:
             cur = conn.execute(
@@ -508,10 +616,11 @@ class PolymarketComposedEngine:
                  int(read["horizon"]), read["resolution_source"],
                  stamp.isoformat(), str(read["recorded_at"]),
                  call["direction"], call["entry_price"], LEARNER_MODEL,
-                 read["learner_state"], read["state_detail"],
-                 read["probability_up"], read["learner_direction"],
-                 read["weights_sha256"], read["weights_updates"],
-                 decision, provenance, strike_source, digest, evidence),
+                 eff_learner_state, eff_state_detail,
+                 eff_probability_up, eff_learner_direction,
+                 eff_weights_sha256, eff_weights_updates,
+                 decision, provenance, eff_strike_source,
+                 digest, evidence),
             )
             written = cur.rowcount > 0
         if written:
@@ -521,6 +630,90 @@ class PolymarketComposedEngine:
             self._record_calibration_shadow(
                 read=read, call=call, decision=decision, stamp=stamp)
         return decision if written else None
+
+    def _biggap_fallback_read(self, read, call) -> dict | None:
+        """The composite shadow's recomputation of this fire, when
+        it carries a live-callable big-gap agreement: the shadow row
+        for this (trigger_model, slug) whose decision is ``agree``
+        on a fired gap — |distance_pct| x 100 — strictly above
+        ``BIGGAP_FALLBACK_MIN_GAP_BP``. Returns the field set the
+        fallback decision is written on (the shadow's probability,
+        direction, weights and strike source, plus the edge priced
+        on that probability by the same ``agreement_edge`` the
+        shadow's own composition applied), or None: no shadow row,
+        a non-agree shadow decision, a gap at or below the line, a
+        direction mismatch, or any read failure at all. Fully
+        guarded — a fallback failure fails safe to the primary
+        behaviour, the decision standing exactly as composed from
+        the primary read, because the fallback is an addition to the
+        live path, never a new way for it to break."""
+        try:
+            from parlay_bot.perpetuals.polymarket_composite_shadow import (
+                METHOD as SHADOW_METHOD,
+            )
+            from parlay_bot.perpetuals.polymarket_composite_shadow import (
+                MODEL as SHADOW_MODEL,
+            )
+            from parlay_bot.perpetuals.polymarket_composite_shadow import (
+                PROVENANCE as SHADOW_PROVENANCE,
+            )
+            with self.store.connect() as conn:
+                if not _table_columns(
+                        conn, self.store.database.backend,
+                        "rival_poly_composite_shadow_decisions"):
+                    return None
+                row = conn.execute(
+                    """SELECT decision, distance_pct, probability_up,
+                              learner_direction, learner_state,
+                              trigger_direction, weights_sha256,
+                              weights_updates, strike_source,
+                              composite_price, composite_volatility_pct,
+                              evidence_sha256
+                       FROM rival_poly_composite_shadow_decisions
+                       WHERE trigger_model=? AND slug=?""",
+                    (read["trigger_model"], read["slug"]),
+                ).fetchone()
+            if row is None or row["decision"] != "agree":
+                return None
+            if row["distance_pct"] is None:
+                return None
+            gap_bp = abs(float(row["distance_pct"])) * 100.0
+            if not math.isfinite(gap_bp) \
+                    or gap_bp <= BIGGAP_FALLBACK_MIN_GAP_BP:
+                return None
+            if row["trigger_direction"] != call["direction"] \
+                    or row["learner_direction"] != call["direction"]:
+                return None
+            edge, fee = agreement_edge(
+                probability_up=row["probability_up"],
+                direction=call["direction"],
+                entry_price=call["entry_price"],
+                asset=read["asset"], horizon=int(read["horizon"]),
+                issued_at=call["issued_at"])
+            return {
+                "learner_state": row["learner_state"],
+                "probability_up": row["probability_up"],
+                "learner_direction": row["learner_direction"],
+                "weights_sha256": row["weights_sha256"],
+                "weights_updates": row["weights_updates"],
+                "strike_source": row["strike_source"],
+                "distance_pct": float(row["distance_pct"]),
+                "gap_bp": gap_bp,
+                "edge": edge, "fee": fee,
+                "shadow_model": SHADOW_MODEL,
+                "shadow_method": SHADOW_METHOD,
+                "shadow_provenance": SHADOW_PROVENANCE,
+                "shadow_evidence_sha256": row["evidence_sha256"],
+                "composite_price": row["composite_price"],
+                "composite_volatility_pct":
+                    row["composite_volatility_pct"],
+            }
+        except Exception:  # noqa: BLE001 - fallback never breaks composition
+            _LOG.exception(
+                "RivaL composed big-gap fallback read failed slug=%s; "
+                "decision stands on the primary read",
+                read["slug"])
+            return None
 
     def _record_calibration_shadow(self, *, read, call, decision,
                                    stamp) -> None:

@@ -88,6 +88,30 @@ state: a primary read that produced any other outcome composes
 exactly as before, and with the flag off composition is exactly
 what it was before the fallback existed.
 
+The composite-primary mode (owner-ordered 2026-12-24): while
+``RIVAL_COMPOSED_COMPOSITE_PRIMARY_ENABLED`` is on, the composite
+shadow is the engine's caller of record for exactly as long as
+the stream stays refused. In the same stream-refusal state, ANY
+shadow agreement for the fire — at any fired gap, no minimum —
+is written once as the live ``agree`` on the shadow's read,
+carrying ``composite_primary`` at the head of its state_detail
+and the same evidence block (its ``min_gap_bp`` is null: no line
+applies), so the set stays separable from primary-fired calls
+and from big-gap fallback calls forever. The big-gap fallback is
+subsumed while this mode is on (its >25 bp agreements are a
+subset of any-gap agreements); with this mode off and the
+fallback on, composition is exactly the big-gap fallback; with
+both off, exactly what it was before the fallback existed. The
+mode is structural stand-down: it engages only on a primary read
+that died on the refused stream, so a returning stream takes
+over automatically and the mode never fires. A shadow decision
+other than ``agree`` — skip, veto, capped, unavailable — never
+becomes a call under either mode: the composed row stays
+``unavailable``. The shadow's ``capped`` is the entry-price
+cap's own enforcement (its ``decide`` runs under the same cap
+flag), so an over-cap agreement can never reach this consult as
+an ``agree``.
+
 This module writes its own table, graded on
 ``rival_polymarket_ai_outcomes`` exactly like the trigger challenger
 (market price at issuance is the baseline; RivaL's scheduled fee).
@@ -256,6 +280,18 @@ BIGGAP_FALLBACK_MIN_GAP_BP = 25.0
 BIGGAP_FALLBACK_MARKER = "composite_fallback_biggap"
 BIGGAP_FALLBACK_PRIMARY_DETAIL = "no_oracle_reference:stream_not_ready"
 
+# The composite-primary mode (owner-ordered 2026-12-24): the
+# marker at the head of a composite-primary decision's
+# state_detail, followed by the primary read's own detail — the
+# same separable-forever contract as the fallback's marker, on
+# its own prefix, so the three call sets (primary-fired,
+# big-gap fallback, composite-primary) split on state_detail
+# prefixes alone. The mode keys on the same stream-refusal
+# primary detail as the fallback (BIGGAP_FALLBACK_PRIMARY_DETAIL
+# names the state, not the mode) and applies no gap line: any
+# shadow agreement carries the call.
+COMPOSITE_PRIMARY_MARKER = "composite_primary"
+
 # How long the replay sweep (``compose_pending``) defers a
 # stream-refusal read whose composite-shadow row has not landed
 # yet. In that one state the bot's live path records the shadow
@@ -349,7 +385,8 @@ class PolymarketComposedEngine:
 
     def __init__(self, store, *, entry_price_cap_enabled: bool = False,
                  biggap_fallback_enabled: bool = False,
-                 biggap_fallback_shadow_expected: bool = False):
+                 biggap_fallback_shadow_expected: bool = False,
+                 composite_primary_enabled: bool = False):
         self.store = store
         # The entry-price cap's live state for this instance, wired
         # from Settings by the bot; False (the default) composes
@@ -359,6 +396,14 @@ class PolymarketComposedEngine:
         # from Settings by the bot; False (the default) composes
         # exactly as the engine did before the fallback existed.
         self._biggap_fallback_enabled = bool(biggap_fallback_enabled)
+        # The composite-primary mode's live state for this
+        # instance, wired from Settings by the bot; False (the
+        # default) composes exactly as the engine did without the
+        # mode. While on, it subsumes the big-gap fallback: in the
+        # stream-refusal state any shadow agreement carries the
+        # call, under the composite_primary marker.
+        self._composite_primary_enabled = bool(
+            composite_primary_enabled)
         # Whether the composite shadow is recording for this
         # instance (wired from the shadow's own Settings flag by the
         # bot). The replay sweep defers a young stream-refusal read
@@ -548,25 +593,33 @@ class PolymarketComposedEngine:
             strike_source = read["strike_source"]
         except (KeyError, IndexError):
             strike_source = None
-        # Big-gap fallback (owner-approved 2026-12-23): the primary
-        # read died on the refused TWAP stream and composition is
-        # about to record unavailable on that state alone. While the
-        # fallback is enabled, the composite shadow's recorded
-        # recomputation of this same fire may carry the call instead
-        # — only on its own agree, only above the big-gap line. The
-        # row below is then written once, in its final form, on the
-        # shadow's read: probability, direction and weights are the
-        # shadow's, the marker heads the state_detail, and the
-        # evidence carries the primary read's state beside the
-        # fallback's full provenance. Any other primary outcome —
-        # and every outcome while the flag is off — composes exactly
-        # as it did before the fallback existed.
+        # Big-gap fallback (owner-approved 2026-12-23) and the
+        # composite-primary mode (owner-ordered 2026-12-24): the
+        # primary read died on the refused TWAP stream and
+        # composition is about to record unavailable on that state
+        # alone. While either mode is enabled, the composite
+        # shadow's recorded recomputation of this same fire may
+        # carry the call instead — on its own agree: above the
+        # big-gap line under the fallback, at any gap under
+        # composite-primary, which subsumes the fallback while it
+        # is on. The row below is then written once, in its final
+        # form, on the shadow's read: probability, direction and
+        # weights are the shadow's, the mode's marker heads the
+        # state_detail, and the evidence carries the primary read's
+        # state beside the fallback's full provenance. Any other
+        # primary outcome — and every outcome while both modes are
+        # off — composes exactly as it did before the fallback
+        # existed.
         fallback = None
         if (decision == "unavailable"
-                and self._biggap_fallback_enabled
                 and read["state_detail"]
                 == BIGGAP_FALLBACK_PRIMARY_DETAIL):
-            fallback = self._biggap_fallback_read(read, call)
+            if self._composite_primary_enabled:
+                fallback = self._biggap_fallback_read(
+                    read, call, min_gap_bp=None,
+                    marker=COMPOSITE_PRIMARY_MARKER)
+            elif self._biggap_fallback_enabled:
+                fallback = self._biggap_fallback_read(read, call)
         eff_learner_state = read["learner_state"]
         eff_state_detail = read["state_detail"]
         eff_probability_up = read["probability_up"]
@@ -580,7 +633,7 @@ class PolymarketComposedEngine:
             edge_probability_up = fallback["probability_up"]
             eff_learner_state = fallback["learner_state"]
             eff_state_detail = (
-                f"{BIGGAP_FALLBACK_MARKER}:{read['state_detail']}")
+                f"{fallback['marker']}:{read['state_detail']}")
             eff_probability_up = fallback["probability_up"]
             eff_learner_direction = fallback["learner_direction"]
             eff_weights_sha256 = fallback["weights_sha256"]
@@ -620,8 +673,8 @@ class PolymarketComposedEngine:
             evidence_fields["primary_state_detail"] = \
                 read["state_detail"]
             evidence_fields["fallback"] = {
-                "marker": BIGGAP_FALLBACK_MARKER,
-                "min_gap_bp": BIGGAP_FALLBACK_MIN_GAP_BP,
+                "marker": fallback["marker"],
+                "min_gap_bp": fallback["min_gap_bp"],
                 "gap_bp": fallback["gap_bp"],
                 "distance_pct": fallback["distance_pct"],
                 "shadow_model": fallback["shadow_model"],
@@ -667,22 +720,34 @@ class PolymarketComposedEngine:
                 read=read, call=call, decision=decision, stamp=stamp)
         return decision if written else None
 
-    def _biggap_fallback_read(self, read, call) -> dict | None:
+    def _biggap_fallback_read(self, read, call, *,
+                              min_gap_bp=BIGGAP_FALLBACK_MIN_GAP_BP,
+                              marker=BIGGAP_FALLBACK_MARKER
+                              ) -> dict | None:
         """The composite shadow's recomputation of this fire, when
-        it carries a live-callable big-gap agreement: the shadow row
-        for this (trigger_model, slug) whose decision is ``agree``
-        on a fired gap — |distance_pct| x 100 — strictly above
-        ``BIGGAP_FALLBACK_MIN_GAP_BP``. Returns the field set the
-        fallback decision is written on (the shadow's probability,
-        direction, weights and strike source, plus the edge priced
-        on that probability by the same ``agreement_edge`` the
-        shadow's own composition applied), or None: no shadow row,
-        a non-agree shadow decision, a gap at or below the line, a
-        direction mismatch, or any read failure at all. Fully
-        guarded — a fallback failure fails safe to the primary
-        behaviour, the decision standing exactly as composed from
-        the primary read, because the fallback is an addition to the
-        live path, never a new way for it to break."""
+        it carries a live-callable agreement: the shadow row for
+        this (trigger_model, slug) whose decision is ``agree`` on a
+        fired gap — |distance_pct| x 100 — strictly above
+        ``min_gap_bp``. The big-gap fallback consults with the
+        default line (``BIGGAP_FALLBACK_MIN_GAP_BP``) and its own
+        marker; the composite-primary mode consults with
+        ``min_gap_bp=None`` (no line: any gap carries, and the
+        returned ``min_gap_bp`` is None so the evidence says so)
+        under the composite_primary marker. A gap must still be
+        recorded and finite under either mode — the evidence block
+        carries the gap value, whatever it is, and an agreement
+        whose gap was never recorded cannot be evidenced. Returns
+        the field set the fallback decision is written on (the
+        shadow's probability, direction, weights and strike
+        source, plus the edge priced on that probability by the
+        same ``agreement_edge`` the shadow's own composition
+        applied), or None: no shadow row, a non-agree shadow
+        decision, a gap at or below the line, a direction
+        mismatch, or any read failure at all. Fully guarded — a
+        fallback failure fails safe to the primary behaviour, the
+        decision standing exactly as composed from the primary
+        read, because the fallback is an addition to the live
+        path, never a new way for it to break."""
         try:
             from parlay_bot.perpetuals.polymarket_composite_shadow import (
                 METHOD as SHADOW_METHOD,
@@ -714,8 +779,9 @@ class PolymarketComposedEngine:
             if row["distance_pct"] is None:
                 return None
             gap_bp = abs(float(row["distance_pct"])) * 100.0
-            if not math.isfinite(gap_bp) \
-                    or gap_bp <= BIGGAP_FALLBACK_MIN_GAP_BP:
+            if not math.isfinite(gap_bp):
+                return None
+            if min_gap_bp is not None and gap_bp <= min_gap_bp:
                 return None
             if row["trigger_direction"] != call["direction"] \
                     or row["learner_direction"] != call["direction"]:
@@ -727,6 +793,8 @@ class PolymarketComposedEngine:
                 asset=read["asset"], horizon=int(read["horizon"]),
                 issued_at=call["issued_at"])
             return {
+                "marker": marker,
+                "min_gap_bp": min_gap_bp,
                 "learner_state": row["learner_state"],
                 "probability_up": row["probability_up"],
                 "learner_direction": row["learner_direction"],
@@ -746,8 +814,8 @@ class PolymarketComposedEngine:
             }
         except Exception:  # noqa: BLE001 - fallback never breaks composition
             _LOG.exception(
-                "RivaL composed big-gap fallback read failed slug=%s; "
-                "decision stands on the primary read",
+                "RivaL composed composite fallback read failed "
+                "slug=%s; decision stands on the primary read",
                 read["slug"])
             return None
 
@@ -920,7 +988,9 @@ class PolymarketComposedEngine:
         read and call, so replay reproduces exactly what live
         composition would have written. Returns counts by decision.
 
-        One bounded exception, for the big-gap fallback: in the
+        One bounded exception, for the composite fallback modes
+        (the big-gap fallback, and composite-primary since
+        2026-12-24 — the deferral covers both identically): in the
         stream-refusal state a decision is ALSO a function of the
         fire's composite-shadow row, which the live path records
         seconds-to-minutes after the read. While that row is still
@@ -934,10 +1004,10 @@ class PolymarketComposedEngine:
         its shadow row landed). Once the shadow row exists the read
         composes with the fallback consult satisfied; once the defer
         window lapses it composes on the primary read alone. The
-        deferral is armed only when the fallback is enabled AND the
-        shadow is recording (both wired from Settings by the bot);
-        otherwise this method is byte-for-byte the pre-fallback
-        sweep."""
+        deferral is armed only when a fallback mode is enabled AND
+        the shadow is recording (both wired from Settings by the
+        bot); otherwise this method is byte-for-byte the
+        pre-fallback sweep."""
         self.initialize()
         with self.store.connect() as conn:
             pairs = conn.execute(
@@ -965,13 +1035,18 @@ class PolymarketComposedEngine:
 
     def _biggap_shadow_deferred_slugs(self, pairs) -> set:
         """The pending reads this sweep pass must not compose yet:
-        stream-refusal reads (the fallback's one trigger state)
-        younger than the defer window whose composite-shadow row
-        has not landed. Empty unless the fallback is enabled and
-        the shadow is recording for this instance. An unparseable
-        recorded_at never defers — the read composes as it always
-        has rather than risk sticking on a bad stamp."""
-        if not (self._biggap_fallback_enabled
+        stream-refusal reads (the fallback modes' one trigger
+        state) younger than the defer window whose composite-shadow
+        row has not landed. Empty unless a fallback mode — the
+        big-gap fallback or composite-primary — is enabled and the
+        shadow is recording for this instance (the shadow-expected
+        wiring is shared: it names whether a shadow row is
+        genuinely expected for the read, whichever mode consults
+        it). An unparseable recorded_at never defers — the read
+        composes as it always has rather than risk sticking on a
+        bad stamp."""
+        if not ((self._biggap_fallback_enabled
+                 or self._composite_primary_enabled)
                 and self._biggap_fallback_shadow_expected):
             return set()
         now = datetime.now(UTC)
@@ -1019,7 +1094,7 @@ class PolymarketComposedEngine:
             _LOG.info(
                 "RivaL composed sweep deferred %d stream-refusal "
                 "read(s) pending their composite-shadow rows "
-                "(big-gap fallback)", len(deferred))
+                "(composite fallback)", len(deferred))
         return deferred
 
     # ---- presentation reads (S6 callmaker) ---------------------------

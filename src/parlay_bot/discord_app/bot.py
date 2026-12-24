@@ -3564,6 +3564,9 @@ class RivalDiscordClient(discord.Client):
             polymarket_composite_shadow as _composite_shadow,
         )
         from parlay_bot.perpetuals import (
+            polymarket_composite_twap_sampler as _twap_sampler,
+        )
+        from parlay_bot.perpetuals import (
             polymarket_learner_race as _learner_race,
         )
         from parlay_bot.perpetuals import polymarket_tournament as _tournament
@@ -3590,6 +3593,16 @@ class RivalDiscordClient(discord.Client):
                 self.settings.rival_composed_shadow_enabled))
         composite_shadow = _composite_shadow.CompositeShadowRecorder(
             self.store)
+        # Composite-TWAP sampler (2026-12-24): standing 2 s sampling
+        # of the production composite into a container-local staging
+        # file, for the strike-scored composite-TWAP measurement.
+        # Measurement only — segregated file, no live surface reads
+        # it; the Settings flag is its kill switch (off: never
+        # constructed, never spawned, file never touched).
+        twap_sampler = None
+        if bool(self.settings.rival_composite_twap_sampler_enabled):
+            twap_sampler = _twap_sampler.CompositeTwapSampler(
+                self.spot_reference)
         race = _learner_race.LearnerRaceRecorder(self.store)
         parity = _trigger_ws.TriggerParityRecorder(self.store)
         spot_parity = _trigger.TriggerSpotParityRecorder(self.store)
@@ -3647,6 +3660,30 @@ class RivalDiscordClient(discord.Client):
             "surface reads it",
             self._composite_shadow_enabled, _composite_shadow.MODEL,
             _composite_shadow.METHOD)
+        self._composite_twap_sampler = twap_sampler
+        if twap_sampler is not None:
+            # The sampler initializes under its OWN guard: a
+            # staging-file fault must never block or delay the
+            # trigger chain's startup — on failure the sampler is
+            # simply absent and the chain runs exactly as before.
+            try:
+                await asyncio.to_thread(twap_sampler.initialize)
+            except Exception:  # noqa: BLE001 - measurement only
+                _LOG.exception(
+                    "RivaL composite TWAP sampler initialization "
+                    "failed; sampler absent, chain unaffected")
+                twap_sampler = None
+                self._composite_twap_sampler = None
+        if twap_sampler is not None:
+            self._spawn_worker(
+                self._composite_twap_sampler_loop(twap_sampler),
+                name="composite-twap-sampler")
+            _LOG.info(
+                "RivaL composite TWAP sampler live model=%s "
+                "grid=%.1fs assets=%s — staging file only, no live "
+                "surface reads it",
+                _twap_sampler.MODEL, _twap_sampler.GRID_S,
+                ",".join(_twap_sampler.ASSETS))
         if self._composed_enabled:
             self._spawn_worker(
                 self._composed_sweep_loop(composed, race),
@@ -3741,6 +3778,17 @@ class RivalDiscordClient(discord.Client):
             except Exception:  # noqa: BLE001 - health never fatal
                 _LOG.exception("RivaL loop health snapshot loop failed")
             await asyncio.sleep(SNAPSHOT_INTERVAL_SECONDS)
+
+    async def _composite_twap_sampler_loop(self, sampler) -> None:
+        """Run the composite-TWAP sampler for the life of the
+        process. Measurement only: the sampler writes solely to
+        its own staging file and is fully guarded internally; this
+        wrapper is the second wall, in the loop-health loop's
+        shape. A sampler fault must never reach the bot."""
+        try:
+            await sampler.run_forever(should_stop=self.is_closed)
+        except Exception:  # noqa: BLE001 - measurement never fatal
+            _LOG.exception("RivaL composite TWAP sampler loop failed")
 
     async def _composed_sweep_loop(self, composed, race=None) -> None:
         """Slice S5 replay sweep: compose any base-variant S2 read

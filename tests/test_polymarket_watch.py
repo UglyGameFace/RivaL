@@ -174,20 +174,46 @@ def test_polymarket_alert_works_without_rival_collector(tmp_path):
         alerts_enabled=True,  # these tests cover the retired mechanism
         bot=bot, market=None, quotes=None, store=hunt,
     )
-    # Exercise delivery with a valid mocked window irrespective of the
-    # wall-clock position near a 5-minute boundary. Real market validation
-    # and expiry rejection are covered independently.
+    # Composed-call wiring (2026-12-24): the polymarket alert no
+    # longer comes from the notice scan — the reader still serves
+    # panels, but the DM carries the composed engine's call. A
+    # mocked notice alone delivers nothing; a composed agree in
+    # the ledger delivers exactly one call DM, with no rival
+    # collector (market/quotes are None throughout).
     from dataclasses import replace
 
     current = replace(_notice(now), expires=now + timedelta(minutes=4))
     service.polymarket.active = AsyncMock(return_value=[current])
+    service.composed_dm_enabled = True
+    with hot.connect() as conn:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS
+               rival_poly_composed_decisions (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   slug TEXT, asset TEXT, horizon INTEGER,
+                   trigger_direction TEXT, entry_price REAL,
+                   probability_up REAL, decided_at TEXT,
+                   state_detail TEXT, decision TEXT)""")
     try:
+        assert run(service.cycle()) == 0  # notice only: no DM; poll primed
+        assert channel.send.await_count == 0
+        opened = int(now.timestamp()) - 60
+        with hot.connect() as conn:
+            conn.execute(
+                """INSERT INTO rival_poly_composed_decisions
+                   (slug, asset, horizon, trigger_direction, entry_price,
+                    probability_up, decided_at, state_detail, decision)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (f"btc-updown-5m-{opened}", "BTC", 5, "UP", 0.55, 0.62,
+                 (now - timedelta(seconds=20)).isoformat(),
+                 "composite_primary:no_oracle_reference:stream_not_ready",
+                 "agree"))
         assert run(service.cycle()) == 1
         assert run(service.cycle()) == 0
         assert channel.send.await_count == 1
         embed = channel.send.await_args.kwargs["embed"]
-        assert "Polymarket" in embed.title
-        assert "NOT calibrated" in embed.description
+        assert "RivaL call" in embed.title
+        assert "free exchange prices" in embed.description
         assert hunt.stop("101")
         assert run(service.cycle()) == 0
     finally:

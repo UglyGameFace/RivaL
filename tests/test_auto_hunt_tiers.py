@@ -457,10 +457,38 @@ async def test_polymarket_is_disabled_by_default_and_flag_gated(
                         AsyncMock(return_value=[notice]))
     assert await service.cycle() == 0
     store.set_tier("1001", "polymarket", True)
+    # Composed-call wiring (2026-12-24): the notice scan is no
+    # longer a DM source — tier on and a fresh notice available
+    # still sends nothing. The tier's DMs carry the composed
+    # engine's calls instead.
+    assert await service.cycle() == 0
+    assert channel.sends == []
+    service.composed_dm_enabled = True
+    with hot.connect() as conn:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS
+               rival_poly_composed_decisions (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   slug TEXT, asset TEXT, horizon INTEGER,
+                   trigger_direction TEXT, entry_price REAL,
+                   probability_up REAL, decided_at TEXT,
+                   state_detail TEXT, decision TEXT)""")
+    assert await service.cycle() == 0  # primes the discovery watermark
+    opened = int(now.timestamp()) - 60
+    with hot.connect() as conn:
+        conn.execute(
+            """INSERT INTO rival_poly_composed_decisions
+               (slug, asset, horizon, trigger_direction, entry_price,
+                probability_up, decided_at, state_detail, decision)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            (f"btc-updown-5m-{opened}", "BTC", 5, "UP", 0.55, 0.62,
+             (now - timedelta(seconds=20)).isoformat(),
+             "composite_primary:no_oracle_reference:stream_not_ready",
+             "agree"))
     assert await service.cycle() == 1
     assert len(channel.sends) == 1
-    assert "Polymarket" in channel.sends[0].title
-    assert "Polymarket AI: no current call" in channel.sends[0].description
+    assert "RivaL call" in channel.sends[0].title
+    assert "free exchange prices" in channel.sends[0].description
 
 
 @pytest.mark.asyncio

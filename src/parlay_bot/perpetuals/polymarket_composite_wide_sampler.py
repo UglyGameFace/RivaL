@@ -370,11 +370,26 @@ class CompositeWideSampler:
     # -- sampling ----------------------------------------------------
     async def sample_round(self):
         """One round for all four assets, buffered for the next
-        flush. Never raises."""
-        receipt = datetime.now(UTC)
+        flush. Never raises.
+
+        The receipt instant is stamped AFTER the fetches return
+        — the production sampler's own convention (its ages are
+        computed against the post-fetch now). Stamping it before
+        the fetch would charge every venue's stamp with the
+        fetch's own latency: under this bot's event-loop load a
+        response routinely lands seconds after the round starts,
+        its Date stamp then sits AFTER the receipt, and the
+        freshness gate reads a negative age and throws away a
+        perfectly fresh book. (Measured on the first pilot hour,
+        2026-12-25: steady-state answer rates of only ~40-65%
+        per venue with pre-fetch stamping, while isolated fetches
+        from the same host answered 8/8 with sub-second stamps.)
+        """
+        started = datetime.now(UTC)
         try:
             books = await asyncio.wait_for(
                 self._round_books(), timeout=ROUND_TIMEOUT_S)
+            receipt = datetime.now(UTC)
             rows = build_round_rows(books, receipt)
             for row in rows:
                 for venue, got in row["venues"].items():
@@ -382,7 +397,7 @@ class CompositeWideSampler:
                         self.stats["venue_answers"][venue] += 1
         except Exception:  # noqa: BLE001 - a failed round is a datum
             self.stats["round_errors"] += 1
-            rows = build_round_rows({}, receipt)
+            rows = build_round_rows({}, started)
         self._buffer.extend(rows)
         self.stats["rounds"] += 1
         self.stats["last_sample_ms"] = rows[0]["ts_ms"]

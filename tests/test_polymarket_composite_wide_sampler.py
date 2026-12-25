@@ -160,6 +160,28 @@ async def test_sample_round_writes_one_row_per_asset(tmp_path):
     sampler.close()
 
 
+async def test_slow_transport_stamps_are_not_charged_latency(tmp_path):
+    """Regression (2026-12-25 pilot): the round's receipt must be
+    stamped after the fetches return. A transport that takes
+    0.3 s and stamps its books at completion time — exactly what
+    a loaded event loop does to real fetches — must still see
+    every venue accepted; with a pre-fetch receipt those stamps
+    would land in the future and the freshness gate would throw
+    the whole round away."""
+    async def transport():
+        await asyncio.sleep(0.3)
+        return _books(datetime.now(UTC))
+
+    sampler = CompositeWideSampler(
+        path=str(tmp_path / "w.sqlite"), transport=transport)
+    sampler.initialize()
+    rows = await sampler.sample_round()
+    assert all(got is not None for r in rows
+               for got in r["venues"].values())
+    assert sampler.stats["venue_answers"]["kraken"] == 4
+    sampler.close()
+
+
 async def test_failed_round_is_recorded_absence_never_raised(tmp_path):
     async def transport():
         raise RuntimeError("transport down")

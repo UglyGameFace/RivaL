@@ -81,6 +81,25 @@ FLOW_WINDOW_SECONDS = 60
 POLL_SECONDS = 10.0
 POLL_BATCH = 40
 MAX_TAG_ATTEMPTS = 3
+# Tape settle rule (live-proof fix, 2026-12-24): a tape pull can
+# only contain trades the data API had indexed when the pull
+# completed, and the lanes of one window decide up to ~3 minutes
+# apart — a pull cached from an early lane therefore cannot
+# speak for a later lane's window, and even a lane's own first
+# pull races the API's indexing of the window's final seconds.
+# The first live hour proved it: 41 of the first 44 tags read
+# no_trades while the tape, read later, held in-window trades
+# (e.g. 7 for sol-updown-15m-1798173900's base-lane window).
+# So a pull may only settle a row's flow when it completed at
+# least TAPE_SETTLE_SECONDS after the row's window closed; a
+# no_trades read from a younger pull is retried (bounded by
+# MAX_FLOW_SETTLE_ATTEMPTS) instead of written. The flow
+# definition itself is unchanged — this only makes the tape
+# read actually cover the window the definition names. Asks
+# are still captured on the first attempt and carried across
+# retries, so ask lag keeps measuring the decision moment.
+TAPE_SETTLE_SECONDS = 60.0
+MAX_FLOW_SETTLE_ATTEMPTS = 8
 ASK_LAG_HEADLINE_SECONDS = 60.0
 HTTP_TIMEOUT_S = 8.0
 
@@ -269,6 +288,7 @@ class ShadowFlowTagger:
         self._initialized = False
         self._watermark: int | None = None
         self._attempts: dict[int, int] = {}
+        self._pending_asks: dict[int, tuple] = {}
         self._market_cache: dict[str, dict | None] = {}
         self._tape_cache: dict[str, dict] = {}
         self.stats = {"tagged": 0, "ok": 0, "no_trades": 0,
@@ -345,23 +365,30 @@ class ShadowFlowTagger:
             self._market_cache[condition_id] = market
         return market
 
-    def _tape_for(self, condition_id: str, lo: float):
-        """The condition's tape covering ``lo``, from the cache
-        when a previous fetch already reached back far enough
-        (lanes and scopes of one window share one pull), else a
-        fresh pull. None when the tape is unavailable."""
+    def _tape_for(self, condition_id: str, lo: float, hi: float):
+        """The condition's tape covering [``lo``, ``hi``), plus
+        the epoch the serving pull completed. A cached pull
+        serves only when it reaches back to ``lo`` AND completed
+        at least TAPE_SETTLE_SECONDS after ``hi`` (the settle
+        rule at the constants — a younger pull cannot contain
+        the window's full tape, so it is re-pulled, never
+        inherited). Returns (None, None) when the tape is
+        unavailable."""
         cached = self._tape_cache.get(condition_id)
-        if cached is not None and cached["covered_lo"] <= lo:
-            return cached["rows"]
+        if cached is not None \
+                and cached["covered_lo"] <= lo \
+                and cached["fetched_at"] >= hi + TAPE_SETTLE_SECONDS:
+            return cached["rows"], cached["fetched_at"]
         try:
             rows = self._tape_trades(condition_id, lo)
         except Exception:  # noqa: BLE001 - unavailable is a state
-            return None
+            return None, None
         if rows is None:
-            return None
-        self._tape_cache[condition_id] = {"covered_lo": lo,
-                                          "rows": rows}
-        return rows
+            return None, None
+        fetched_at = datetime.now(UTC).timestamp()
+        self._tape_cache[condition_id] = {
+            "covered_lo": lo, "rows": rows, "fetched_at": fetched_at}
+        return rows, fetched_at
 
     def _evict_caches(self, decided_epoch: float):
         """Bound the caches: a condition whose window's trades
@@ -391,9 +418,12 @@ class ShadowFlowTagger:
                 "n_trades": 0}
         ask_up = ask_down = None
         captured_at = None
+        tape_fetched_at = None
         if market is not None:
-            lo = math.floor(decided_epoch) - FLOW_WINDOW_SECONDS
-            tape = self._tape_for(str(row["condition_id"]), lo)
+            hi = math.floor(decided_epoch)
+            lo = hi - FLOW_WINDOW_SECONDS
+            tape, tape_fetched_at = self._tape_for(
+                str(row["condition_id"]), lo, hi)
             if tape is None:
                 flow = {"state": "tape_unavailable", "side": None,
                         "strength": None, "net_usd": 0.0,
@@ -401,25 +431,55 @@ class ShadowFlowTagger:
             else:
                 flow = flow_from_trades(tape, market["outcomes"],
                                         decided_epoch)
-            outcomes = market["outcomes"]
-            tokens = market["tokens"]
-            up_idx = next(
-                (i for i, o in enumerate(outcomes)
-                 if str(o).strip().lower() == "up"), None)
-            down_idx = next(
-                (i for i, o in enumerate(outcomes)
-                 if str(o).strip().lower() == "down"), None)
-            captured_at = datetime.now(UTC)
-            if up_idx is not None:
-                ask_up = self._best_ask(tokens[up_idx])
-            if down_idx is not None:
-                ask_down = self._best_ask(tokens[down_idx])
+            # Asks are captured on the FIRST attempt that resolves
+            # the market and carried across any retry (the settle
+            # rule below may defer the write; the asks must keep
+            # measuring the decision moment, not the write moment).
+            pending = self._pending_asks.get(int(row["id"]))
+            if pending is not None:
+                ask_up, ask_down, captured_at = pending
+            else:
+                outcomes = market["outcomes"]
+                tokens = market["tokens"]
+                up_idx = next(
+                    (i for i, o in enumerate(outcomes)
+                     if str(o).strip().lower() == "up"), None)
+                down_idx = next(
+                    (i for i, o in enumerate(outcomes)
+                     if str(o).strip().lower() == "down"), None)
+                captured_at = datetime.now(UTC)
+                if up_idx is not None:
+                    ask_up = self._best_ask(tokens[up_idx])
+                if down_idx is not None:
+                    ask_down = self._best_ask(tokens[down_idx])
+                self._pending_asks[int(row["id"])] = (
+                    ask_up, ask_down, captured_at)
         if flow["state"] in ("tape_unavailable",
                              "market_unresolved"):
             attempts = self._attempts.get(int(row["id"]), 0) + 1
             self._attempts[int(row["id"])] = attempts
             if attempts < MAX_TAG_ATTEMPTS:
                 return "retry"
+        elif flow["state"] == "no_trades" \
+                and tape_fetched_at is not None \
+                and tape_fetched_at < math.floor(decided_epoch) \
+                + TAPE_SETTLE_SECONDS:
+            # Settle rule: this no_trades read came from a pull
+            # too young to contain the window's full tape — retry
+            # on later cycles until the pull settles or the
+            # settle-attempt bound is reached, then write the
+            # honest state from the freshest pull.
+            attempts = self._attempts.get(int(row["id"]), 0) + 1
+            self._attempts[int(row["id"])] = attempts
+            if attempts < MAX_FLOW_SETTLE_ATTEMPTS:
+                return "retry"
+        if captured_at is None:
+            # A later attempt lost the market after an earlier
+            # one had already captured the asks — the first
+            # capture is the honest one; use it.
+            pending = self._pending_asks.get(int(row["id"]))
+            if pending is not None:
+                ask_up, ask_down, captured_at = pending
         priced = 1 if (ask_up is not None and ask_down is not None
                        and 0 < ask_up <= 1 and 0 < ask_down <= 1) \
             else 0
@@ -452,6 +512,7 @@ class ShadowFlowTagger:
                  MODEL, PROVENANCE),
             )
         self._attempts.pop(int(row["id"]), None)
+        self._pending_asks.pop(int(row["id"]), None)
         self.stats["tagged"] += 1
         self.stats[flow["state"]] = \
             self.stats.get(flow["state"], 0) + 1

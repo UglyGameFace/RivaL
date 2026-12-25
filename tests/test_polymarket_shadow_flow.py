@@ -19,6 +19,7 @@ from parlay_bot.perpetuals.polymarket_research import (
 )
 from parlay_bot.perpetuals.polymarket_shadow_flow import (
     BASE_TRIGGER_MODEL,
+    MAX_FLOW_SETTLE_ATTEMPTS,
     ShadowFlowTagger,
     flow_from_trades,
 )
@@ -183,10 +184,13 @@ def test_watermark_primes_at_tip_no_backfill(tmp_path):
     first = tagger.poll_once()
     assert first["tagged"] == 0 and first["primed"] is not None
     assert _tags(store) == []
-    # a row written after the prime IS tagged
+    # a row written after the prime IS tagged (its empty tape is
+    # young next to its window, so the settle rule retries first;
+    # the tag lands within the settle-attempt bound)
     _shadow_row(store, decided + timedelta(minutes=5),
                 slug=_slug(decided + timedelta(minutes=5)))
-    tagger.poll_once()
+    for _ in range(MAX_FLOW_SETTLE_ATTEMPTS):
+        tagger.poll_once()
     assert len(_tags(store)) == 1
 
 
@@ -375,3 +379,145 @@ def test_kill_switch_flag_and_stopped_loop(tmp_path):
         tables = {r[0] for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")}
     assert "rival_poly_shadow_flow_tags" not in tables
+
+
+# ---- the tape settle rule (live-proof fix, 2026-12-24) ------------
+#
+# A tape pull can only contain trades indexed when it completed.
+# The first live hour read 41 of 44 tags no_trades, including a
+# base-lane window the tape later showed 7 trades for: the first
+# lane's young pull was cached and inherited by every later lane.
+# These tests pin the fix: a pull settles a row only when it
+# completed >= TAPE_SETTLE_SECONDS after the window closed, and
+# a no_trades read from a younger pull retries instead of writing.
+
+
+def test_tape_cache_never_serves_a_later_window(tmp_path):
+    store = _store(tmp_path)
+    holder = {"tape": [], "calls": 0}
+
+    def tape_fn(cid, lo):
+        holder["calls"] += 1
+        return holder["tape"]
+
+    tagger = ShadowFlowTagger(
+        store, gamma_market_fn=_gamma_ok,
+        tape_trades_fn=tape_fn, best_ask_fn=_asks)
+    tagger.poll_once()  # prime
+    decided_a = _now() - timedelta(seconds=200)
+    hi_a = int(decided_a.timestamp())
+    slug = _slug(decided_a)
+    holder["tape"] = [_trade(hi_a - 30, side="BUY",
+                             outcome_index=0, size=200.0)]
+    _shadow_row(store, decided_a, slug=slug)
+    assert tagger.poll_once()["tagged"] == 1
+    assert holder["calls"] == 1
+    # A later lane on the SAME condition, decided 150 s after A:
+    # its window holds a trade only a fresh pull can see. The
+    # cached pull (completed before this window even closed)
+    # must not serve it.
+    decided_b = decided_a + timedelta(seconds=150)
+    hi_b = int(decided_b.timestamp())
+    holder["tape"] = holder["tape"] + [
+        _trade(hi_b - 30, side="BUY", outcome_index=0, size=200.0)]
+    _shadow_row(store, decided_b, slug=slug,
+                model="polymarket-desk-trigger-early30-v1")
+    assert tagger.poll_once()["tagged"] == 1
+    assert holder["calls"] == 2  # re-pulled, not inherited
+    tags = {t["trigger_model"]: t for t in _tags(store)}
+    assert tags[BASE_TRIGGER_MODEL]["flow_state"] == "ok"
+    later = tags["polymarket-desk-trigger-early30-v1"]
+    assert later["flow_state"] == "ok"
+    assert later["flow_trades"] == 1
+
+
+def test_settled_cache_serves_within_its_coverage(tmp_path):
+    store = _store(tmp_path)
+    holder = {"tape": [], "calls": 0}
+
+    def tape_fn(cid, lo):
+        holder["calls"] += 1
+        return holder["tape"]
+
+    tagger = ShadowFlowTagger(
+        store, gamma_market_fn=_gamma_ok,
+        tape_trades_fn=tape_fn, best_ask_fn=_asks)
+    tagger.poll_once()  # prime
+    decided_a = _now() - timedelta(seconds=200)
+    hi_a = int(decided_a.timestamp())
+    slug = _slug(decided_a)
+    holder["tape"] = [_trade(hi_a - 10, side="BUY",
+                             outcome_index=0, size=200.0)]
+    _shadow_row(store, decided_a, slug=slug)
+    assert tagger.poll_once()["tagged"] == 1
+    # Row B decided 10 s after A: the pull that served A completed
+    # long after B's window closed and reaches back past B's
+    # window start, so it serves B too — no second pull.
+    decided_b = decided_a + timedelta(seconds=10)
+    _shadow_row(store, decided_b, slug=slug,
+                model="polymarket-desk-trigger-early30-v1")
+    assert tagger.poll_once()["tagged"] == 1
+    assert holder["calls"] == 1
+    tags = {t["trigger_model"]: t for t in _tags(store)}
+    assert tags["polymarket-desk-trigger-early30-v1"][
+        "flow_state"] == "ok"
+
+
+def test_no_trades_from_a_young_pull_retries_then_writes(tmp_path):
+    store = _store(tmp_path)
+    tagger = _tagger(store, [])
+    tagger.poll_once()  # prime
+    _shadow_row(store, _now())
+    # The tape is empty and every pull is younger than the settle
+    # bound: nothing is written while retries remain...
+    for _ in range(MAX_FLOW_SETTLE_ATTEMPTS - 1):
+        assert tagger.poll_once()["tagged"] == 0
+        assert _tags(store) == []
+    # ...and the honest no_trades lands when the bound is hit.
+    assert tagger.poll_once()["tagged"] == 1
+    (tag,) = _tags(store)
+    assert tag["flow_state"] == "no_trades"
+    assert tag["flow_side"] is None
+
+
+def test_no_trades_from_a_settled_pull_writes_immediately(tmp_path):
+    store = _store(tmp_path)
+    tagger = _tagger(store, [])
+    tagger.poll_once()  # prime
+    # Decided 200 s ago: the pull taken now completed long after
+    # the window closed, so its empty tape is the settled truth.
+    _shadow_row(store, _now() - timedelta(seconds=200))
+    assert tagger.poll_once()["tagged"] == 1
+    (tag,) = _tags(store)
+    assert tag["flow_state"] == "no_trades"
+
+
+def test_asks_are_captured_once_across_settle_retries(tmp_path):
+    store = _store(tmp_path)
+    holder = {"tape": []}
+    ask_calls = {"n": 0}
+
+    def asks(token_id):
+        ask_calls["n"] += 1
+        if ask_calls["n"] <= 2:  # the first attempt's capture
+            return 0.62 if token_id == UP_TOKEN else 0.40
+        return 0.99 if token_id == UP_TOKEN else 0.01
+
+    tagger = ShadowFlowTagger(
+        store, gamma_market_fn=_gamma_ok,
+        tape_trades_fn=lambda cid, lo: holder["tape"],
+        best_ask_fn=asks)
+    tagger.poll_once()  # prime
+    decided = _now()
+    hi = int(decided.timestamp())
+    _shadow_row(store, decided)
+    assert tagger.poll_once()["tagged"] == 0  # young no_trades: retry
+    holder["tape"] = [_trade(hi - 30, side="BUY",
+                             outcome_index=0, size=200.0)]
+    assert tagger.poll_once()["tagged"] == 1
+    (tag,) = _tags(store)
+    assert tag["flow_state"] == "ok"
+    # The written asks are the FIRST attempt's (decision moment),
+    # not the retry's — and the book was only read once per token.
+    assert tag["ask_up"] == 0.62 and tag["ask_down"] == 0.40
+    assert ask_calls["n"] == 2

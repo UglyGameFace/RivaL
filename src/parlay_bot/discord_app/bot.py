@@ -3591,6 +3591,9 @@ class RivalDiscordClient(discord.Client):
             polymarket_composite_twap_sampler as _twap_sampler,
         )
         from parlay_bot.perpetuals import (
+            polymarket_composite_wide_sampler as _wide_sampler,
+        )
+        from parlay_bot.perpetuals import (
             polymarket_learner_race as _learner_race,
         )
         from parlay_bot.perpetuals import polymarket_tournament as _tournament
@@ -3630,6 +3633,20 @@ class RivalDiscordClient(discord.Client):
         if bool(self.settings.rival_composite_twap_sampler_enabled):
             twap_sampler = _twap_sampler.CompositeTwapSampler(
                 self.spot_reference)
+        # Composite wide-blend sampler (2026-12-24): standing 2 s
+        # sampling of the venues the production composite does not
+        # use (Kraken, OKX, Binance US, Bitfinex books) into its
+        # OWN staging file, for the wide-blend strike measurement.
+        # A separate module with its own HTTP client — it shares
+        # nothing with the composite-TWAP sampler above, and its
+        # flag defaults OFF. Measurement only; kill switch is the
+        # flag (off: never constructed, never spawned, its file
+        # never touched).
+        wide_sampler = None
+        if bool(
+                self.settings
+                .rival_composite_twap_wide_sampler_enabled):
+            wide_sampler = _wide_sampler.CompositeWideSampler()
         race = _learner_race.LearnerRaceRecorder(self.store)
         parity = _trigger_ws.TriggerParityRecorder(self.store)
         spot_parity = _trigger.TriggerSpotParityRecorder(self.store)
@@ -3716,6 +3733,32 @@ class RivalDiscordClient(discord.Client):
                 "surface reads it",
                 _twap_sampler.MODEL, _twap_sampler.GRID_S,
                 ",".join(_twap_sampler.ASSETS))
+        self._composite_twap_wide_sampler = wide_sampler
+        if wide_sampler is not None:
+            # The wide sampler initializes under its OWN guard,
+            # separately from the composite-TWAP sampler's: a fault
+            # in either leaves the other — and the chain — exactly
+            # as before.
+            try:
+                await asyncio.to_thread(wide_sampler.initialize)
+            except Exception:  # noqa: BLE001 - measurement only
+                _LOG.exception(
+                    "RivaL composite wide-blend sampler "
+                    "initialization failed; sampler absent, chain "
+                    "unaffected")
+                wide_sampler = None
+                self._composite_twap_wide_sampler = None
+        if wide_sampler is not None:
+            self._spawn_worker(
+                self._composite_twap_wide_sampler_loop(wide_sampler),
+                name="composite-twap-wide-sampler")
+            _LOG.info(
+                "RivaL composite wide-blend sampler live model=%s "
+                "grid=%.1fs assets=%s venues=%s — separate staging "
+                "file only, no live surface reads it",
+                _wide_sampler.MODEL, _wide_sampler.GRID_S,
+                ",".join(_wide_sampler.ASSETS),
+                ",".join(_wide_sampler.VENUES))
         _LOG.info(
             "RivaL fire-offset test lanes enabled=%s lanes=%s — "
             "pre-registered 2026-12-24, shadow rows only, no live "
@@ -3851,6 +3894,18 @@ class RivalDiscordClient(discord.Client):
             await sampler.run_forever(should_stop=self.is_closed)
         except Exception:  # noqa: BLE001 - measurement never fatal
             _LOG.exception("RivaL composite TWAP sampler loop failed")
+
+    async def _composite_twap_wide_sampler_loop(self, sampler) -> None:
+        """Run the composite wide-blend sampler for the life of
+        the process. Measurement only: the sampler writes solely
+        to its own staging file and is fully guarded internally;
+        this wrapper is the second wall. A wide-sampler fault
+        must never reach the bot or the composite-TWAP sampler."""
+        try:
+            await sampler.run_forever(should_stop=self.is_closed)
+        except Exception:  # noqa: BLE001 - measurement never fatal
+            _LOG.exception(
+                "RivaL composite wide-blend sampler loop failed")
 
     async def _composed_call_dm_loop(self) -> None:
         """Run the Auto-Hunt composed-call DM loop for the life of

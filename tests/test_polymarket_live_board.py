@@ -901,3 +901,152 @@ def test_contract_call_card_has_a_fixed_field_skeleton():
     assert "never trades" in values["⚠️ Limits"]
     assert "No locked price-formula reading" in values["📐 Price-formula check (locked)"]
     assert values["⏭️ Next contract"] == "Next contract not loaded yet."
+
+
+# -- Decision-time ping loop + render freshness (2026-12-24) ------------
+# Owner: the ping must go out "as soon as RivaL can determine" the
+# call, not when the render cycle next notices it; and the card must
+# never render a quote that went stale while the card was built.
+
+
+def _scope_call(now, *, decided_ago_s):
+    from dataclasses import replace
+
+    from parlay_bot.discord_app.polymarket_watch import market_slug
+    start_ts = int(now.timestamp()) // 300 * 300
+    opens = datetime.fromtimestamp(start_ts, UTC)
+    current = PolymarketListedWindow(
+        asset="BTC", horizon=5, slug=market_slug("BTC", 5, opens),
+        opens=opens, closes=opens + timedelta(seconds=300),
+        accepting_orders=True, price_to_beat=None)
+    return replace(_desk_call(current),
+                   decided_at=now - timedelta(seconds=decided_ago_s))
+
+
+@pytest.mark.asyncio
+async def test_ping_scope_fires_once_for_a_fresh_decision(tmp_path):
+    hot, store, service, channel, user, _edited = _setup(tmp_path)
+    try:
+        service.callmaker = True
+        service.composed_engine = object()
+        store.save(LivePolymarketTracker(str(user.id), "BTC", 5, "555", "901", "old"))
+        tracker = store.get(str(user.id))
+        now = datetime.now(UTC)
+        call = _scope_call(now, decided_ago_s=10)
+        service._desk_call = AsyncMock(return_value=call)
+        service._desk_state_cache[("BTC", 5)] = ("kept state", None)
+
+        await service._ping_scope("BTC", 5, [tracker], now)
+        pings = [c for c in channel.send.await_args_list if "content" in c.kwargs]
+        assert len(pings) == 1
+        # The loop's poll never clobbers the render cycle's state line.
+        assert service._desk_state_cache[("BTC", 5)] == ("kept state", None)
+
+        await service._ping_scope("BTC", 5, [tracker], now)
+        pings = [c for c in channel.send.await_args_list if "content" in c.kwargs]
+        assert len(pings) == 1  # the same decision never pings twice
+    finally:
+        hot.close()
+
+
+@pytest.mark.asyncio
+async def test_ping_scope_never_replays_a_preexisting_decision(tmp_path):
+    hot, store, service, channel, user, _edited = _setup(tmp_path)
+    try:
+        service.callmaker = True
+        service.composed_engine = object()
+        store.save(LivePolymarketTracker(str(user.id), "BTC", 5, "555", "901", "old"))
+        tracker = store.get(str(user.id))
+        now = datetime.now(UTC)
+        # A decision that landed ten minutes ago (e.g. before a bot
+        # restart) is accounted for silently, on first sight and after.
+        service._desk_call = AsyncMock(
+            return_value=_scope_call(now, decided_ago_s=600))
+        await service._ping_scope("BTC", 5, [tracker], now)
+        await service._ping_scope("BTC", 5, [tracker], now)
+        pings = [c for c in channel.send.await_args_list if "content" in c.kwargs]
+        assert pings == []
+    finally:
+        hot.close()
+
+
+@pytest.mark.asyncio
+async def test_ping_scope_decision_fresh_beats_the_minute_rule(tmp_path):
+    """A decision 90 s old is beyond the render cycle's 60 s ping
+    rule, but the decision-time loop still pings it on first sight:
+    it is fresh news to the loop's watermark, not a stale replay."""
+    hot, store, service, channel, user, _edited = _setup(tmp_path)
+    try:
+        service.callmaker = True
+        service.composed_engine = object()
+        store.save(LivePolymarketTracker(str(user.id), "BTC", 5, "555", "901", "old"))
+        tracker = store.get(str(user.id))
+        now = datetime.now(UTC)
+        call = _scope_call(now, decided_ago_s=90)
+        service._desk_call = AsyncMock(return_value=call)
+
+        # Control: the render-cycle path refuses it (stamp > 60 s old).
+        start_ts = int(now.timestamp()) // 300 * 300
+        opens = datetime.fromtimestamp(start_ts, UTC)
+        from parlay_bot.discord_app.polymarket_watch import market_slug
+        board = PolymarketWindowBoard(
+            checked_at=now,
+            current=PolymarketListedWindow(
+                asset="BTC", horizon=5, slug=market_slug("BTC", 5, opens),
+                opens=opens, closes=opens + timedelta(seconds=300),
+                accepting_orders=True, price_to_beat=None),
+            next_window=None, current_quote=None)
+        assert await service._ping(tracker, board, call) is False
+        assert channel.send.await_args_list == []
+
+        await service._ping_scope("BTC", 5, [tracker], now)
+        pings = [c for c in channel.send.await_args_list if "content" in c.kwargs]
+        assert len(pings) == 1
+    finally:
+        hot.close()
+
+
+@pytest.mark.asyncio
+async def test_ping_scope_skips_the_final_minute(tmp_path):
+    hot, store, service, channel, user, _edited = _setup(tmp_path)
+    try:
+        service.callmaker = True
+        service.composed_engine = object()
+        store.save(LivePolymarketTracker(str(user.id), "BTC", 5, "555", "901", "old"))
+        tracker = store.get(str(user.id))
+        now = datetime.now(UTC)
+        call = _scope_call(now, decided_ago_s=10)
+        service._desk_call = AsyncMock(return_value=call)
+        service._ping = AsyncMock(return_value=True)
+        late = datetime.fromtimestamp(call.window_end - 40, UTC)
+        await service._ping_scope("BTC", 5, [tracker], late)
+        service._ping.assert_not_awaited()
+    finally:
+        hot.close()
+
+
+@pytest.mark.asyncio
+async def test_observation_reloads_a_quote_that_went_stale_rendering(tmp_path):
+    """The desk/research reads can take seconds; a quote that was
+    fresh at load can be old at render (the owner's 27 s-old prices).
+    The observation reloads the board once and renders the fresh
+    quote for the same contract."""
+    hot, _store, service, *_ = _setup(tmp_path)
+    try:
+        now = datetime.now(UTC)
+        current, stale_board = _open_board(now - timedelta(seconds=30))
+        _current, fresh_board = _open_board(now)
+        assert stale_board.current.slug == fresh_board.current.slug
+        from dataclasses import replace as _replace
+        stale_board = _replace(stale_board, current_quote=_replace(
+            stale_board.current_quote, up_ask=0.30, down_ask=0.71))
+        service.reader = SimpleNamespace(
+            window_board=AsyncMock(side_effect=[stale_board, fresh_board]))
+        embed, _fp = await service._observation("BTC", 5)
+        fields = {f["name"]: f["value"] for f in embed.to_dict()["fields"]}
+        prices = next(v for k, v in fields.items() if "Share prices" in k)
+        assert "$0.46" in prices and "$0.55" in prices
+        assert "$0.30" not in prices and "$0.71" not in prices
+        assert service.reader.window_board.await_count == 2
+    finally:
+        hot.close()

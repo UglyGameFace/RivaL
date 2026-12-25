@@ -22,8 +22,10 @@ from parlay_bot.discord_app.polymarket_watch import (
     HORIZONS,
     READ_TIMEOUT,
     MarketUnavailable,
+    PolymarketListedWindow,
     PolymarketReader,
     PolymarketWindowBoard,
+    market_slug,
     unavailable_text,
 )
 from parlay_bot.perpetuals.desk_feed import EARLIEST_FIRE_S, DeskRelayStore
@@ -557,6 +559,12 @@ class LivePolymarketBoardService:
         self._prime_pending: dict[tuple[str, int], asyncio.Task] = {}
         # user_id -> slug already pinged, so each contract pings once.
         self._pinged: dict[str, str] = {}
+        # Decision-time ping loop (see _ping_loop): the task, and the
+        # (asset, horizon, window_start) -> decided_at timestamp of
+        # every decision the loop has already accounted for, so a
+        # restart never replays an old decision as a fresh ping.
+        self._ping_task: asyncio.Task | None = None
+        self._ping_handled: dict[tuple[str, int, int], float] = {}
         # Optional: the price-formula test (set by the bot) for the card line.
         self.formula = None
         # (computed_at, model_league result): which model, if any, beats the price.
@@ -630,6 +638,9 @@ class LivePolymarketBoardService:
     async def aclose(self):
         self._closed = True
         pending = list(self._prime_pending.values())
+        if self._ping_task is not None:
+            pending.append(self._ping_task)
+            self._ping_task = None
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
@@ -794,6 +805,31 @@ class LivePolymarketBoardService:
             if board.current is not None:
                 desk_call = await self._desk_call(board.current, asset, horizon)
             self._desk_cache[(asset, horizon)] = desk_call
+            if board.current_quote is not None and (
+                datetime.now(UTC) - board.current_quote.quote_at
+                > timedelta(seconds=8)
+            ):
+                # The research/desk reads above can take seconds under
+                # load, so a quote that was fresh when the board loaded
+                # can be old by the time the card is built (the owner's
+                # panel showed a 27 s-old quote as "now" prices on
+                # 2026-12-24). Reload the board once; the desk call is
+                # keyed to the contract and stands, only the quote and
+                # its snapshot are re-derived, and only for the same
+                # contract -- a rolled window keeps the board it has.
+                fresh_board = await load_board()
+                if fresh_board is not None and fresh_board.current is not None \
+                        and board.current is not None \
+                        and fresh_board.current.slug == board.current.slug:
+                    board = fresh_board
+                    if self.research is not None and board.current_quote is not None:
+                        snapshot = self.research.observe(board.current_quote)
+                    elif self.research is not None and board.current is not None:
+                        snapshot = self.research.peek(board.current.slug)
+                    snapshot = await self._qualified_call(
+                        board, snapshot, asset, horizon)
+                    self._live_cache[(asset, horizon)] = (
+                        datetime.now(UTC), board, snapshot)
         reading = None
         if self.formula is not None and board is not None and board.current is not None:
             latest = self.formula.latest.get(board.current.slug)
@@ -1095,6 +1131,7 @@ class LivePolymarketBoardService:
 
     async def cycle(self) -> int:
         """Deliver each shared market when ready; slow peers cannot delay it."""
+        self._ensure_ping_loop()
         await self._refresh_league()
         async with self._cycle_lock:
             trackers = await asyncio.to_thread(self.store.active)
@@ -1187,7 +1224,7 @@ class LivePolymarketBoardService:
             )))
 
     async def _ping(self, tracker: LivePolymarketTracker, board,
-                    call: DeskCall) -> None:
+                    call: DeskCall, *, decision_fresh: bool = False) -> bool:
         """One new DM (which notifies) when the Desk's Live 2 call for
         the tracked contract lands in the relay store.
 
@@ -1197,6 +1234,14 @@ class LivePolymarketBoardService:
         pings in a contract's final minute. Replay rows never ping.
         Once per contract per user. Edits to the live card do not
         notify on Discord, so this is a separate one-line message.
+
+        ``decision_fresh`` is the decision-time loop's path
+        (_ping_loop): its own watermark is the freshness guard (it
+        accounts for each decision the moment it first sees it and
+        never replays one that predates its prime grace), so the
+        60-second freshness conjunct below -- the render cycle's
+        guard -- does not apply. Every other rule is identical.
+        Returns whether the ping was sent.
         """
         now = datetime.now(UTC)
         # Freshness is measured on when the call became presentable:
@@ -1216,18 +1261,19 @@ class LivePolymarketBoardService:
                 or call.window_start != int(board.current.opens.timestamp())
                 or call.window_end != int(board.current.closes.timestamp())
                 or stamp is None
-                or not timedelta(0) <= now - stamp <= timedelta(seconds=60)
+                or (not decision_fresh
+                    and not timedelta(0) <= now - stamp <= timedelta(seconds=60))
                 or call.window_end - now.timestamp() <= 60
                 or self._pinged.get(tracker.user_id) == call.call_id):
-            return
+            return False
         self._pinged[tracker.user_id] = call.call_id
         if len(self._pinged) > 2 * MAX_TRACKERS:
             self._pinged = {tracker.user_id: call.call_id}
         current = await asyncio.to_thread(self.store.get, tracker.user_id)
         if current is None or (current.asset, current.horizon) != (tracker.asset, tracker.horizon):
-            return
+            return False
         if not await asyncio.to_thread(self.store.pings_on, tracker.user_id):
-            return
+            return False
         try:
             channel = self.bot.get_partial_messageable(int(tracker.channel_id))
             await asyncio.wait_for(
@@ -1235,3 +1281,107 @@ class LivePolymarketBoardService:
         except (discord.HTTPException, TimeoutError) as exc:
             _LOG.warning("Live Polymarket call ping failed user=%s reason=%s",
                          tracker.user_id, type(exc).__name__)
+            return False
+        if call.decided_at is not None:
+            _LOG.info(
+                "Live Polymarket call ping sent user=%s slug=%s "
+                "decided_at=%s lag_s=%.1f",
+                tracker.user_id, call.call_id,
+                call.decided_at.isoformat(),
+                (datetime.now(UTC) - call.decided_at).total_seconds())
+        return True
+
+    # -- Decision-time ping loop ------------------------------------
+    # The render cycle above only notices a decision when it next
+    # runs, and under load its ping trailed the decision by up to a
+    # minute (measured 2026-12-24: pings followed decisions by
+    # 0-60 s, mean ~30 s). The owner asked for the ping "as soon as
+    # RivaL can determine it" (2026-12-24): this loop polls the
+    # composed engine's decision for each tracked scope every
+    # _PING_POLL_S seconds and fires the ping the moment an agree
+    # exists, so the decided->ping lag is the poll interval plus one
+    # Discord send, not the render cycle. It changes nothing about
+    # when decisions are made -- that timing is the caller's design.
+
+    _PING_POLL_S = 3.0
+    # A decision already older than this when the loop first sees
+    # its window counts as pre-existing (e.g. it landed before a bot
+    # restart) and is accounted for without pinging; anything
+    # younger is still actionable and pings on first sight.
+    _PING_PRIME_GRACE_S = 120.0
+
+    def _ensure_ping_loop(self) -> None:
+        if self._ping_task is not None or not self.callmaker:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._ping_task = loop.create_task(self._ping_loop())
+
+    async def _ping_loop(self) -> None:
+        trackers: list[LivePolymarketTracker] = []
+        trackers_at = 0.0
+        while not self._closed:
+            try:
+                if time.monotonic() - trackers_at > 15:
+                    trackers = await asyncio.to_thread(self.store.active)
+                    trackers_at = time.monotonic()
+                await self._ping_tick(trackers)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - one bad tick never kills the loop
+                _LOG.exception("Live Polymarket ping loop tick failed")
+            await asyncio.sleep(self._PING_POLL_S)
+
+    async def _ping_tick(self, trackers: list[LivePolymarketTracker]) -> None:
+        if self.composed_engine is None:
+            return
+        now = datetime.now(UTC)
+        by_key: dict[tuple[str, int], list[LivePolymarketTracker]] = {}
+        for tracker in trackers:
+            by_key.setdefault((tracker.asset, tracker.horizon), []).append(tracker)
+        for (asset, horizon), members in by_key.items():
+            await self._ping_scope(asset, horizon, members, now)
+
+    async def _ping_scope(self, asset: str, horizon: int,
+                          members: list[LivePolymarketTracker],
+                          now: datetime) -> None:
+        period = horizon * 60
+        start_ts = int(now.timestamp()) // period * period
+        opens = datetime.fromtimestamp(start_ts, UTC)
+        # Window identity is arithmetic for these aligned markets;
+        # _desk_call needs only the bounds, and every fact it
+        # presents still comes from the relay/decision rows.
+        current = PolymarketListedWindow(
+            asset=asset, horizon=horizon,
+            slug=market_slug(asset, horizon, opens),
+            opens=opens, closes=opens + timedelta(seconds=period),
+            accepting_orders=True, price_to_beat=None,
+        )
+        # _desk_call records non-agree states for the render cycle;
+        # preserve whatever the cycle last recorded so this poll
+        # never clears the card's decided-state line mid-render.
+        prior_state = self._desk_state_cache.get((asset, horizon))
+        call = await self._desk_call(current, asset, horizon)
+        self._desk_state_cache[(asset, horizon)] = prior_state
+        if call is None or call.decided_at is None:
+            return
+        decided_ts = call.decided_at.timestamp()
+        key = (asset, horizon, start_ts)
+        if self._ping_handled.get(key) == decided_ts:
+            return
+        first_sight = key not in self._ping_handled
+        self._ping_handled[key] = decided_ts
+        for old in [k for k in self._ping_handled
+                    if k[2] < start_ts - 2 * period]:
+            self._ping_handled.pop(old, None)
+        if first_sight and now.timestamp() - decided_ts > self._PING_PRIME_GRACE_S:
+            return  # pre-existing decision; a restart never replays it
+        if call.window_end - now.timestamp() <= 60:
+            return  # final minute: nothing actionable left to ping
+        board = PolymarketWindowBoard(
+            checked_at=now, current=current, next_window=None,
+            current_quote=None)
+        for tracker in members:
+            await self._ping(tracker, board, call, decision_fresh=True)

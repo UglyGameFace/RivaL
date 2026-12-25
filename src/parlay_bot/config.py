@@ -371,6 +371,19 @@ class Settings(BaseSettings):
     # constructed, never spawned, and no tag row is written; the
     # shadow's own recording is untouched by it.
     rival_shadow_flow_tagger_enabled: bool = Field(default=True)
+    # RivaL v2 caller — SHADOW challenger (pre-registered
+    # 2026-12-25, rival-v2-caller-preregistration-20261225): while
+    # True, a segregated shadow caller (polymarket_v2_shadow)
+    # decides once per window per scope off the trailing 60 s
+    # average of the composite (the TWAP sampler's stream), under
+    # its frozen fire rule (3 bp near-tie floor, $0.75 entry cap,
+    # +2c fee hurdle), into its own table only, graded against the
+    # venue outcome table. It places no live calls, sends no DMs,
+    # and feeds no live decision; takeover is governed by the
+    # tournament law, not by this flag. Default OFF — the flag is
+    # its kill switch: off, the caller is never constructed, never
+    # spawned, and writes nothing.
+    rival_v2_shadow_enabled: bool = Field(default=False)
     # Composite wide-blend sampler (2026-12-24): while enabled, a
     # standing loop samples the top-of-book mid of the venues the
     # production composite does NOT use — Kraken, OKX, Binance US

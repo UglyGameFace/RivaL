@@ -21,7 +21,9 @@ won 64.2% of disagreements).
 This module is the preregistered shadow test of that finding
 (``~/workspace/your_files/rival-trade-flow-test-preregistration-20261224.md``,
 registered 2026-12-25T02:54:03Z, epoch 1798167243 — before this
-code existed). It tags every new composite shadow decision with:
+code existed; graded start amended by owner approval 2026-12-25
+to the corrected deploy, epoch 1798179681). It tags every new
+composite shadow decision with:
 
 - the **flow** that preceded it — signed dollar imbalance over
   the trailing 60 s before ``decided_at``, computed from the
@@ -71,7 +73,13 @@ _LOG = logging.getLogger(__name__)
 MODEL = "polymarket-shadow-flow-v1"
 PROVENANCE = "shadow_flow_tag"
 BASE_TRIGGER_MODEL = "polymarket-desk-trigger-v1"
-REGISTRATION_EPOCH = 1798167243  # 2026-12-25T02:54:03Z
+REGISTRATION_EPOCH = 1798179681  # graded start, as amended
+# 2026-12-25: owner-approved amendment — the graded population
+# starts at the corrected tagger deploy, 2026-12-25T06:21:21Z.
+# The original registration epoch was 1798167243
+# (2026-12-25T02:54:03Z); tags written before the amendment's
+# start carry defective no_trades reads (see the preregistration's
+# amendment section) and are kept as history, never graded.
 
 GAMMA = "https://gamma-api.polymarket.com"
 DATA_API = "https://data-api.polymarket.com"

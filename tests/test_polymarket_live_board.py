@@ -1008,7 +1008,7 @@ async def test_ping_scope_decision_fresh_beats_the_minute_rule(tmp_path):
 
 @pytest.mark.asyncio
 async def test_ping_scope_skips_the_final_minute(tmp_path):
-    hot, store, service, channel, user, _edited = _setup(tmp_path)
+    hot, store, service, _channel, user, _edited = _setup(tmp_path)
     try:
         service.callmaker = True
         service.composed_engine = object()
@@ -1034,7 +1034,7 @@ async def test_observation_reloads_a_quote_that_went_stale_rendering(tmp_path):
     hot, _store, service, *_ = _setup(tmp_path)
     try:
         now = datetime.now(UTC)
-        current, stale_board = _open_board(now - timedelta(seconds=30))
+        _current, stale_board = _open_board(now - timedelta(seconds=30))
         _current, fresh_board = _open_board(now)
         assert stale_board.current.slug == fresh_board.current.slug
         from dataclasses import replace as _replace

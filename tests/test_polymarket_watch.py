@@ -672,8 +672,6 @@ def test_window_board_reads_price_to_beat_from_gamma_origin(monkeypatch):
     now = datetime(2026, 12, 24, 3, 2, tzinfo=UTC)
     start = now - timedelta(seconds=120)
     slug = polymarket_watch.market_slug("BTC", 5, now)
-    next_slug = polymarket_watch.market_slug(
-        "BTC", 5, now + timedelta(minutes=5))
     book, _counts = _board_books(now, first_age_s=0, later_age_s=0)
     cb_requests = []
 

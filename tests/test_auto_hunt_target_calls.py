@@ -26,10 +26,12 @@ def run(coro):
 class _Channel:
     def __init__(self):
         self.sends = []
+        self.views = []
         self.id = 999
 
     async def send(self, *args, **kwargs):
         self.sends.append(kwargs.get("embed"))
+        self.views.append(kwargs.get("view"))
         return SimpleNamespace(id=1000 + len(self.sends))
 
 
@@ -75,6 +77,12 @@ def hunt_store(tmp_path):
                    market_key INTEGER, model TEXT, issued_at TEXT,
                    direction TEXT, probability REAL,
                    market_price_at_issue REAL, strike REAL)""")
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS
+               rival_pmus_target_grades (
+                   call_id INTEGER PRIMARY KEY,
+                   market_key INTEGER, graded_at TEXT,
+                   venue_result TEXT, outcome TEXT)""")
         conn.execute(
             """CREATE TABLE IF NOT EXISTS
                rival_poly_composed_decisions (
@@ -391,3 +399,90 @@ def test_cooldown_defers_instead_of_dropping(hunt_store):
     _rewind_cooldown(hunt_store)
     assert run(service.target_call_cycle()) == 1
     assert "ETH" in channel.sends[-1].title
+
+
+# ---- the DM cleanup (2026-12-24): no buttons, honest model read,
+# ---- and a review that is a genuine status card -------------------
+
+def test_target_dm_carries_no_buttons(hunt_store):
+    channel = _Channel()
+    service = _service(hunt_store, {1001: channel})
+    _subscribe_poly(hunt_store, "1001")
+    _insert_market(hunt_store)
+    assert run(service.target_call_cycle()) == 0
+    _insert_target_call(hunt_store)
+    assert run(service.target_call_cycle()) == 1
+    assert len(channel.sends) == 1
+    # One call, one self-contained DM: no view, no buttons.
+    assert channel.views == [None]
+
+
+def _target_candidate(*, probability):
+    now = datetime.now(UTC)
+    return auto_hunt.TargetCallCandidate(
+        asset="BTC", venue="polymarket", issued=now,
+        expires=now + timedelta(days=1), side="NO",
+        entry_price=0.96, probability=probability,
+        title="Reaches $55,000", barrier_direction="up",
+        strike=55000.0, slug="btc-target-x", call_id=1)
+
+
+def test_target_embed_suppresses_certain_model_read():
+    for probability in (0.999999, 1.0, 0.995):
+        embed = auto_hunt.hunt_embed(
+            _target_candidate(probability=probability),
+            observed_at=datetime.now(UTC))
+        assert "Model read" not in embed.description
+        assert "100%" not in embed.description
+        assert "not calibrated odds" not in embed.description
+        assert "Prices move after issuance" not in embed.description
+        assert embed.description.count("No bet placed") == 1
+    embed = auto_hunt.hunt_embed(
+        _target_candidate(probability=0.87),
+        observed_at=datetime.now(UTC))
+    assert "Model read at decision time: **87%**" in embed.description
+    assert "not calibrated odds" not in embed.description
+
+
+def _delivery_row(store, user_id="1001"):
+    with store.store.connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM rival_hunt_delivery WHERE user_id=?",
+            (user_id,)).fetchone()
+    return dict(row)
+
+
+def test_target_review_is_a_status_card(hunt_store):
+    channel = _Channel()
+    service = _service(hunt_store, {1001: channel})
+    _subscribe_poly(hunt_store, "1001")
+    _insert_market(hunt_store)
+    assert run(service.target_call_cycle()) == 0
+    call_id = _insert_target_call(hunt_store)
+    assert run(service.target_call_cycle()) == 1
+    row = _delivery_row(hunt_store)
+    embed = run(auto_hunt.current_alert_review(service, row))
+    # The same clean card as the DM, plus the open status line.
+    assert "Will SOL hit $65 by Dec 25?" in embed.description
+    assert "$0.92/share" in embed.description
+    assert "Status: still open." in embed.description
+    assert "settles on its own published result" not in (
+        embed.description)
+    assert "not a current quote" not in embed.description
+    # The review sent nothing and the ledger still holds one row.
+    assert len(channel.sends) == 1
+    with hunt_store.store.connect() as conn:
+        count = conn.execute(
+            "SELECT COUNT(*) AS n FROM rival_hunt_delivery "
+            "WHERE user_id='1001'").fetchone()["n"]
+    assert count == 1
+    # Once graded, the same review carries the result line.
+    with hunt_store.store.connect() as conn:
+        conn.execute(
+            """INSERT INTO rival_pmus_target_grades
+               (call_id, market_key, graded_at, venue_result, outcome)
+               VALUES (?,?,?,?,?)""",
+            (call_id, 1, datetime.now(UTC).isoformat(), "No", "win"))
+    embed = run(auto_hunt.current_alert_review(service, row))
+    assert "Result: **won** — the market resolved No." in (
+        embed.description)

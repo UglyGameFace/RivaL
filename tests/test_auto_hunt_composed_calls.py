@@ -23,10 +23,12 @@ def run(coro):
 class _Channel:
     def __init__(self):
         self.sends = []
+        self.views = []
         self.id = 999
 
     async def send(self, *args, **kwargs):
         self.sends.append(kwargs.get("embed"))
+        self.views.append(kwargs.get("view"))
         return SimpleNamespace(id=1000 + len(self.sends))
 
 
@@ -120,6 +122,9 @@ def test_call_dm_fires_once_per_subscriber_and_call(hunt_store):
     embed = channel.sends[0]
     assert "ETH" in embed.title and "DOWN" in embed.title
     assert "$0.68/share" in embed.description
+    # Composed window-call DMs keep their review buttons — the
+    # no-buttons rule is for price-target DMs only (2026-12-24).
+    assert isinstance(channel.views[0], auto_hunt.AutoHuntActions)
     with hunt_store.store.connect() as conn:
         rows = conn.execute(
             "SELECT state, venue FROM rival_hunt_delivery "

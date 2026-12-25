@@ -4,6 +4,9 @@ fitted probability, frozen fire rule — deciding into its own
 table only, graded against the venue outcome table."""
 from datetime import UTC, datetime, timedelta
 
+from parlay_bot.perpetuals.polymarket_research import (
+    PolymarketResearch,
+)
 from parlay_bot.perpetuals.polymarket_v2_shadow import (
     MODEL,
     STATE_FIRED,
@@ -17,9 +20,6 @@ from parlay_bot.perpetuals.polymarket_v2_shadow import (
     slug_for,
     win_probability,
     window_open_for,
-)
-from parlay_bot.perpetuals.polymarket_research import (
-    PolymarketResearch,
 )
 from parlay_bot.storage.hot import SQLiteHotStore
 
@@ -137,7 +137,7 @@ def test_poll_decides_once_and_grades(tmp_path):
             (slug, CONDITION, "UP", stamp, stamp, "cd" * 32, "{}"))
     later = _caller(store, now=T0 + timedelta(minutes=7, seconds=30))
     later.poll_once()
-    graded = [r for r in _rows(store) if r["slug"] == slug][0]
+    graded = next(r for r in _rows(store) if r["slug"] == slug)
     assert graded["outcome"] == "UP"
     assert abs(graded["net_cents"] - 38.8) < 1e-9
 

@@ -3599,9 +3599,6 @@ class RivalDiscordClient(discord.Client):
         from parlay_bot.perpetuals import (
             polymarket_shadow_flow as _shadow_flow,
         )
-        from parlay_bot.perpetuals import (
-            polymarket_v2_shadow as _v2_shadow,
-        )
         from parlay_bot.perpetuals import polymarket_tournament as _tournament
         from parlay_bot.perpetuals import (
             polymarket_tournament_slots as _tournament_slots,
@@ -3611,6 +3608,9 @@ class RivalDiscordClient(discord.Client):
             polymarket_trigger_measurement as _measurement,
         )
         from parlay_bot.perpetuals import polymarket_trigger_ws as _trigger_ws
+        from parlay_bot.perpetuals import (
+            polymarket_v2_shadow as _v2_shadow,
+        )
 
         challenger = _trigger.PolymarketTriggerChallenger(self.store)
         measurement = _measurement.TriggerLearnerMeasurement(self.store)

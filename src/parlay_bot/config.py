@@ -340,6 +340,21 @@ class Settings(BaseSettings):
     # no decision, and the flag is its kill switch — off, the loop
     # is never spawned and the file is never touched.
     rival_composite_twap_sampler_enabled: bool = Field(default=True)
+    # Composite wide-blend sampler (2026-12-24): while enabled, a
+    # standing loop samples the top-of-book mid of the venues the
+    # production composite does NOT use — Kraken, OKX, Binance US
+    # and Bitfinex books for all assets — every 2 s into a SEPARATE
+    # container-local staging file
+    # (polymarket_composite_wide_sampler), so an off-box scorer can
+    # measure whether a wider blend's trailing-60 s TWAP tracks
+    # Gamma strikes better than the current three-venue composite.
+    # Measurement only, default OFF: it imports nothing from the
+    # production reference or the first sampler, adds no requests
+    # to Coinbase/Bitstamp/Gemini, writes nothing any live surface
+    # reads, and the flag is its kill switch — off, the loop is
+    # never spawned and its file is never touched.
+    rival_composite_twap_wide_sampler_enabled: bool = Field(
+        default=False)
     # Fire-offset test (pre-registered 2026-12-24,
     # rival-fire-offset-test-preregistration-20261223): while True,
     # the composite shadow also records the fires of the three

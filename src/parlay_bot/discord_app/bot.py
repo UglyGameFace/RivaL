@@ -3599,6 +3599,9 @@ class RivalDiscordClient(discord.Client):
         from parlay_bot.perpetuals import (
             polymarket_shadow_flow as _shadow_flow,
         )
+        from parlay_bot.perpetuals import (
+            polymarket_v2_shadow as _v2_shadow,
+        )
         from parlay_bot.perpetuals import polymarket_tournament as _tournament
         from parlay_bot.perpetuals import (
             polymarket_tournament_slots as _tournament_slots,
@@ -3649,6 +3652,14 @@ class RivalDiscordClient(discord.Client):
         flow_tagger = None
         if bool(self.settings.rival_shadow_flow_tagger_enabled):
             flow_tagger = _shadow_flow.ShadowFlowTagger(self.store)
+        # RivaL v2 caller — SHADOW challenger (pre-registered
+        # 2026-12-25): decides off the trailing 60 s average of
+        # the composite into its own table only, graded in place.
+        # No live calls, no DMs, no live surface reads it; the
+        # Settings flag (default OFF) is its kill switch.
+        v2_shadow = None
+        if bool(self.settings.rival_v2_shadow_enabled):
+            v2_shadow = _v2_shadow.V2ShadowCaller(self.store)
         # Composite wide-blend sampler (2026-12-24): standing 2 s
         # sampling of the venues the production composite does not
         # use (Kraken, OKX, Binance US, Bitfinex books) into its
@@ -3775,6 +3786,27 @@ class RivalDiscordClient(discord.Client):
                 "RivaL shadow flow tagger live model=%s — own "
                 "table only, no live surface reads it",
                 _shadow_flow.MODEL)
+        self._v2_shadow = v2_shadow
+        if v2_shadow is not None:
+            # The v2 shadow initializes under its OWN guard, like
+            # the tagger: a v2-store fault must never block or
+            # delay the trigger chain's startup.
+            try:
+                await asyncio.to_thread(v2_shadow.initialize)
+            except Exception:  # noqa: BLE001 - shadow only
+                _LOG.exception(
+                    "RivaL v2 shadow initialization failed; "
+                    "caller absent, chain unaffected")
+                v2_shadow = None
+                self._v2_shadow = None
+        if v2_shadow is not None:
+            self._spawn_worker(
+                self._v2_shadow_loop(v2_shadow),
+                name="v2-shadow-caller")
+            _LOG.info(
+                "RivaL v2 shadow caller live model=%s — own "
+                "table only, no live calls, no live surface "
+                "reads it", _v2_shadow.MODEL)
         self._composite_twap_wide_sampler = wide_sampler
         if wide_sampler is not None:
             # The wide sampler initializes under its OWN guard,
@@ -3936,6 +3968,16 @@ class RivalDiscordClient(discord.Client):
             await sampler.run_forever(should_stop=self.is_closed)
         except Exception:  # noqa: BLE001 - measurement never fatal
             _LOG.exception("RivaL composite TWAP sampler loop failed")
+
+    async def _v2_shadow_loop(self, caller) -> None:
+        """Run the v2 shadow caller for the life of the process.
+        Shadow only: the caller writes solely to its own table
+        and is fully guarded internally; this wrapper is the
+        second wall. A v2 fault must never reach the bot."""
+        try:
+            await caller.run_forever(should_stop=self.is_closed)
+        except Exception:  # noqa: BLE001 - shadow never fatal
+            _LOG.exception("RivaL v2 shadow caller loop failed")
 
     async def _shadow_flow_tagger_loop(self, tagger) -> None:
         """Run the trade-flow shadow tagger for the life of the

@@ -51,6 +51,7 @@ from parlay_bot.discord_app.signals import (
 from parlay_bot.perpetuals.live_direction import LiveShiftNotice
 from parlay_bot.perpetuals.live_quotes import MAX_QUOTE_AGE
 from parlay_bot.perpetuals.markets import LEGACY_ALERT_ASSETS, LEGACY_ALERT_HORIZONS
+from parlay_bot.perpetuals.pmus_target_calls import MODEL as TARGET_CALL_MODEL
 from parlay_bot.perpetuals.polymarket_research import ContractCall
 from parlay_bot.perpetuals.promotion import multi_summary, promoted_engine
 from parlay_bot.storage.hot import RelationalHotStore
@@ -87,6 +88,10 @@ FLIP_KEY_PREFIX = "flip|"
 # collide with a forecast or notice delivery for the same window in
 # the shared ledger.
 COMPOSED_CALL_KEY_PREFIX = "composed|"
+# Price-target call DM keys (2026-12-24) carry their own prefix for
+# the same reason: a target delivery can never collide with a
+# window-call, forecast or notice delivery in the shared ledger.
+TARGET_CALL_KEY_PREFIX = "target|"
 # A change must cross BOTH sides of the neutral region on separate,
 # prospectively issued 5-minute reference windows. This is not a tick
 # fluctuation, and 0.62 is a model score, not a win probability.
@@ -186,6 +191,48 @@ class ComposedCallCandidate:
     def key(self) -> str:
         digest = hashlib.sha256(self.slug.encode("utf-8")).hexdigest()
         return f"{COMPOSED_CALL_KEY_PREFIX}{digest}"
+
+
+@dataclass(frozen=True)
+class TargetCallCandidate:
+    """One PMUS price-target call (a row in the target family's
+    issuance ledger), shaped for the hunt store's delivery
+    machinery.
+
+    Target markets are date-level one-touch Yes/No markets, not
+    minute windows: ``issued`` is the call's issuance time and
+    ``expires`` the market's own end (its window_end), so the
+    store's expiry guards work unchanged. ``horizon`` is the
+    sentinel 0 — these markets have no window length, and 0 keeps
+    the delivery row's NOT NULL integer honest instead of
+    inventing a horizon the market does not have. ``side`` is the
+    called market side (YES / NO) and ``entry_price`` the price of
+    THAT side at issuance, derived from the ledger's frozen Yes
+    price (the No side costs 1 − Yes). ``probability`` is the
+    model's own probability for the called side, as recorded on
+    the call row. ``title`` is the market's own question text as
+    stored at discovery, when the market carried one.
+    """
+
+    asset: str
+    venue: str
+    issued: datetime
+    expires: datetime
+    side: str
+    entry_price: float
+    probability: float | None
+    title: str | None
+    barrier_direction: str
+    strike: float
+    slug: str
+    call_id: int
+    horizon: int = 0
+
+    @property
+    def key(self) -> str:
+        digest = hashlib.sha256(
+            f"{self.slug}|{self.call_id}".encode()).hexdigest()
+        return f"{TARGET_CALL_KEY_PREFIX}{digest}"
 
 
 class AutoHuntStore:
@@ -1158,8 +1205,34 @@ async def direction_change_watches(market, *,
 
 def candidate_allowed(candidate, preferences: dict, *, now: datetime) -> bool:
     """Apply explicit per-person filters before DB claim or DM send."""
-    if (candidate.asset not in preferences["assets"]
-        or candidate.horizon not in preferences["horizons"]):
+    if candidate.asset not in preferences["assets"]:
+        return False
+    if isinstance(candidate, TargetCallCandidate):
+        # The window-market filters, mapped honestly onto a
+        # date-level target call (2026-12-24):
+        # - the coin pick filters the target's asset (checked
+        #   above);
+        # - the horizon pick has NO meaning here — a target market
+        #   has no window length — so it does not filter;
+        # - the side pick selects the call's market side: "up"
+        #   passes YES calls only, "down" passes NO calls only,
+        #   "both" passes either. It names which side of the
+        #   market the subscriber wants calls for, not a direction
+        #   of the underlying asset's move;
+        # - the ask ceiling caps the called side's entry price;
+        # - the remaining-time floor runs against the market's
+        #   end, so an ended (or nearly ended) market never DMs.
+        if (candidate.expires - now).total_seconds() < preferences[
+            "min_remaining_seconds"
+        ]:
+            return False
+        side = preferences["side"]
+        if side == "up" and candidate.side != "YES":
+            return False
+        if side == "down" and candidate.side != "NO":
+            return False
+        return candidate.entry_price * 100 <= preferences["max_ask_pct"]
+    if candidate.horizon not in preferences["horizons"]:
         return False
     if isinstance(candidate, PolymarketNotice):
         if (candidate.expires - now).total_seconds() < preferences[
@@ -1243,6 +1316,46 @@ def hunt_embed(
         )
         embed.set_footer(
             text="Opt-in Polymarket calls • /rival-stop to stop alerts")
+        return embed
+    if isinstance(candidate, TargetCallCandidate):
+        strike_text = f"{candidate.strike:,.4f}".rstrip("0").rstrip(".")
+        strike = f"${strike_text}"
+        if candidate.title:
+            market_line = f"Market: {candidate.title}"
+        elif candidate.barrier_direction == "up":
+            market_line = (
+                f"Market: will **{candidate.asset}** touch "
+                f"**{strike}** or higher before this market ends?")
+        else:
+            market_line = (
+                f"Market: will **{candidate.asset}** fall to "
+                f"**{strike}** or lower before this market ends?")
+        lines = [
+            market_line,
+            (f"Call: **{candidate.side}** at "
+             f"**${candidate.entry_price:.2f}/share** — the price "
+             f"of that side when the call was issued "
+             f"<t:{int(candidate.issued.timestamp())}:R>."),
+        ]
+        if candidate.probability is not None:
+            lines.append(
+                f"Model read at decision time: "
+                f"**{candidate.probability:.0%}** for the called "
+                f"side (the model's own read, not calibrated odds).")
+        lines.append(
+            f"Market ends "
+            f"<t:{int(candidate.expires.timestamp())}:f>. Prices "
+            "move after issuance — check the live price before "
+            "acting. No bet placed — RivaL makes calls only, "
+            "never orders.")
+        embed = discord.Embed(
+            title=(f"🎯 RivaL price-target call • {candidate.asset} "
+                   f"• {candidate.side}"),
+            description="\n".join(lines),
+            color=discord.Color.blurple(),
+        )
+        embed.set_footer(
+            text="Opt-in Polymarket target calls • /rival-stop to stop alerts")
         return embed
     if isinstance(candidate, PolymarketNotice):
         call = candidate.research
@@ -1376,6 +1489,27 @@ def hunt_embed(
 async def current_alert_review(service: AutoHuntService, row: dict) -> discord.Embed:
     """Re-query actual current market, never replay an old quote as fresh."""
     try:
+        if str(row.get("forecast_key") or "").startswith(
+                TARGET_CALL_KEY_PREFIX):
+            # Price-target call (2026-12-24): there is no window
+            # quote to refresh — the honest review is the call's
+            # own frame. The live price lives on the venue; no
+            # stale price is dressed up as current here.
+            return discord.Embed(
+                title=f"🎯 Price-target call • {row['asset']}",
+                description=(
+                    f"Call issued "
+                    f"<t:{int(_instant(str(row['issued_at'])).timestamp())}:R> "
+                    f"on a Polymarket US price-target market. The "
+                    f"market ends "
+                    f"<t:{int(_instant(str(row['expires_at'])).timestamp())}:f> "
+                    f"and settles on its own published result. "
+                    "Check the live price on Polymarket US — prices "
+                    "move after issuance, and the DM's entry price "
+                    "is the price at issuance, not a current quote."
+                ),
+                color=discord.Color.blurple(),
+            )
         if row["venue"] == "live_trend":
             scanner = getattr(service.bot, "live_direction", None)
             stream = getattr(service.bot, "live_stream", None)
@@ -1579,10 +1713,48 @@ def _composed_candidate_from_row(row) -> ComposedCallCandidate | None:
         return None
 
 
+def _target_candidate_from_row(row) -> TargetCallCandidate | None:
+    """Map one target-issuance row (call joined to its market) to
+    a DM candidate, or None when the row cannot carry a call
+    (unknown side, degenerate price, unusable market end). The
+    entry price is the CALLED side's price at issuance: the
+    ledger freezes the Yes price, so a No call's entry is
+    1 − Yes. The market end is the market's own window_end —
+    the instant after which the call must never DM."""
+    try:
+        side = str(row["direction"]).upper()
+        if side not in ("YES", "NO"):
+            return None
+        yes_price = float(row["market_price_at_issue"])
+        entry_price = yes_price if side == "YES" else 1.0 - yes_price
+        if not 0.0 < entry_price < 1.0:
+            return None
+        probability = row["probability"]
+        title = row["title"]
+        return TargetCallCandidate(
+            asset=str(row["asset"]).upper(),
+            venue="polymarket",
+            issued=_instant(str(row["issued_at"])),
+            expires=_instant(str(row["window_end"])),
+            side=side,
+            entry_price=entry_price,
+            probability=(
+                None if probability is None else float(probability)),
+            title=(None if title is None else str(title)),
+            barrier_direction=str(row["barrier_direction"]).lower(),
+            strike=float(row["strike"]),
+            slug=str(row["slug"]),
+            call_id=int(row["call_id"]),
+        )
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+
+
 class AutoHuntService:
     def __init__(self, *, bot: discord.Client, market, quotes, store: AutoHuntStore,
                  stream_shadow=None, alerts_enabled: bool = False,
-                 composed_dm_enabled: bool = False) -> None:
+                 composed_dm_enabled: bool = False,
+                 target_dm_enabled: bool = False) -> None:
         self.alerts_enabled = alerts_enabled
         # Composed-call DMs (2026-12-24) run under their own gate,
         # not the retired forecast-alert gate: the bot wires this
@@ -1591,6 +1763,15 @@ class AutoHuntService:
         self.composed_dm_enabled = composed_dm_enabled
         self._composed_watermark_id: int | None = None
         self._composed_pending: dict[str, ComposedCallCandidate] = {}
+        # Price-target call DMs (2026-12-24, owner-ordered) run
+        # under their OWN gate, independent of the composed-call
+        # gate: the bot wires this from
+        # rival_target_call_dm_enabled ANDed with the targets
+        # lane's enable + issuance flags, so target DMs stop the
+        # moment either this flag or the lane itself stops.
+        self.target_dm_enabled = target_dm_enabled
+        self._target_watermark_id: int | None = None
+        self._target_pending: dict[int, TargetCallCandidate] = {}
         self.bot = bot
         self.market = market
         self.quotes = quotes
@@ -1611,6 +1792,13 @@ class AutoHuntService:
         self._delivery_budget = asyncio.Semaphore(8)
 
     async def open_contract_review(self, interaction, row: dict, message_id: str) -> bool:
+        # Price-target DMs (2026-12-24) have no window contract to
+        # open: the guided home is a minute-window panel and a
+        # target market is date-level. Fall through to the alert
+        # review embed, which answers honestly for target rows.
+        if str(row.get("forecast_key") or "").startswith(
+                TARGET_CALL_KEY_PREFIX):
+            return False
         factory = getattr(self.bot, "_build_guided_home", None)
         if row["venue"] != "polymarket" or not callable(factory):
             return False
@@ -1681,7 +1869,8 @@ class AutoHuntService:
     def delivery_for_message(self, user_id: str, message_id: str) -> dict | None:
         with self.store.store.connect() as conn:
             row = conn.execute(
-                """SELECT asset,horizon,venue,expires_at,issued_at
+                """SELECT asset,horizon,venue,expires_at,issued_at,
+                          forecast_key
                    FROM rival_hunt_delivery WHERE user_id=? AND message_id=?
                      AND state='sent'""",
                 (user_id, message_id),
@@ -2155,6 +2344,198 @@ class AutoHuntService:
                 raise
             except Exception:  # noqa: BLE001 - one bad pass, logged
                 _LOG.exception("RivaL composed call DM cycle failed")
+            await asyncio.sleep(interval)
+
+    def _poll_target_calls(self, now: datetime) -> list[TargetCallCandidate]:
+        """Discover new PMUS price-target calls; return every
+        still-open pending call, oldest issuance first.
+
+        Discovery is a call_id-watermark range read on the target
+        family's OWN issuance ledger (rival_pmus_target_calls),
+        joined to its markets — the killed PMUS families (up/down,
+        weather) write other ledgers and can never appear here;
+        the model and family predicates pin that in the query
+        itself. The watermark primes at the ledger's current tip
+        on first use, so a (re)start never replays history into
+        DMs. A discovered call stays pending until its market
+        ends, so a claim deferred by the per-user cooldown is
+        retried on later polls while the claim ledger keeps
+        delivery exactly-once. A read failure fails soft: pending
+        calls still return, the miss is logged, nothing is sent
+        from a guessed state."""
+        try:
+            with self.store.store.connect() as conn:
+                if self._target_watermark_id is None:
+                    tip = conn.execute(
+                        "SELECT COALESCE(MAX(call_id), 0) AS tip "
+                        "FROM rival_pmus_target_calls",
+                    ).fetchone()
+                    self._target_watermark_id = int(tip["tip"])
+                rows = conn.execute(
+                    """SELECT c.call_id, c.direction, c.probability,
+                              c.market_price_at_issue, c.issued_at,
+                              c.strike, m.slug, m.asset, m.title,
+                              m.direction AS barrier_direction,
+                              m.window_end
+                       FROM rival_pmus_target_calls c
+                       JOIN rival_pmus_target_markets m
+                         ON m.market_key = c.market_key
+                       WHERE c.call_id > ? AND c.model = ?
+                         AND m.family = 'crypto_targets'
+                       ORDER BY c.call_id ASC LIMIT 500""",
+                    (self._target_watermark_id, TARGET_CALL_MODEL),
+                ).fetchall()
+            discovered = 0
+            for row in rows:
+                self._target_watermark_id = max(
+                    self._target_watermark_id, int(row["call_id"]))
+                candidate = _target_candidate_from_row(row)
+                if candidate is not None and candidate.expires > now:
+                    self._target_pending[candidate.call_id] = candidate
+                    discovered += 1
+            if discovered:
+                _LOG.info(
+                    "RivaL target call DM poll new=%d pending=%d",
+                    discovered, len(self._target_pending))
+        except Exception:  # noqa: BLE001 - fail soft, logged, no sends
+            _LOG.warning(
+                "RivaL target call DM poll unavailable", exc_info=True)
+        self._target_pending = {
+            call_id: call for call_id, call in self._target_pending.items()
+            if call.expires > now
+        }
+        return sorted(
+            self._target_pending.values(),
+            key=lambda call: (call.issued, call.call_id))
+
+    async def _deliver_target_calls(
+        self, subscribers: list[dict],
+        pending: list[TargetCallCandidate],
+    ) -> int:
+        """Deliver pending target calls under the same delivery
+        contract as the composed calls: one per subscriber per
+        pass, through the hunt store's claim/finish exactly-once
+        machinery, per-user preferences, tiers and the SHARED
+        polymarket daily cap (target rows carry venue
+        'polymarket', so both producers draw on one budget — a
+        cap is a cap)."""
+        budget = self._delivery_budget
+
+        async def deliver_one(subscriber: dict) -> int:
+            if not subscriber.get("polymarket"):
+                return 0
+            user_id = str(subscriber["user_id"])
+            async with budget, self._user_lock(user_id):
+                if not (await asyncio.to_thread(
+                        self.store.tiers, user_id))["polymarket"]:
+                    return 0
+                preferences = await asyncio.to_thread(
+                    self.store.preferences, user_id)
+                for candidate in pending:
+                    stamp = datetime.now(UTC)
+                    if not candidate_allowed(
+                            candidate, preferences, now=stamp):
+                        continue
+                    if preferences["daily_limit"] > 0 and _cap_reached(
+                        await asyncio.to_thread(
+                            self.store.count_sent_today,
+                            user_id, "polymarket", stamp),
+                        preferences["daily_limit"],
+                    ):
+                        break
+                    if not await asyncio.to_thread(
+                            self.store.claim, user_id, candidate,
+                            now=stamp):
+                        continue
+                    message = await self._send_dm(
+                        user_id, candidate, stamp, tier=None)
+                    await asyncio.to_thread(
+                        self.store.finish, user_id, candidate,
+                        sent=message is not None,
+                        message_id=(
+                            str(message.id) if message is not None
+                            else None),
+                    )
+                    return int(message is not None)
+            return 0
+
+        outcomes = await asyncio.gather(
+            *(deliver_one(sub) for sub in subscribers),
+            return_exceptions=True)
+        total = 0
+        for result in outcomes:
+            if isinstance(result, BaseException):
+                if isinstance(result, asyncio.CancelledError):
+                    raise result
+                _LOG.error(
+                    "Auto-Hunt target delivery failed safely: %s",
+                    type(result).__name__,
+                    exc_info=(type(result), result, result.__traceback__))
+            else:
+                total += result
+        return total
+
+    async def target_call_cycle(self) -> int:
+        """One target-call DM pass under the target-DM gate alone
+        (neither the retired forecast gate nor the composed-call
+        gate governs this path). Shares the polymarket delivery
+        lock with the composed cycle so the two producers can
+        never race a subscriber's shared daily cap. Returns the
+        number of DMs sent."""
+        if not self.target_dm_enabled:
+            return 0
+        async with self._poly_cycle_lock:
+            now = datetime.now(UTC)
+            pending = await asyncio.to_thread(
+                self._poll_target_calls, now)
+            subscribers = [
+                sub for sub in await asyncio.to_thread(
+                    self.store.subscribers)
+                if sub.get("polymarket")
+            ]
+            if not subscribers or not pending:
+                return 0
+            configs = await asyncio.gather(*(
+                asyncio.to_thread(
+                    self.store.preferences, str(sub["user_id"]))
+                for sub in subscribers
+            ))
+            daily = await asyncio.to_thread(
+                self.store.daily_sent_counts_many,
+                tuple(str(sub["user_id"]) for sub in subscribers),
+                now=now,
+            )
+            want_poly = any(
+                not _cap_reached(
+                    daily[str(sub["user_id"])]["polymarket"],
+                    prefs["daily_limit"])
+                for sub, prefs in zip(subscribers, configs, strict=True)
+            )
+            if not want_poly:
+                return 0
+            return await self._deliver_target_calls(
+                subscribers, pending)
+
+    async def run_target_call_loop(
+        self, *, should_stop=None, interval: float = 15.0,
+    ) -> None:
+        """Drive target-call DM delivery for the life of the
+        process. Target calls issue in batches a few times a day
+        and stay deliverable until their market ends, so there is
+        no sub-minute urgency — the composed loop's 15-second
+        cadence is reused for one delivery rhythm across both
+        producers. A fault in one pass is logged and the loop
+        continues — delivery is never allowed to take the bot
+        down."""
+        while should_stop is None or not should_stop():
+            try:
+                sent = await self.target_call_cycle()
+                if sent:
+                    _LOG.info("RivaL target call DMs sent=%d", sent)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - one bad pass, logged
+                _LOG.exception("RivaL target call DM cycle failed")
             await asyncio.sleep(interval)
 
     async def live_cycle(self, notices: list[LiveShiftNotice]) -> int:

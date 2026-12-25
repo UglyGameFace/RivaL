@@ -369,6 +369,20 @@ class Settings(BaseSettings):
     # the forecast/research alert tiers stay under their own
     # retired alerts_enabled gate, untouched by this flag.
     rival_composed_call_dm_enabled: bool = Field(default=True)
+    # Price-target call DM signals (2026-12-24, owner-ordered):
+    # while True, the Auto-Hunt polymarket tier's DMs ALSO carry
+    # the PMUS price-target family's own calls — each new call in
+    # the target issuance ledger (pmus-target-baseline-v1 only;
+    # the killed up/down and weather families write other ledgers
+    # and never DM) is delivered once per opted-in subscriber
+    # through the same claim/finish exactly-once machinery,
+    # preferences and the SHARED polymarket daily cap. This flag
+    # is independent of rival_composed_call_dm_enabled so target
+    # DMs can be stopped without touching window-call DMs. The
+    # bot wires it ANDed with rival_pmus_targets_enabled and
+    # rival_pmus_targets_issuance_enabled: the DMs present the
+    # family's calls only while the lane is live and issuing.
+    rival_target_call_dm_enabled: bool = Field(default=True)
 
     # Workstream G stack sampler (2026-12-17): env-gated, OFF by
     # default. While enabled, the bot samples thread and task stacks

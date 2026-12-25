@@ -110,7 +110,12 @@ async def test_board_and_alert_share_gamma_and_both_books(source, display_first)
         alert = await reader.market("BTC", 5)
         board = await reader.window_board("BTC", 5)
     assert board.current_quote is alert
-    assert len([r for r in requests if r.url.host.startswith("gamma")]) == 2
+    # Two shared event reads (current + next window) plus the board's
+    # one cache-busted origin read for the window's price-to-beat:
+    # the CDN-cached payload omits eventMetadata for whole windows
+    # (panel accuracy fix, 2026-12-24); the strike is cached per
+    # slug after this single read.
+    assert len([r for r in requests if r.url.host.startswith("gamma")]) == 3
     assert len([r for r in requests if r.url.host.startswith("clob")]) == 2
     clock[0] += timedelta(minutes=5)
     next_alert = await reader.market("BTC", 5)
@@ -123,7 +128,9 @@ async def test_concurrent_board_and_alert_share_exact_event(source):
     reader = poly.PolymarketReader()
     board, alert = await asyncio.gather(reader.window_board("BTC", 5), reader.market("BTC", 5))
     assert board.current_quote is alert
-    assert len(requests) == 4
+    # 4 shared reads + the board's single origin read for the strike
+    # (see test_board_and_alert_share_gamma_and_both_books).
+    assert len(requests) == 5
 
 
 @pytest.mark.asyncio

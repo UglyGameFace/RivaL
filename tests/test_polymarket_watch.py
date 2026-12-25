@@ -601,3 +601,174 @@ def test_market_timeout_is_counted_with_host_and_kind(monkeypatch, caplog):
     assert len(records) == 1
     assert records[0].problem_group == (
         "PolymarketReader gamma-api.polymarket.com ReadTimeout")
+
+
+# -- Panel accuracy fixes (2026-12-24) ----------------------------------
+# Measured live that day: Gamma's ORIGIN publishes the current
+# window's priceToBeat while the CDN-cached plain read omits it for
+# whole windows, and a seconds-old cached quote can be 20 cents off
+# the live book. window_board must read the strike from the origin
+# and must never hand the panel an unverified stale quote.
+
+
+_UP_TOKEN = "1" * 40
+_DOWN_TOKEN = "2" * 40
+
+
+def _board_event(start, slug, *, ptb):
+    return {
+        "slug": slug, "active": True, "closed": False, "archived": False,
+        "eventStartTime": start.isoformat(),
+        "endDate": (start + timedelta(minutes=5)).isoformat(),
+        **({"eventMetadata": {"priceToBeat": ptb}} if ptb is not None else {}),
+        "markets": [{
+            "slug": slug, "active": True, "closed": False,
+            "acceptingOrders": True, "enableOrderBook": True,
+            "resolutionSource": "https://data.chain.link/streams/btc-usd-twap-60s-streams",
+            "description": "Resolves on the Chainlink 60-second TWAP data stream.",
+            "outcomes": '["Up","Down"]',
+            "clobTokenIds": json.dumps([_UP_TOKEN, _DOWN_TOKEN]),
+            "conditionId": "0x" + "a" * 64,
+            "outcomePrices": json.dumps(["0.4", "0.6"]),
+        }],
+    }
+
+
+def _board_books(now, *, first_age_s, later_age_s, up=0.61, down=0.42):
+    counts = {_UP_TOKEN: 0, _DOWN_TOKEN: 0}
+
+    def book(token):
+        counts[token] += 1
+        age = first_age_s if counts[token] == 1 else later_age_s
+        return {
+            "timestamp": str(int((now - timedelta(seconds=age)).timestamp() * 1000)),
+            "asset_id": token, "market": "0x" + "a" * 64,
+            "bids": [{"price": "0.01", "size": "10"}],
+            "asks": [{"price": str(up if token == _UP_TOKEN else down),
+                      "size": "10"}],
+        }
+    return book, counts
+
+
+def _board_reader(monkeypatch, now, handler):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(polymarket_watch, "datetime", Clock)
+    monkeypatch.setattr(
+        polymarket_watch.httpx, "AsyncClient",
+        lambda **_kw: real_client(
+            transport=httpx.MockTransport(handler)),
+    )
+    return polymarket_watch.PolymarketReader()
+
+
+def test_window_board_reads_price_to_beat_from_gamma_origin(monkeypatch):
+    """The plain (CDN) event payload has no eventMetadata; the
+    cache-busted origin read carries the strike. The board must show
+    the origin's figure, and cache it for later cycles."""
+    now = datetime(2026, 12, 24, 3, 2, tzinfo=UTC)
+    start = now - timedelta(seconds=120)
+    slug = polymarket_watch.market_slug("BTC", 5, now)
+    book, _counts = _board_books(now, first_age_s=0, later_age_s=0)
+    cb_requests = []
+
+    def handler(request):
+        url = str(request.url)
+        if "gamma-api" in url:
+            event_slug = url.rsplit("/", 1)[-1].split("?")[0]
+            origin = "cb=" in url
+            if origin:
+                cb_requests.append(event_slug)
+            ptb = 49325.63 if (origin and event_slug == slug) else None
+            event_start = start if event_slug == slug else start + timedelta(minutes=5)
+            return httpx.Response(200, json=_board_event(
+                event_start, event_slug, ptb=ptb))
+        return httpx.Response(200, json=book(
+            _UP_TOKEN if _UP_TOKEN in url else _DOWN_TOKEN))
+
+    reader = _board_reader(monkeypatch, now, handler)
+    board = run(reader.window_board("BTC", 5, now=now))
+    assert board.current is not None and board.current.slug == slug
+    assert board.current.price_to_beat == 49325.63
+    assert cb_requests == [slug]
+    # Second cycle: the strike is cached, no second origin read.
+    board = run(reader.window_board("BTC", 5, now=now))
+    assert board.current.price_to_beat == 49325.63
+    assert cb_requests == [slug]
+
+
+def test_live_price_to_beat_miss_is_throttled(monkeypatch):
+    """An unpublished strike is re-polled at most every few seconds,
+    not on every board cycle."""
+    now = datetime(2026, 12, 24, 3, 2, tzinfo=UTC)
+    start = now - timedelta(seconds=120)
+    slug = polymarket_watch.market_slug("BTC", 5, now)
+    cb_requests = []
+
+    def handler(request):
+        cb_requests.append(str(request.url))
+        return httpx.Response(200, json=_board_event(start, slug, ptb=None))
+
+    reader = _board_reader(monkeypatch, now, handler)
+    assert run(reader.live_price_to_beat(slug, now=now)) is None
+    assert run(reader.live_price_to_beat(slug, now=now)) is None
+    assert len(cb_requests) == 1
+    assert run(reader.live_price_to_beat(
+        slug, now=now + timedelta(seconds=5))) is None
+    assert len(cb_requests) == 2
+
+
+def test_window_board_refreshes_a_stale_display_quote(monkeypatch):
+    """A 20 s-old quote is re-read bypassing the caches and the board
+    carries the fresh book, not the stale one."""
+    now = datetime(2026, 12, 24, 3, 2, tzinfo=UTC)
+    start = now - timedelta(seconds=120)
+    slug = polymarket_watch.market_slug("BTC", 5, now)
+    book, counts = _board_books(now, first_age_s=20, later_age_s=0)
+
+    def handler(request):
+        url = str(request.url)
+        if "gamma-api" in url:
+            event_slug = url.rsplit("/", 1)[-1].split("?")[0]
+            event_start = start if event_slug == slug else start + timedelta(minutes=5)
+            return httpx.Response(200, json=_board_event(
+                event_start, event_slug, ptb=49000.0))
+        return httpx.Response(200, json=book(
+            _UP_TOKEN if _UP_TOKEN in url else _DOWN_TOKEN))
+
+    reader = _board_reader(monkeypatch, now, handler)
+    board = run(reader.window_board("BTC", 5, now=now))
+    assert board.current_quote is not None
+    assert board.current_quote.up_ask == 0.61
+    assert board.current_quote.down_ask == 0.42
+    assert board.current_quote.quote_at == now
+    assert counts == {_UP_TOKEN: 2, _DOWN_TOKEN: 2}
+
+
+def test_window_board_drops_an_unverifiable_stale_quote(monkeypatch):
+    """A 15 s-old quote whose freshness re-read fails is not shown:
+    no prices beats wrong prices."""
+    now = datetime(2026, 12, 24, 3, 2, tzinfo=UTC)
+    start = now - timedelta(seconds=120)
+    slug = polymarket_watch.market_slug("BTC", 5, now)
+    book, counts = _board_books(now, first_age_s=15, later_age_s=15)
+
+    def handler(request):
+        url = str(request.url)
+        if "gamma-api" in url:
+            event_slug = url.rsplit("/", 1)[-1].split("?")[0]
+            event_start = start if event_slug == slug else start + timedelta(minutes=5)
+            return httpx.Response(200, json=_board_event(
+                event_start, event_slug, ptb=49000.0))
+        token = _UP_TOKEN if _UP_TOKEN in url else _DOWN_TOKEN
+        if counts[token] >= 1:
+            return httpx.Response(500, json={})
+        return httpx.Response(200, json=book(token))
+
+    reader = _board_reader(monkeypatch, now, handler)
+    board = run(reader.window_board("BTC", 5, now=now))
+    assert board.current_quote is None
+    assert board.quote_unavailable_reason == "book_stale"

@@ -12,7 +12,7 @@ import logging
 import math
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -26,6 +26,15 @@ HORIZONS = (5, 15, 60)
 GAMMA = "https://gamma-api.polymarket.com"
 CLOB = "https://clob.polymarket.com"
 MAX_BOOK_AGE = timedelta(seconds=25)
+# Display freshness for the board (panel) path, measured live
+# 2026-12-24: in a fast 5-minute market a quote only 5 s old was
+# already 20 cents off the live book, and the owner's panel showed a
+# 27 s-old quote as "now" prices. A board quote older than the
+# refresh age is re-read once bypassing every cache; a quote that is
+# still older than the drop age after that re-read (or whose re-read
+# failed) is not displayed at all -- no number beats a wrong number.
+_DISPLAY_REFRESH_AGE = timedelta(seconds=5)
+_DISPLAY_DROP_AGE = timedelta(seconds=10)
 MIN_SECONDS_LEFT = 90
 REFERENCE_SHARES = 10.0
 READ_TIMEOUT = 8.0
@@ -317,6 +326,12 @@ class PolymarketReader:
         self._quote_pending: dict[str, asyncio.Task] = {}
         self._event_cache: dict[str, tuple[datetime, dict | None]] = {}
         self._event_pending: dict[str, asyncio.Task] = {}
+        # Published price-to-beat by slug (immutable once Gamma's
+        # origin serves it) and the last origin check that found
+        # none, so an unpublished strike is re-polled at most every
+        # few seconds instead of on every board cycle.
+        self._ptb_cache: dict[str, float] = {}
+        self._ptb_miss_at: dict[str, datetime] = {}
         # Shared across overlapping research/notice scans, not per caller.
         self._bulk_limit = asyncio.Semaphore(4)
         self._reasons: dict[tuple[str, int], tuple[str, str]] = {}
@@ -426,12 +441,17 @@ class PolymarketReader:
         """Gamma's published price-to-beat for an event, or None.
 
         The value lives at event level (``eventMetadata.priceToBeat``),
-        never on the market object. Gamma publishes it only AFTER the
-        window closes -- measured live 2026-11-19 on 5m and 15m BTC
-        windows: the ``eventMetadata`` key was absent at every in-window
-        poll and first appeared ~20-140s after close (alongside a
-        ``context_requires_regen`` marker). Live reads of the current
-        window therefore never carry it; see published_price_to_beat.
+        never on the market object. Gamma's ORIGIN publishes it while
+        the window is live -- measured live 2026-12-24: a cache-busted
+        read served the current BTC 5m window's priceToBeat 92 s after
+        open. The plain read is CDN-cached for up to 300 s (a whole 5m
+        window) and its payload omits ``eventMetadata`` long after the
+        origin has it, which is why live paths reading plainly saw
+        "not published yet" for entire windows. (The 2026-11-19 note
+        that used to stand here -- publication only after close --
+        described the CDN-lagged payload, not the origin.) Origin
+        reads: see live_price_to_beat; the post-close resolver is
+        published_price_to_beat.
         """
         if not isinstance(event, dict):
             return None
@@ -533,12 +553,8 @@ class PolymarketReader:
                                       ) -> float | None:
         """The price-to-beat Gamma has published for a closed window.
 
-        Gamma publishes ``eventMetadata.priceToBeat`` only after the
-        window closes (see _event_price_to_beat), so no live read --
-        active(), market(), window_board() -- can ever carry it: those
-        paths only read the current window, whose payload has no such
-        key yet. The convergence collector resolves a just-closed
-        contract's reference through this dedicated fetch instead. The
+        The convergence collector resolves a just-closed contract's
+        reference through this dedicated fetch. The
         event identity is verified against the requested slug and the
         value is Polymarket's own published figure for that exact
         market -- never a spot price or a computed proxy. Anything
@@ -568,6 +584,59 @@ class PolymarketReader:
             return None
         return self._event_price_to_beat(event)
 
+    async def live_price_to_beat(self, slug: str, *,
+                                 now: datetime | None = None) -> float | None:
+        """The current window's price-to-beat, read from Gamma's origin.
+
+        The plain event read behind listed()/market() is CDN-cached
+        for up to 300 s and omits ``eventMetadata`` long after the
+        origin publishes it (see _event_price_to_beat), so a live
+        window's strike stayed invisible to the panel for whole
+        windows at a time. This reads the origin directly
+        (cache_bust), verifies the payload is the requested event,
+        and returns Polymarket's own published figure -- never a
+        spot price or a computed proxy. The value never changes once
+        published, so a hit is cached for the process; a miss is
+        re-checked at most every few seconds so a strike published
+        moments after the window opens is picked up on a later board
+        cycle. Anything missing or malformed stays unknown (None),
+        fail-closed.
+        """
+        instant = (now or datetime.now(UTC)).astimezone(UTC)
+        cached = self._ptb_cache.get(slug)
+        if cached is not None:
+            return cached
+        missed = self._ptb_miss_at.get(slug)
+        if missed is not None and instant - missed < timedelta(seconds=4):
+            return None
+        try:
+            event = await asyncio.wait_for(
+                self._event(slug, now=instant, refresh=False,
+                            cache_bust=True),
+                timeout=READ_TIMEOUT,
+            )
+        except (httpx.HTTPError, TimeoutError, ValueError, TypeError,
+                KeyError):
+            self._note_ptb_miss(slug, instant)
+            return None
+        if not isinstance(event, dict) or event.get("slug") != slug:
+            self._note_ptb_miss(slug, instant)
+            return None
+        ptb = self._event_price_to_beat(event)
+        if ptb is None:
+            self._note_ptb_miss(slug, instant)
+            return None
+        self._ptb_cache[slug] = ptb
+        while len(self._ptb_cache) > 512:
+            self._ptb_cache.pop(next(iter(self._ptb_cache)))
+        self._ptb_miss_at.pop(slug, None)
+        return ptb
+
+    def _note_ptb_miss(self, slug: str, instant: datetime) -> None:
+        self._ptb_miss_at[slug] = instant
+        while len(self._ptb_miss_at) > 512:
+            self._ptb_miss_at.pop(next(iter(self._ptb_miss_at)))
+
     async def window_board(
         self, asset: str, horizon: int, *, now: datetime | None = None,
         refresh: bool = False,
@@ -590,10 +659,55 @@ class PolymarketReader:
             quote = None
         elif not self._usable(quote, now=now or datetime.now(UTC), display_only=True):
             quote, reason_code = None, "book_stale"
+        else:
+            quote = await self._display_fresh_quote(
+                asset, horizon, quote, current, now=now)
+            if quote is None:
+                reason_code = "book_stale"
+        if current is not None and current.price_to_beat is None \
+                and current.opens <= stamp < current.closes:
+            # The plain event read above is CDN-cached and omits the
+            # strike for whole windows (see _event_price_to_beat);
+            # resolve it from Gamma's origin, once per window.
+            ptb = await self.live_price_to_beat(current.slug, now=now)
+            if ptb is not None:
+                current = replace(current, price_to_beat=ptb)
         return PolymarketWindowBoard(
             checked_at=stamp, current=current, next_window=upcoming,
             current_quote=quote, quote_unavailable_reason=reason_code,
         )
+
+    async def _display_fresh_quote(
+        self, asset: str, horizon: int, quote: PolymarketNotice,
+        current: PolymarketListedWindow, *, now: datetime | None,
+    ) -> PolymarketNotice | None:
+        """The quote the board may display, or None when unverifiable.
+
+        The reader's 5-second result cache can hand the board a
+        quote fetched seconds ago; in a fast market that alone put
+        displayed prices 20 cents off the live book (measured
+        2026-12-24). A quote older than _DISPLAY_REFRESH_AGE is
+        re-read once with every cache bypassed. The re-read either
+        returns a younger book, or returns the same book -- the
+        venue itself confirming nothing newer exists, which makes
+        the quote current at any age up to the reader's own bound.
+        If the re-read fails and the held quote is older than
+        _DISPLAY_DROP_AGE, the board shows no prices rather than
+        unverified ones.
+        """
+        checked = now or datetime.now(UTC)
+        if checked - quote.quote_at <= _DISPLAY_REFRESH_AGE:
+            return quote
+        fresh = await self.market(
+            asset, horizon, now=now, refresh=True, display_only=True)
+        if fresh is not None and fresh.slug == current.slug \
+                and fresh.quote_at >= quote.quote_at \
+                and self._usable(fresh, now=datetime.now(UTC),
+                                 display_only=True):
+            return fresh
+        if checked - quote.quote_at > _DISPLAY_DROP_AGE:
+            return None
+        return quote
 
     @staticmethod
     def _usable(notice: PolymarketNotice, *, now: datetime, display_only: bool) -> bool:

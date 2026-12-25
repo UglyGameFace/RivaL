@@ -99,7 +99,7 @@ EXPLAIN = {
     "discover": "Pick Crypto or Practice. Nothing here places a real trade.",
     "crypto-desk": "Pick the app you actually use. Prediction markets (Polymarket, Kalshi, DraftKings Predictions) work differently from crypto exchanges (Binance, Hyperliquid, OKX and others), so each one gets its own predictions and its own score.",
     "live": "Get one private message about a Polymarket market that updates only when something important changes. A market's price is not a guarantee of how it ends.",
-    "hunt": "Everything that updates by itself: the live Polymarket panel, a followed exchange forecast, your next-predictions record and model watch posts. Stop All turns every personal update off.",
+    "hunt": "Everything that updates by itself: the live Polymarket panel, a followed exchange forecast, your next-predictions record, model watch posts and the Polymarket call DMs. Stop All turns every personal update off.",
     "hunt-tools": "These old notifications were replaced. Use Notifications.",
     "kalshi": "Kalshi is a separate US prediction market with its own prices and rules, so RivaL scores it separately from Polymarket.",
     "sports": "Sportsbook odds show what a bet could pay, not whether it will win. PASS means RivaL has no pick it trusts. Choose your state to see the sportsbooks you can use.",
@@ -2150,6 +2150,8 @@ class GuidedHome(discord.ui.View):
             if self.research_factory is not None:
                 self._add("Track Next", "track-forward", 1, "🗒️")
                 self._add("Watch Models", "watch-models", 1, "🧪")
+            self._add("Toggle Call DMs", "hunt-poly", 1, "📲")
+            self._add("Customize Call DMs", "hunt-customize", 1, "⚙️")
             if self.call_board is not None:
                 self._add("Post Live Calls", "call-board", 2, "📣", True)
                 self.add_item(_Coin(self.coin, row=3))
@@ -2610,6 +2612,25 @@ class GuidedHome(discord.ui.View):
             prefs = await current(
                 self.auto_hunt.store.preferences if self.auto_hunt else None
             )
+            hunt_store = self.auto_hunt.store if self.auto_hunt else None
+            hunt_enabled = await current(
+                getattr(hunt_store, "enabled", None) if hunt_store else None
+            )
+            hunt_tiers = await current(
+                getattr(hunt_store, "tiers", None) if hunt_store else None
+            )
+            if hunt_enabled == "unknown" or hunt_tiers == "unknown":
+                call_dm_line = "Checking…"
+            elif (
+                hunt_enabled and isinstance(hunt_tiers, dict)
+                and hunt_tiers.get("polymarket")
+            ):
+                call_dm_line = (
+                    "ON — the engine's window calls and the price-target "
+                    "calls, filtered by your Customize picks"
+                )
+            else:
+                call_dm_line = "OFF — Toggle Call DMs turns them on"
             # Nov 11 audit: "Old alert preferences unavailable" confused new
             # users; the retired price-shift alerts are only worth a line for
             # someone who had them.
@@ -2634,8 +2655,12 @@ class GuidedHome(discord.ui.View):
                     f"📡 **Live Polymarket panel:** {status(market)}\n"
                     f"🎯 **Followed exchange forecast:** {status(exchange)}\n"
                     f"🧪 **Model watch posts:** {watch_line}\n"
+                    f"📲 **Call DMs:** {call_dm_line}\n"
                     + (f"-# {legacy}\n" if legacy else "") + "\n"
                     + "Each one updates a single message; no notification spam. "
+                    "**Toggle Call DMs** switches the Polymarket call DMs; "
+                    "**Customize Call DMs** picks the coins, windows, side "
+                    "and price cap they follow. "
                     "**Track Next** records RivaL's next calls for your "
                     "own scorecard. **Watch Models** opens the model picker: compare "
                     "them, then **Watch live**. **Stop All** cancels your personal "
@@ -3665,10 +3690,73 @@ class GuidedHome(discord.ui.View):
                 "Legacy price-shift DMs were retired because they are not "
                 "predictions. Tracking and background learning are unaffected."
             )
-        elif action in ("hunt-on", "hunt-poly", "hunt-off", "hunt-status",
-                         "hunt-research", "hunt-qualified"):
+        elif action in ("hunt-research", "hunt-qualified"):
             self.navigate("hunt")
-            self.note = "Auto-Hunt retired. Use Track Crypto or Changes instead."
+            self.note = (
+                "Those forecast alert tiers are retired. The Polymarket "
+                "call DMs carry the live calls now — Toggle Call DMs "
+                "turns them on."
+            )
+        elif action == "hunt-customize":
+            if self.auto_hunt is None:
+                await interaction.response.send_message(
+                    "Call DM settings are unavailable in this build.",
+                    ephemeral=True,
+                )
+                return
+            try:
+                prefs = await asyncio.to_thread(
+                    self.auto_hunt.store.preferences, str(self.owner_id))
+            except Exception:  # noqa: BLE001
+                _LOG.exception("Guided hunt customize read failed")
+                await interaction.response.send_message(
+                    "Call DM settings unavailable right now.", ephemeral=True,
+                )
+                return
+            from parlay_bot.discord_app.hunt_settings import (
+                HuntSettingsView,
+            )
+            settings_view = HuntSettingsView(
+                self.owner_id, self.auto_hunt, prefs)
+            await interaction.response.send_message(
+                content=settings_view.render(), view=settings_view,
+                ephemeral=True,
+            )
+            return
+        elif action in ("hunt-on", "hunt-poly", "hunt-off", "hunt-status"):
+            self.navigate("hunt")
+            if self.auto_hunt is None:
+                self.note = "Call DMs are unavailable in this build."
+            elif action == "hunt-off":
+                try:
+                    stopped = await self.auto_hunt.stop(self.owner_id)
+                    self.note = (
+                        "All Auto-Hunt alerts are off, call DMs included."
+                        if stopped else
+                        "Auto-Hunt alerts were already off."
+                    )
+                except Exception:  # noqa: BLE001
+                    _LOG.exception("Guided hunt stop failed")
+                    self.note = "Could not confirm alerts are off."
+            elif action == "hunt-status":
+                try:
+                    self.note = await self.auto_hunt.status(self.owner_id)
+                except Exception:  # noqa: BLE001
+                    _LOG.exception("Guided hunt status failed")
+                    self.note = "Alert status unavailable."
+            else:
+                try:
+                    if action == "hunt-on":
+                        ok, message = await self.auto_hunt.subscribe(
+                            interaction.user, source="polymarket")
+                        self.note = ("✅ " if ok else "⏳ ") + message
+                    else:
+                        state, message = await self.auto_hunt.toggle_tier(
+                            self.owner_id, "polymarket")
+                        self.note = ("✅ " if state else "⏸️ ") + message
+                except Exception:  # noqa: BLE001
+                    _LOG.exception("Guided hunt toggle failed")
+                    self.note = "Could not change Call DMs. No change confirmed."
         elif action in ("follow", "stop"):
             try:
                 if action == "stop":
@@ -3953,6 +4041,7 @@ _STALE_BUTTONS_C = (
 # Views A-C are full (Discord's five rows). New buttons go here.
 _STALE_BUTTONS_D = (
     "watch-models", "call-board", "full-evidence",
+    "hunt-customize",
 )
 
 

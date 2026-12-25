@@ -28,7 +28,15 @@ async def test_retired_autohunt_never_promises_subscription_or_sends_dm(tmp_path
         )
         assert not ok
         assert "retired" in message
-        assert "retired" in await bot.auto_hunt.status(911)
+        # Status wording changed by the owner-ordered call-DM surface
+        # (Dec 24, PRs #1104/#1107/#1108): with the Polymarket call-DM
+        # gates live, status() reports the call-DM state instead of
+        # the blanket retired line. The guard's protection is kept in
+        # substance: for a user who never subscribed, status must
+        # never present an active subscription or a live tier.
+        status_text = await bot.auto_hunt.status(911)
+        assert not status_text.startswith("ON")
+        assert "Polymarket on" not in status_text
         enabled = await bot.auto_hunt.toggle_tier(911, "qualified")
         assert not enabled[0]
         assert await bot.auto_hunt.cycle() == 0

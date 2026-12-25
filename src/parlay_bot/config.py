@@ -340,6 +340,18 @@ class Settings(BaseSettings):
     # no decision, and the flag is its kill switch — off, the loop
     # is never spawned and the file is never touched.
     rival_composite_twap_sampler_enabled: bool = Field(default=True)
+    # Trade-flow shadow test (pre-registered 2026-12-24,
+    # rival-trade-flow-test-preregistration-20261224): while
+    # True, a segregated tagger (polymarket_shadow_flow) tags
+    # every new composite shadow decision with the signed dollar
+    # trade flow of the 60 s before it (Polymarket data API v2
+    # tape) and the CLOB best asks for both tokens captured live
+    # seconds after the decision, into its own table only. It
+    # writes nothing any live surface reads, feeds no decision,
+    # and the flag is its kill switch — off, the tagger is never
+    # constructed, never spawned, and no tag row is written; the
+    # shadow's own recording is untouched by it.
+    rival_shadow_flow_tagger_enabled: bool = Field(default=True)
     # Fire-offset test (pre-registered 2026-12-24,
     # rival-fire-offset-test-preregistration-20261223): while True,
     # the composite shadow also records the fires of the three

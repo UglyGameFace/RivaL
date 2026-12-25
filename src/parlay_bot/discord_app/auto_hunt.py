@@ -1337,16 +1337,16 @@ def hunt_embed(
              f"of that side when the call was issued "
              f"<t:{int(candidate.issued.timestamp())}:R>."),
         ]
-        if candidate.probability is not None:
+        if (candidate.probability is not None
+                and candidate.probability < 0.995):
             lines.append(
                 f"Model read at decision time: "
                 f"**{candidate.probability:.0%}** for the called "
-                f"side (the model's own read, not calibrated odds).")
+                f"side.")
         lines.append(
             f"Market ends "
-            f"<t:{int(candidate.expires.timestamp())}:f>. Prices "
-            "move after issuance — check the live price before "
-            "acting. No bet placed — RivaL makes calls only, "
+            f"<t:{int(candidate.expires.timestamp())}:f>. "
+            "No bet placed — RivaL makes calls only, "
             "never orders.")
         embed = discord.Embed(
             title=(f"🎯 RivaL price-target call • {candidate.asset} "
@@ -1486,30 +1486,93 @@ def hunt_embed(
 
 
 
+def _target_review_embed(service: AutoHuntService,
+                         row: dict) -> discord.Embed:
+    """The genuine status card for a delivered price-target call
+    (2026-12-24): the same clean card the DM carried, plus ONE
+    status line from the grading ledger — won/lost/push once
+    graded, still open, or ended-ungraded. The call is found from
+    the delivery row itself: the row's issued_at IS the call's
+    issuance stamp (verified against the production ledgers), so
+    the lookup joins the issuance ledger on that stamp and the
+    asset. Any lookup failure degrades to a compact card built
+    from the delivery row alone — never a crash, never the old
+    boilerplate."""
+    now = datetime.now(UTC)
+    issued = _instant(str(row["issued_at"]))
+    expires = _instant(str(row["expires_at"]))
+    candidate = None
+    grade = None
+    try:
+        with service.store.store.connect() as conn:
+            call_row = conn.execute(
+                """SELECT c.call_id, c.direction, c.probability,
+                          c.market_price_at_issue, c.issued_at,
+                          c.strike, m.slug, m.asset, m.title,
+                          m.direction AS barrier_direction,
+                          m.window_end
+                   FROM rival_pmus_target_calls c
+                   JOIN rival_pmus_target_markets m
+                     ON m.market_key = c.market_key
+                   WHERE c.issued_at = ? AND m.asset = ?
+                     AND c.model = ?
+                   ORDER BY c.call_id ASC LIMIT 1""",
+                (str(row["issued_at"]), str(row["asset"]),
+                 TARGET_CALL_MODEL),
+            ).fetchone()
+            if call_row is not None:
+                candidate = _target_candidate_from_row(call_row)
+            if candidate is not None:
+                grade = conn.execute(
+                    """SELECT outcome, venue_result
+                       FROM rival_pmus_target_grades
+                       WHERE call_id = ?""",
+                    (candidate.call_id,),
+                ).fetchone()
+    except Exception:  # noqa: BLE001 - degrade to the row-only card
+        _LOG.exception("RivaL target review lookup failed")
+        candidate = None
+        grade = None
+    if candidate is None:
+        status = (
+            "Status: still open." if now < expires
+            else "Status: market ended — result not graded yet.")
+        return discord.Embed(
+            title=f"🎯 Price-target call • {row['asset']}",
+            description=(
+                f"Call issued <t:{int(issued.timestamp())}:R> "
+                f"on a Polymarket US price-target market. The "
+                f"market ends <t:{int(expires.timestamp())}:f>.\n"
+                f"{status}"
+            ),
+            color=discord.Color.blurple(),
+        )
+    embed = hunt_embed(candidate, observed_at=now)
+    if grade is not None and grade["outcome"] in (
+            "win", "loss", "push"):
+        word = {"win": "won", "loss": "lost",
+                "push": "push"}[grade["outcome"]]
+        status = (
+            f"Result: **{word}** — the market resolved "
+            f"{grade['venue_result']}.")
+    elif now < candidate.expires:
+        status = "Status: still open."
+    else:
+        status = "Status: market ended — result not graded yet."
+    embed.description = f"{embed.description}\n{status}"
+    return embed
+
+
 async def current_alert_review(service: AutoHuntService, row: dict) -> discord.Embed:
     """Re-query actual current market, never replay an old quote as fresh."""
     try:
         if str(row.get("forecast_key") or "").startswith(
                 TARGET_CALL_KEY_PREFIX):
-            # Price-target call (2026-12-24): there is no window
-            # quote to refresh — the honest review is the call's
-            # own frame. The live price lives on the venue; no
-            # stale price is dressed up as current here.
-            return discord.Embed(
-                title=f"🎯 Price-target call • {row['asset']}",
-                description=(
-                    f"Call issued "
-                    f"<t:{int(_instant(str(row['issued_at'])).timestamp())}:R> "
-                    f"on a Polymarket US price-target market. The "
-                    f"market ends "
-                    f"<t:{int(_instant(str(row['expires_at'])).timestamp())}:f> "
-                    f"and settles on its own published result. "
-                    "Check the live price on Polymarket US — prices "
-                    "move after issuance, and the DM's entry price "
-                    "is the price at issuance, not a current quote."
-                ),
-                color=discord.Color.blurple(),
-            )
+            # Price-target call: no window quote exists to
+            # refresh — the review is the call's own status card
+            # (see _target_review_embed).
+            return await asyncio.to_thread(
+                _target_review_embed, service, row)
         if row["venue"] == "live_trend":
             scanner = getattr(service.bot, "live_direction", None)
             stream = getattr(service.bot, "live_stream", None)
@@ -2161,10 +2224,21 @@ class AutoHuntService:
             started = time.monotonic()
             status = "unconfirmed"
             try:
+                # Price-target DMs carry NO buttons (2026-12-24):
+                # one call, one self-contained DM. The shared
+                # Review Signal button's generic answer read as a
+                # second, content-free alert under a target DM;
+                # reviews of target DMs already sent (which still
+                # carry the buttons) are answered by the target
+                # branch of current_alert_review with a genuine
+                # status card instead. Every other candidate type
+                # keeps its live-market review buttons unchanged.
                 message = await asyncio.wait_for(
                     channel.send(
                         embed=hunt_embed(candidate, observed_at=attempted, tier=tier),
-                        view=AutoHuntActions(timeout=900),
+                        view=(None if isinstance(
+                            candidate, TargetCallCandidate)
+                            else AutoHuntActions(timeout=900)),
                     ), timeout=8,
                 )
                 status = "sent"

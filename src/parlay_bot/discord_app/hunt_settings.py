@@ -10,7 +10,7 @@ import discord
 from parlay_bot.discord_app.auto_hunt import AutoHuntService
 
 MARKET_COINS = ("BTC", "ETH", "SOL", "XRP")
-MARKET_HORIZONS = (5, 15)
+MARKET_HORIZONS = (5, 15, 60)
 
 
 class _Choose(discord.ui.Select["HuntSettingsView"]):
@@ -114,7 +114,8 @@ class HuntSettingsView(discord.ui.View):
                 f"Time remaining: **{self.prefs['min_remaining_seconds']}s**\n"
                 f"Daily limit per alert type: **"
                 f"{self.prefs['daily_limit'] or 'Unlimited'}**\n\n"
-                "Polymarket has listed BTC/ETH/SOL 5m/15m markets; XRP requires its own live market feed. "
+                "Call DMs cover BTC/ETH/SOL/XRP on 5m/15m/60m windows, "
+                "plus the price-target calls for your chosen coins. "
                 "The max ask is a PRICE filter (not a probability "
                 "estimate); it does not establish profitable odds. "
                 "Select coins and windows independently, then press "
@@ -165,7 +166,7 @@ class HuntSettingsView(discord.ui.View):
         await interaction.response.defer()
         if action == "done":
             await interaction.edit_original_response(
-                content="Auto-Hunt preferences saved. Use /rival → My Alerts "
+                content="Auto-Hunt preferences saved. Use /rival → Tracking "
                         "to check whether each source is ON.",
                 view=None,
             )

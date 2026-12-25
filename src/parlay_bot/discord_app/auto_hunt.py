@@ -1791,6 +1791,18 @@ class AutoHuntService:
         self._poly_cycle_lock = asyncio.Lock()
         self._delivery_budget = asyncio.Semaphore(8)
 
+    @property
+    def call_dm_live(self) -> bool:
+        """The owner-ordered call DMs (composed window calls and/or
+        PMUS price-target calls) are wired live under their own
+        gates. The Polymarket opt-in below serves THOSE DMs, so it
+        must not stay locked behind the retired forecast-alert gate:
+        while either call-DM path is live, subscribing to the
+        Polymarket tier is a live action, not a retired one. The
+        forecast/research surfaces stay retired under
+        ``alerts_enabled`` exactly as before."""
+        return bool(self.composed_dm_enabled or self.target_dm_enabled)
+
     async def open_contract_review(self, interaction, row: dict, message_id: str) -> bool:
         # Price-target DMs (2026-12-24) have no window contract to
         # open: the guided home is a minute-window panel and a
@@ -1898,7 +1910,9 @@ class AutoHuntService:
     async def subscribe(
         self, user: discord.abc.User, *, source: str = "forecasts",
     ) -> tuple[bool, str]:
-        if not self.alerts_enabled:
+        if not self.alerts_enabled and not (
+            source == "polymarket" and self.call_dm_live
+        ):
             return False, (
                 "Old Auto-Hunt notifications are retired. Use /rival → "
                 "Notifications to track one live card or forecast instead."
@@ -1925,6 +1939,10 @@ class AutoHuntService:
                 await asyncio.to_thread(self.store.choose_source, str(user.id), source)
                 await asyncio.to_thread(self.store.set_tier, str(user.id), flag, True)
                 return True, (
+                    "Now following Polymarket call DMs — the engine's "
+                    "window calls and the price-target calls, filtered "
+                    "by your Customize picks."
+                    if source == "polymarket" and self.call_dm_live else
                     "Now following Polymarket crypto markets with actual Up/Down "
                     "quotes, not invented model predictions."
                     if source == "polymarket" else
@@ -1941,7 +1959,16 @@ class AutoHuntService:
     async def update_preference(
         self, user_id: int, field: str, value: object,
     ) -> dict:
-        if not self.alerts_enabled and value == 1:
+        if (
+            not self.alerts_enabled
+            and field in ("direction_changes", "live_shifts")
+            and value == 1
+        ):
+            # Only the retired research toggles stay locked behind
+            # the retired-alert gate. The market preferences (coins,
+            # windows, side, price cap, min time, daily limit) are
+            # the live call-DM filters and must stay writable while
+            # the call-DM path is the live one.
             raise ValueError("Old Auto-Hunt alerts are retired. Use Notifications.")
         async with self._user_lock(str(user_id)):
             if field in ("direction_changes", "live_shifts") and value == 1:
@@ -1979,7 +2006,9 @@ class AutoHuntService:
     async def toggle_tier(self, user_id: int, tier: str) -> tuple[bool, str]:
         """Flip one independent tier. Turning a tier ON subscribes the user
         if needed; turning one OFF never touches the other tiers."""
-        if not self.alerts_enabled:
+        if not self.alerts_enabled and not (
+            tier == "polymarket" and self.call_dm_live
+        ):
             return False, "Old Auto-Hunt tiers are retired. Use Notifications."
         if tier not in TIERS:
             return False, "Unsupported alert tier."
@@ -2002,7 +2031,7 @@ class AutoHuntService:
             )
 
     async def status(self, user_id: int) -> str:
-        if not self.alerts_enabled:
+        if not self.alerts_enabled and not self.call_dm_live:
             return "OFF • Auto-Hunt delivery retired. Use Notifications for live tracking."
         try:
             active = await asyncio.to_thread(self.store.enabled, str(user_id))

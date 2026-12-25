@@ -682,3 +682,100 @@ async def test_quote_menu_handles_both_quote_sources_unavailable(tmp_path):
         home.quotes.get_reference.assert_awaited_once_with("BTC")
     finally:
         await bot.close()
+
+
+def _call_dm_service(**overrides):
+    service = SimpleNamespace(
+        bot=SimpleNamespace(live_stream=None),
+        store=SimpleNamespace(
+            enabled=lambda _id: True,
+            tiers=lambda _id: {
+                "research": False, "qualified": False, "polymarket": True},
+            preferences=lambda _id: {
+                "assets": ("BTC", "ETH", "SOL"), "horizons": (5, 15),
+                "side": "both", "max_ask_pct": 100,
+                "min_remaining_seconds": 90, "direction_changes": False,
+                "live_shifts": False, "daily_limit": 12,
+            },
+        ),
+        toggle_tier=AsyncMock(return_value=(True, "Polymarket alerts ON.")),
+        subscribe=AsyncMock(return_value=(True, "Now following.")),
+        stop=AsyncMock(return_value=True),
+        status=AsyncMock(return_value="ON • Polymarket on"),
+    )
+    for key, value in overrides.items():
+        setattr(service, key, value)
+    return service
+
+
+@pytest.mark.asyncio
+async def test_tracking_page_shows_call_dm_state_and_buttons(tmp_path):
+    bot = _client(tmp_path)
+    home = _home(bot)
+    home.auto_hunt = _call_dm_service()
+    try:
+        interaction = _interaction()
+        await home.act(interaction, "hunt")
+        kwargs = interaction.edit_original_response.await_args.kwargs
+        assert "Call DMs:** ON" in kwargs["embed"].description
+        labels = _labels(kwargs["view"])
+        assert "Toggle Call DMs" in labels
+        assert "Customize Call DMs" in labels
+    finally:
+        home.stop()
+        await bot.zip_resolver.aclose()
+        await bot.public_quotes.aclose()
+        bot.store.close()
+
+
+@pytest.mark.asyncio
+async def test_call_dm_buttons_drive_the_service(tmp_path):
+    bot = _client(tmp_path)
+    home = _home(bot)
+    service = _call_dm_service()
+    home.auto_hunt = service
+    try:
+        interaction = _interaction()
+        await home.act(interaction, "hunt-poly")
+        service.toggle_tier.assert_awaited_once_with(1234567, "polymarket")
+        assert "Polymarket alerts ON" in home.note
+        await home.act(interaction, "hunt-on")
+        service.subscribe.assert_awaited_once()
+        assert "Now following" in home.note
+        await home.act(interaction, "hunt-status")
+        assert home.note == "ON • Polymarket on"
+        await home.act(interaction, "hunt-off")
+        service.stop.assert_awaited_once_with(1234567)
+        assert "off" in home.note
+        # The retired forecast tiers stay retired and never reach a toggle.
+        service.toggle_tier.reset_mock()
+        await home.act(interaction, "hunt-research")
+        assert "retired" in home.note
+        service.toggle_tier.assert_not_awaited()
+    finally:
+        home.stop()
+        await bot.zip_resolver.aclose()
+        await bot.public_quotes.aclose()
+        bot.store.close()
+
+
+@pytest.mark.asyncio
+async def test_customize_call_dms_opens_the_settings_view(tmp_path):
+    from parlay_bot.discord_app.hunt_settings import HuntSettingsView
+
+    bot = _client(tmp_path)
+    home = _home(bot)
+    home.auto_hunt = _call_dm_service()
+    try:
+        interaction = _interaction()
+        await home.act(interaction, "hunt-customize")
+        interaction.response.send_message.assert_awaited_once()
+        kwargs = interaction.response.send_message.await_args.kwargs
+        assert isinstance(kwargs["view"], HuntSettingsView)
+        assert "Customize Auto-Hunt" in kwargs["content"]
+        assert kwargs["ephemeral"] is True
+    finally:
+        home.stop()
+        await bot.zip_resolver.aclose()
+        await bot.public_quotes.aclose()
+        bot.store.close()

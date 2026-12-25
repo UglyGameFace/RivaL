@@ -37,6 +37,7 @@ from parlay_bot.perpetuals.polymarket_composed import (
     BIGGAP_FALLBACK_MARKER,
     BIGGAP_FALLBACK_SHADOW_DEFER_SECONDS,
     COMPOSITE_PRIMARY_MARKER,
+    COMPOSITE_PRIMARY_REFUSED_NEARTIE_MARKER,
     PolymarketComposedEngine,
     presents,
 )
@@ -102,12 +103,13 @@ def _store(tmp_path):
 
 
 def _engine(store, *, fallback=True, cap=True, primary=True,
-            shadow_expected=False):
+            shadow_expected=False, min_gap_bp=0.0):
     engine = PolymarketComposedEngine(
         store, entry_price_cap_enabled=cap,
         biggap_fallback_enabled=fallback,
         biggap_fallback_shadow_expected=shadow_expected,
-        composite_primary_enabled=primary)
+        composite_primary_enabled=primary,
+        composite_primary_min_gap_bp=min_gap_bp)
     engine.initialize()
     return engine
 
@@ -567,3 +569,95 @@ def test_sweep_composite_primary_releases_after_defer_window(tmp_path):
     counts = engine.compose_pending()
     assert counts["unavailable"] == 1
     assert _decision_row(store)["state_detail"] == STREAM_DOWN
+
+
+# ---- (x) the near-tie refusal (owner-ordered 2026-12-24) ------------
+# While the refusal line is armed (min_gap_bp=3.0), a
+# composite-primary candidate under the line is NOT promoted: the
+# composed row stands on the primary read as unavailable, headed
+# by the refusal marker, with the refused gap in its evidence. At
+# or above the line the promotion is unchanged; with the line at
+# 0 the any-gap behaviour is unchanged; and the line never leaks
+# into the big-gap fallback's own consult.
+
+NEARTIE_GAP_PCT = 0.029  # 2.9 bp — under the 3.0 bp refusal line
+
+
+def test_neartie_refusal_blocks_small_gap_promotion(tmp_path):
+    store, challenger, _t, _s = _store(tmp_path)
+    _call(challenger)
+    _read_row(store)
+    _shadow_row(store, distance_pct=NEARTIE_GAP_PCT)
+    engine = _engine(store, min_gap_bp=3.0)
+    assert engine.compose_for_slug(SLUG) == "unavailable"
+    row = _decision_row(store)
+    assert row["decision"] == "unavailable"
+    assert row["state_detail"] == (
+        f"{COMPOSITE_PRIMARY_REFUSED_NEARTIE_MARKER}:{STREAM_DOWN}")
+    assert not row["state_detail"].startswith(
+        f"{COMPOSITE_PRIMARY_MARKER}:")
+    # The row stands on the primary read, not the shadow's.
+    assert row["learner_state"] == "missing_features"
+    evidence = json.loads(row["evidence_json"])
+    assert evidence["decision"] == "unavailable"
+    assert "fallback" not in evidence
+    refusal = evidence["composite_primary_refusal"]
+    assert refusal["marker"] == COMPOSITE_PRIMARY_REFUSED_NEARTIE_MARKER
+    assert refusal["min_gap_bp"] == pytest.approx(3.0)
+    assert refusal["gap_bp"] == pytest.approx(NEARTIE_GAP_PCT * 100.0)
+    assert refusal["shadow_model"] == SHADOW_MODEL
+    # Not a call: the Desk read does not present it.
+    window = engine.decision_for_window(
+        asset="BTC", horizon=5, window_start=WS)
+    assert window["decision"] == "unavailable"
+    assert not presents(window["decision"])
+    # The shadow row itself is untouched — it keeps grading the
+    # would-be call.
+    shadow_rows = _shadow_rows(store)
+    assert len(shadow_rows) == 1
+    assert shadow_rows[0]["decision"] == "agree"
+
+
+def test_neartie_refusal_keeps_gap_at_the_line(tmp_path):
+    store, challenger, _t, _s = _store(tmp_path)
+    _call(challenger)
+    _read_row(store)
+    _shadow_row(store, distance_pct=SMALL_GAP_PCT)  # exactly 3.0 bp
+    engine = _engine(store, min_gap_bp=3.0)
+    assert engine.compose_for_slug(SLUG) == "agree"
+    row = _decision_row(store)
+    assert row["decision"] == "agree"
+    assert row["state_detail"] == (
+        f"{COMPOSITE_PRIMARY_MARKER}:{STREAM_DOWN}")
+    evidence = json.loads(row["evidence_json"])
+    assert "composite_primary_refusal" not in evidence
+    assert evidence["fallback"]["gap_bp"] == pytest.approx(3.0)
+
+
+def test_neartie_refusal_off_promotes_any_gap(tmp_path):
+    store, challenger, _t, _s = _store(tmp_path)
+    _call(challenger)
+    _read_row(store)
+    _shadow_row(store, distance_pct=NEARTIE_GAP_PCT)
+    engine = _engine(store, min_gap_bp=0.0)
+    assert engine.compose_for_slug(SLUG) == "agree"
+    row = _decision_row(store)
+    assert row["state_detail"] == (
+        f"{COMPOSITE_PRIMARY_MARKER}:{STREAM_DOWN}")
+
+
+def test_neartie_line_never_leaks_into_biggap_fallback(tmp_path):
+    store, challenger, _t, _s = _store(tmp_path)
+    _call(challenger)
+    _read_row(store)
+    _shadow_row(store, distance_pct=NEARTIE_GAP_PCT)
+    # Composite-primary OFF, big-gap fallback ON, refusal line set:
+    # the fallback consults on its own 25 bp line and the row is a
+    # plain unavailable — no refusal marker anywhere.
+    engine = _engine(store, primary=False, fallback=True,
+                     min_gap_bp=3.0)
+    assert engine.compose_for_slug(SLUG) == "unavailable"
+    row = _decision_row(store)
+    assert row["state_detail"] == STREAM_DOWN
+    evidence = json.loads(row["evidence_json"])
+    assert "composite_primary_refusal" not in evidence

@@ -3596,6 +3596,9 @@ class RivalDiscordClient(discord.Client):
         from parlay_bot.perpetuals import (
             polymarket_learner_race as _learner_race,
         )
+        from parlay_bot.perpetuals import (
+            polymarket_shadow_flow as _shadow_flow,
+        )
         from parlay_bot.perpetuals import polymarket_tournament as _tournament
         from parlay_bot.perpetuals import (
             polymarket_tournament_slots as _tournament_slots,
@@ -3633,6 +3636,16 @@ class RivalDiscordClient(discord.Client):
         if bool(self.settings.rival_composite_twap_sampler_enabled):
             twap_sampler = _twap_sampler.CompositeTwapSampler(
                 self.spot_reference)
+        # Trade-flow shadow test (pre-registered 2026-12-24):
+        # a segregated tagger over the composite shadow's own
+        # rows — signed trade flow before each decision plus the
+        # live ask at the decision moment, into its own table
+        # only. Measurement only; the Settings flag is its kill
+        # switch (off: never constructed, never spawned, no tag
+        # row written; the shadow's recording is untouched).
+        flow_tagger = None
+        if bool(self.settings.rival_shadow_flow_tagger_enabled):
+            flow_tagger = _shadow_flow.ShadowFlowTagger(self.store)
         # Composite wide-blend sampler (2026-12-24): standing 2 s
         # sampling of the venues the production composite does not
         # use (Kraken, OKX, Binance US, Bitfinex books) into its
@@ -3733,6 +3746,29 @@ class RivalDiscordClient(discord.Client):
                 "surface reads it",
                 _twap_sampler.MODEL, _twap_sampler.GRID_S,
                 ",".join(_twap_sampler.ASSETS))
+        self._shadow_flow_tagger = flow_tagger
+        if flow_tagger is not None:
+            # The tagger initializes under its OWN guard, exactly
+            # like the sampler: a tag-store fault must never block
+            # or delay the trigger chain's startup — on failure
+            # the tagger is simply absent and the chain runs
+            # exactly as before.
+            try:
+                await asyncio.to_thread(flow_tagger.initialize)
+            except Exception:  # noqa: BLE001 - measurement only
+                _LOG.exception(
+                    "RivaL shadow flow tagger initialization "
+                    "failed; tagger absent, chain unaffected")
+                flow_tagger = None
+                self._shadow_flow_tagger = None
+        if flow_tagger is not None:
+            self._spawn_worker(
+                self._shadow_flow_tagger_loop(flow_tagger),
+                name="shadow-flow-tagger")
+            _LOG.info(
+                "RivaL shadow flow tagger live model=%s — own "
+                "table only, no live surface reads it",
+                _shadow_flow.MODEL)
         self._composite_twap_wide_sampler = wide_sampler
         if wide_sampler is not None:
             # The wide sampler initializes under its OWN guard,
@@ -3895,6 +3931,16 @@ class RivalDiscordClient(discord.Client):
         except Exception:  # noqa: BLE001 - measurement never fatal
             _LOG.exception("RivaL composite TWAP sampler loop failed")
 
+    async def _shadow_flow_tagger_loop(self, tagger) -> None:
+        """Run the trade-flow shadow tagger for the life of the
+        process. Measurement only: the tagger writes solely to
+        its own table and is fully guarded internally; this
+        wrapper is the second wall, in the sampler loop's shape.
+        A tagger fault must never reach the bot."""
+        try:
+            await tagger.run_forever(should_stop=self.is_closed)
+        except Exception:  # noqa: BLE001 - measurement never fatal
+            _LOG.exception("RivaL shadow flow tagger loop failed")
     async def _composite_twap_wide_sampler_loop(self, sampler) -> None:
         """Run the composite wide-blend sampler for the life of
         the process. Measurement only: the sampler writes solely

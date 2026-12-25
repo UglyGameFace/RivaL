@@ -112,6 +112,25 @@ cap's own enforcement (its ``decide`` runs under the same cap
 flag), so an over-cap agreement can never reach this consult as
 an ``agree``.
 
+The near-tie refusal (owner-ordered 2026-12-24, the same day):
+while ``RIVAL_COMPOSED_COMPOSITE_PRIMARY_MIN_GAP_BP`` is above
+zero, a composite-primary promotion whose fired gap is under
+that line is refused — the composed row is written as the
+primary read's own ``unavailable``, carrying
+``composite_primary_refused_neartie`` at the head of its
+state_detail and the refused agreement's gap and provenance in
+its evidence, so every refusal stays countable and the shadow
+keeps grading the would-be call. The measured basis: the
+free-price record's sub-3 bp calls lost money on every read
+(15-for-30 at -7.50c/call first, 48 calls at -2.97c/call
+pooled, -2.25c/call on the 2026-12-24 rough day) while calls at
+or above 3 bp earned (+7.79c/call pooled). The refusal applies
+only to composite-primary promotions: the big-gap fallback
+keeps its own 25 bp line, and the primary path — whose own
+small-gap calls were its biggest profit band on volume — is
+untouched. At zero the mode is exactly the any-gap behaviour
+above.
+
 This module writes its own table, graded on
 ``rival_polymarket_ai_outcomes`` exactly like the trigger challenger
 (market price at issuance is the baseline; RivaL's scheduled fee).
@@ -292,6 +311,16 @@ BIGGAP_FALLBACK_PRIMARY_DETAIL = "no_oracle_reference:stream_not_ready"
 # shadow agreement carries the call.
 COMPOSITE_PRIMARY_MARKER = "composite_primary"
 
+# The near-tie refusal (owner-ordered 2026-12-24): the marker at
+# the head of a refused promotion's state_detail, followed by the
+# primary read's own detail — the same separable-forever contract
+# as the other markers, on its own prefix, so refused promotions
+# count on the prefix alone and never mix with calls actually
+# made (composite_primary), fallback calls
+# (composite_fallback_biggap), or plain unavailables.
+COMPOSITE_PRIMARY_REFUSED_NEARTIE_MARKER = (
+    "composite_primary_refused_neartie")
+
 # How long the replay sweep (``compose_pending``) defers a
 # stream-refusal read whose composite-shadow row has not landed
 # yet. In that one state the bot's live path records the shadow
@@ -386,7 +415,8 @@ class PolymarketComposedEngine:
     def __init__(self, store, *, entry_price_cap_enabled: bool = False,
                  biggap_fallback_enabled: bool = False,
                  biggap_fallback_shadow_expected: bool = False,
-                 composite_primary_enabled: bool = False):
+                 composite_primary_enabled: bool = False,
+                 composite_primary_min_gap_bp: float = 0.0):
         self.store = store
         # The entry-price cap's live state for this instance, wired
         # from Settings by the bot; False (the default) composes
@@ -404,6 +434,20 @@ class PolymarketComposedEngine:
         # call, under the composite_primary marker.
         self._composite_primary_enabled = bool(
             composite_primary_enabled)
+        # The near-tie refusal line for composite-primary
+        # promotions, wired from Settings by the bot; 0.0 (the
+        # default) is the refusal off — any-gap composite-primary
+        # behaviour exactly, as the mode shipped. A non-finite or
+        # negative value is stored as 0.0: a bad setting can only
+        # ever disable the refusal, never widen it into refusing
+        # calls the owner did not name.
+        try:
+            _min_gap = float(composite_primary_min_gap_bp)
+        except (TypeError, ValueError):
+            _min_gap = 0.0
+        self._composite_primary_min_gap_bp = (
+            _min_gap if math.isfinite(_min_gap) and _min_gap > 0.0
+            else 0.0)
         # Whether the composite shadow is recording for this
         # instance (wired from the shadow's own Settings flag by the
         # bot). The replay sweep defers a young stream-refusal read
@@ -611,6 +655,7 @@ class PolymarketComposedEngine:
         # off — composes exactly as it did before the fallback
         # existed.
         fallback = None
+        refusal = None
         if (decision == "unavailable"
                 and read["state_detail"]
                 == BIGGAP_FALLBACK_PRIMARY_DETAIL):
@@ -618,6 +663,19 @@ class PolymarketComposedEngine:
                 fallback = self._biggap_fallback_read(
                     read, call, min_gap_bp=None,
                     marker=COMPOSITE_PRIMARY_MARKER)
+                # The near-tie refusal (owner-ordered 2026-12-24):
+                # a composite-primary candidate whose fired gap is
+                # under the refusal line is not promoted. The
+                # candidate's full provenance moves to the refusal
+                # record instead, and the row below is written as
+                # the primary read's own unavailable under the
+                # refusal marker — never as a call.
+                if (fallback is not None
+                        and self._composite_primary_min_gap_bp > 0.0
+                        and fallback["gap_bp"]
+                        < self._composite_primary_min_gap_bp):
+                    refusal = fallback
+                    fallback = None
             elif self._biggap_fallback_enabled:
                 fallback = self._biggap_fallback_read(read, call)
         eff_learner_state = read["learner_state"]
@@ -639,6 +697,15 @@ class PolymarketComposedEngine:
             eff_weights_sha256 = fallback["weights_sha256"]
             eff_weights_updates = fallback["weights_updates"]
             eff_strike_source = fallback["strike_source"]
+        elif refusal is not None:
+            # Refused promotion: the row stands on the primary
+            # read exactly as composed — decision unavailable, the
+            # primary's own learner fields — with only the
+            # state_detail headed by the refusal marker, so the
+            # refusal is visible wherever the row is read.
+            eff_state_detail = (
+                f"{COMPOSITE_PRIMARY_REFUSED_NEARTIE_MARKER}:"
+                f"{read['state_detail']}")
         stamp = datetime.now(UTC)
         evidence_fields = {
             "model": MODEL, "trigger_model": read["trigger_model"],
@@ -685,6 +752,26 @@ class PolymarketComposedEngine:
                 "composite_price": fallback["composite_price"],
                 "composite_volatility_pct":
                     fallback["composite_volatility_pct"],
+            }
+        if refusal is not None:
+            evidence_fields["primary_learner_state"] = \
+                read["learner_state"]
+            evidence_fields["primary_state_detail"] = \
+                read["state_detail"]
+            evidence_fields["composite_primary_refusal"] = {
+                "marker":
+                    COMPOSITE_PRIMARY_REFUSED_NEARTIE_MARKER,
+                "min_gap_bp": self._composite_primary_min_gap_bp,
+                "gap_bp": refusal["gap_bp"],
+                "distance_pct": refusal["distance_pct"],
+                "shadow_model": refusal["shadow_model"],
+                "shadow_method": refusal["shadow_method"],
+                "shadow_provenance": refusal["shadow_provenance"],
+                "shadow_evidence_sha256":
+                    refusal["shadow_evidence_sha256"],
+                "composite_price": refusal["composite_price"],
+                "composite_volatility_pct":
+                    refusal["composite_volatility_pct"],
             }
         evidence = canonical(evidence_fields)
         digest = hashlib.sha256(evidence.encode()).hexdigest()

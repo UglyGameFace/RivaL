@@ -326,6 +326,25 @@ class Settings(BaseSettings):
     # same cap flag and records an over-cap agreement as capped,
     # never agree, so it can never carry a call in this mode.
     rival_composed_composite_primary_enabled: bool = Field(default=True)
+    # Near-tie refusal (2026-12-24, owner-ordered): the minimum
+    # fired gap, in basis points, a composite-primary promotion
+    # must clear. A composite-shadow agreement whose |gap| is
+    # under this line is NOT written as a live call: the composed
+    # row stays unavailable, carrying the
+    # composite_primary_refused_neartie marker at the head of its
+    # state_detail and the refused gap in its evidence, so the
+    # refusal set stays countable and separable forever while the
+    # shadow keeps grading the would-be call. Measured basis: the
+    # free-price record's sub-3 bp calls went 15-for-30 at
+    # -7.50c/call in the first read and 48 calls at -2.97c/call
+    # pooled, against +7.79c/call at or above 3 bp; the refusal
+    # applies ONLY to composite-primary promotions — the official
+    # path's own small-gap calls were its biggest profit band on
+    # volume and are untouched, and the big-gap fallback (25 bp
+    # line) is untouched. 0 (or negative, or non-finite) disables
+    # the refusal: any-gap composite-primary behaviour exactly.
+    rival_composed_composite_primary_min_gap_bp: float = Field(
+        default=3.0)
     # Composite-TWAP sampler (2026-12-24): while enabled, a standing
     # loop samples the production SpotReference composite through
     # its own access path (snapshots + combine, uncached) every

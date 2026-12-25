@@ -3623,7 +3623,10 @@ class RivalDiscordClient(discord.Client):
                 self.settings.rival_composed_shadow_enabled),
             composite_primary_enabled=bool(
                 self.settings
-                .rival_composed_composite_primary_enabled))
+                .rival_composed_composite_primary_enabled),
+            composite_primary_min_gap_bp=float(
+                self.settings
+                .rival_composed_composite_primary_min_gap_bp))
         composite_shadow = _composite_shadow.CompositeShadowRecorder(
             self.store)
         # Composite-TWAP sampler (2026-12-24): standing 2 s sampling
@@ -3708,13 +3711,16 @@ class RivalDiscordClient(discord.Client):
         _LOG.info(
             "RivaL composed engine (shadow) enabled=%s callmaker=%s "
             "entry_price_cap=%s biggap_fallback=%s "
-            "composite_primary=%s model=%s proposer=%s",
+            "composite_primary=%s composite_primary_min_gap_bp=%s "
+            "model=%s proposer=%s",
             self._composed_enabled,
             bool(self.settings.rival_composed_engine_callmaker),
             bool(self.settings.rival_composed_entry_price_cap_enabled),
             bool(self.settings.rival_composed_biggap_fallback_enabled),
             bool(self.settings
                  .rival_composed_composite_primary_enabled),
+            float(self.settings
+                  .rival_composed_composite_primary_min_gap_bp),
             _composed.MODEL, _composed.PROPOSER_MODEL)
         _LOG.info(
             "RivaL composite shadow (backup reference) enabled=%s "

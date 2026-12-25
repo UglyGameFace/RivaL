@@ -81,25 +81,30 @@ FLOW_WINDOW_SECONDS = 60
 POLL_SECONDS = 10.0
 POLL_BATCH = 40
 MAX_TAG_ATTEMPTS = 3
-# Tape settle rule (live-proof fix, 2026-12-24): a tape pull can
-# only contain trades the data API had indexed when the pull
-# completed, and the lanes of one window decide up to ~3 minutes
-# apart — a pull cached from an early lane therefore cannot
-# speak for a later lane's window, and even a lane's own first
-# pull races the API's indexing of the window's final seconds.
-# The first live hour proved it: 41 of the first 44 tags read
-# no_trades while the tape, read later, held in-window trades
-# (e.g. 7 for sol-updown-15m-1798173900's base-lane window).
-# So a pull may only settle a row's flow when it completed at
-# least TAPE_SETTLE_SECONDS after the row's window closed; a
-# no_trades read from a younger pull is retried (bounded by
-# MAX_FLOW_SETTLE_ATTEMPTS) instead of written. The flow
-# definition itself is unchanged — this only makes the tape
-# read actually cover the window the definition names. Asks
-# are still captured on the first attempt and carried across
-# retries, so ask lag keeps measuring the decision moment.
-TAPE_SETTLE_SECONDS = 60.0
-MAX_FLOW_SETTLE_ATTEMPTS = 8
+# Tape settle rule (live-proof fixes, 2026-12-24): a tape pull
+# can only contain trades the data API had indexed when the
+# pull ran, and that indexing lags the market by MINUTES, not
+# seconds. Measured live, twice: the first hour read 41 of 44
+# tags no_trades while the tape, read later, held in-window
+# trades (7 for sol-updown-15m-1798173900's base window); after
+# a 60 s settle bound, settled pulls still missed windows the
+# tape later showed 47–578 trades for, and a watched XRP window
+# was empty at +130 s but complete and stable at +290 s. So a
+# pull settles a row's flow only when it STARTED at least
+# TAPE_SETTLE_SECONDS after the row's window closed; a younger
+# read — ok or no_trades, both are partial before indexing
+# catches up — retries on later cycles until the write
+# deadline, when the freshest pull is written as-is. The flow
+# definition itself is unchanged (the recheck that motivated
+# this test read the same tape retrospectively); this only
+# makes the live read cover the window the definition names.
+# Asks are captured on the first attempt and carried across
+# retries, so ask lag keeps measuring the decision moment, and
+# row selection never lets a retrying row block the rows
+# behind it (see poll_once).
+TAPE_SETTLE_SECONDS = 360.0
+TAPE_WRITE_DEADLINE_SECONDS = 900.0
+TAPE_PULL_THROTTLE_SECONDS = 30.0
 ASK_LAG_HEADLINE_SECONDS = 60.0
 HTTP_TIMEOUT_S = 8.0
 
@@ -279,11 +284,12 @@ class ShadowFlowTagger:
     """
 
     def __init__(self, store, *, gamma_market_fn=None,
-                 tape_trades_fn=None, best_ask_fn=None):
+                 tape_trades_fn=None, best_ask_fn=None, now_fn=None):
         self.store = store
         self._gamma_market = gamma_market_fn or gamma_market
         self._tape_trades = tape_trades_fn or tape_trades
         self._best_ask = best_ask_fn or best_ask
+        self._now = now_fn or (lambda: datetime.now(UTC))
         self._lock = threading.RLock()
         self._initialized = False
         self._watermark: int | None = None
@@ -365,30 +371,39 @@ class ShadowFlowTagger:
             self._market_cache[condition_id] = market
         return market
 
-    def _tape_for(self, condition_id: str, lo: float, hi: float):
+    def _tape_for(self, condition_id: str, lo: float, hi: float,
+                  *, force: bool = False):
         """The condition's tape covering [``lo``, ``hi``), plus
-        the epoch the serving pull completed. A cached pull
-        serves only when it reaches back to ``lo`` AND completed
-        at least TAPE_SETTLE_SECONDS after ``hi`` (the settle
-        rule at the constants — a younger pull cannot contain
-        the window's full tape, so it is re-pulled, never
-        inherited). Returns (None, None) when the tape is
-        unavailable."""
+        the epoch the serving pull STARTED (a pull's newest page
+        is read first, so its content is as of its start). A
+        cached pull serves as settled only when it reaches back
+        to ``lo`` AND started at least TAPE_SETTLE_SECONDS
+        after ``hi``; a younger cached pull is returned as-is
+        when it is fresher than the pull throttle (the caller
+        retries the row on a later cycle rather than hammering
+        the tape), and anything else is re-pulled. ``force``
+        (the write deadline) always pulls fresh. Returns
+        (None, None) when the tape is unavailable."""
+        now = self._now().timestamp()
         cached = self._tape_cache.get(condition_id)
-        if cached is not None \
-                and cached["covered_lo"] <= lo \
-                and cached["fetched_at"] >= hi + TAPE_SETTLE_SECONDS:
-            return cached["rows"], cached["fetched_at"]
+        if cached is not None and not force:
+            if cached["covered_lo"] <= lo \
+                    and cached["fetched_at"] >= hi \
+                    + TAPE_SETTLE_SECONDS:
+                return cached["rows"], cached["fetched_at"]
+            if now - cached["fetched_at"] \
+                    < TAPE_PULL_THROTTLE_SECONDS:
+                return cached["rows"], cached["fetched_at"]
+        started_at = now
         try:
             rows = self._tape_trades(condition_id, lo)
         except Exception:  # noqa: BLE001 - unavailable is a state
             return None, None
         if rows is None:
             return None, None
-        fetched_at = datetime.now(UTC).timestamp()
         self._tape_cache[condition_id] = {
-            "covered_lo": lo, "rows": rows, "fetched_at": fetched_at}
-        return rows, fetched_at
+            "covered_lo": lo, "rows": rows, "fetched_at": started_at}
+        return rows, started_at
 
     def _evict_caches(self, decided_epoch: float):
         """Bound the caches: a condition whose window's trades
@@ -404,10 +419,12 @@ class ShadowFlowTagger:
     def _tag_row(self, row) -> str:
         """Tag one shadow row. Returns ``written`` when the tag
         row landed (whatever state it carries), or ``retry``
-        when a transient failure should be retried on a later
-        cycle (bounded by MAX_TAG_ATTEMPTS in ``poll_once``,
-        after which the failure state is written instead —
-        a row is never skipped silently)."""
+        when the row should be re-attempted on a later cycle:
+        a transient failure (bounded by MAX_TAG_ATTEMPTS, after
+        which the failure state is written instead) or a flow
+        read still inside its settle window (bounded by
+        TAPE_WRITE_DEADLINE_SECONDS). A row is never skipped
+        silently — every path ends in a written state."""
         decided_at = str(row["decided_at"])
         decided_epoch = datetime.fromisoformat(
             decided_at).timestamp()
@@ -422,8 +439,10 @@ class ShadowFlowTagger:
         if market is not None:
             hi = math.floor(decided_epoch)
             lo = hi - FLOW_WINDOW_SECONDS
+            force = self._now().timestamp() >= hi \
+                + TAPE_WRITE_DEADLINE_SECONDS
             tape, tape_fetched_at = self._tape_for(
-                str(row["condition_id"]), lo, hi)
+                str(row["condition_id"]), lo, hi, force=force)
             if tape is None:
                 flow = {"state": "tape_unavailable", "side": None,
                         "strength": None, "net_usd": 0.0,
@@ -447,7 +466,7 @@ class ShadowFlowTagger:
                 down_idx = next(
                     (i for i, o in enumerate(outcomes)
                      if str(o).strip().lower() == "down"), None)
-                captured_at = datetime.now(UTC)
+                captured_at = self._now()
                 if up_idx is not None:
                     ask_up = self._best_ask(tokens[up_idx])
                 if down_idx is not None:
@@ -460,19 +479,20 @@ class ShadowFlowTagger:
             self._attempts[int(row["id"])] = attempts
             if attempts < MAX_TAG_ATTEMPTS:
                 return "retry"
-        elif flow["state"] == "no_trades" \
-                and tape_fetched_at is not None \
+        elif tape_fetched_at is not None \
                 and tape_fetched_at < math.floor(decided_epoch) \
-                + TAPE_SETTLE_SECONDS:
-            # Settle rule: this no_trades read came from a pull
-            # too young to contain the window's full tape — retry
-            # on later cycles until the pull settles or the
-            # settle-attempt bound is reached, then write the
-            # honest state from the freshest pull.
-            attempts = self._attempts.get(int(row["id"]), 0) + 1
-            self._attempts[int(row["id"])] = attempts
-            if attempts < MAX_FLOW_SETTLE_ATTEMPTS:
-                return "retry"
+                + TAPE_SETTLE_SECONDS \
+                and self._now().timestamp() < math.floor(
+                    decided_epoch) + TAPE_WRITE_DEADLINE_SECONDS:
+            # Settle rule: ANY read off a pull younger than the
+            # settle bound is provisional — the tape had not
+            # finished indexing this window (measured lag: up to
+            # ~5 minutes). Retry on later cycles; at the write
+            # deadline the freshest pull is written as-is. The
+            # asks were already captured and stashed above, so
+            # the delay costs the flow nothing and the asks
+            # nothing.
+            return "retry"
         if captured_at is None:
             # A later attempt lost the market after an earlier
             # one had already captured the asks — the first
@@ -508,7 +528,7 @@ class ShadowFlowTagger:
                  int(flow["n_trades"]), ask_up, ask_down,
                  (captured_at.isoformat()
                   if captured_at is not None else None),
-                 lag, priced, datetime.now(UTC).isoformat(),
+                 lag, priced, self._now().isoformat(),
                  MODEL, PROVENANCE),
             )
         self._attempts.pop(int(row["id"]), None)
@@ -522,14 +542,19 @@ class ShadowFlowTagger:
         return "written"
 
     def poll_once(self, *, limit: int = POLL_BATCH) -> dict:
-        """One tagging cycle: prime the watermark at the shadow
-        table's tip on the first cycle (prospective only — no
-        history blast), then tag new rows oldest-first, at most
-        ``limit`` of them. A row in ``retry`` stops the cycle:
-        rows are processed strictly in order, so a transiently
-        failing row is retried next cycle rather than jumped
-        over, and after MAX_TAG_ATTEMPTS its failure state is
-        written and the watermark moves past it."""
+        """One tagging cycle: prime at the shadow table's tip on
+        the first cycle (prospective only — no history blast),
+        then attempt the oldest still-untagged rows past the
+        prime, at most ``limit`` of them. Selection is an
+        anti-join against the tag table, NOT a watermark walk:
+        a row in ``retry`` (a failure state's bounded retries,
+        or a flow read still inside its settle window) simply
+        stays untagged and is re-attempted on later cycles,
+        while the rows behind it are attempted in the SAME
+        cycle — a retrying row must never delay the first
+        attempts (and live ask captures) of the rows behind
+        it, which the original break-on-retry walk did
+        (measured: first-attempt ask lags of ~55 s)."""
         self.initialize()
         with self.store.connect() as conn:
             if self._watermark is None:
@@ -540,15 +565,17 @@ class ShadowFlowTagger:
                 self._watermark = int(tip["tip"])
                 return {"primed": self._watermark, "tagged": 0}
             rows = conn.execute(
-                """SELECT * FROM rival_poly_composite_shadow_decisions
-                   WHERE id>? ORDER BY id ASC LIMIT ?""",
+                """SELECT d.* FROM
+                       rival_poly_composite_shadow_decisions d
+                   WHERE d.id>? AND NOT EXISTS (
+                       SELECT 1 FROM rival_poly_shadow_flow_tags t
+                       WHERE t.shadow_id=d.id)
+                   ORDER BY d.id ASC LIMIT ?""",
                 (self._watermark, int(limit))).fetchall()
         tagged = 0
         for row in rows:
-            if self._tag_row(row) == "retry":
-                break
-            self._watermark = int(row["id"])
-            tagged += 1
+            if self._tag_row(row) == "written":
+                tagged += 1
         self.stats["cycles"] += 1
         return {"primed": None, "tagged": tagged,
                 "watermark": self._watermark}

@@ -1,8 +1,8 @@
 """Independent USD spot books with a three-source quorum and time-aligned minute candles.
 
-Coinbase, Bitstamp, Gemini and Bitfinex public APIs; no USDT/USD parity assumption and
-no perpetual-to-spot substitution. A median is a proxy, never a Chainlink
-receipt. Missing quorum, stale timestamps, gaps or source divergence abstain.
+Coinbase, Bitstamp, Gemini, Kraken and Bitfinex public APIs; no USDT/USD parity
+assumption and no perpetual-to-spot substitution. A median is a proxy, never a
+Chainlink receipt. Missing quorum, stale timestamps, gaps or source divergence abstain.
 """
 from __future__ import annotations
 
@@ -22,8 +22,14 @@ from parlay_bot.perpetuals.price_formula import microprice
 
 _LOG = logging.getLogger(__name__)
 
-VENUES = ("coinbase", "bitstamp", "gemini", "bitfinex")
+VENUES = ("coinbase", "bitstamp", "gemini", "kraken", "bitfinex")
 QUORUM = 3
+# Kraken names BTC as XBT and keys its public payloads by internal
+# pair codes; the request pair and the result key differ per asset.
+KRAKEN_PAIRS = {"BTC": "XBTUSD", "ETH": "ETHUSD",
+                "SOL": "SOLUSD", "XRP": "XRPUSD"}
+KRAKEN_RESULT_KEYS = {"BTC": "XXBTZUSD", "ETH": "XETHZUSD",
+                      "SOL": "SOLUSD", "XRP": "XXRPZUSD"}
 # Consecutive request timeouts after which the shared HTTP client
 # is rebuilt — the PolymarketReader self-heal of PR #1071, applied
 # here too: this class lazily creates one client and would otherwise
@@ -129,8 +135,8 @@ class SpotReference:
             if loop is not None:
                 loop.create_task(_aclose_quietly(stale))
         if self._client is None:
-            # 32 connections: prepare() gathers 16 candle requests at
-            # once (4 assets x 4 venues) before the book requests,
+            # 32 connections: prepare() gathers 20 candle requests at
+            # once (4 assets x 5 venues) before the book requests,
             # and the old 12-connection pool queued them behind each
             # other — a production PoolTimeout is on record
             # (2026-12-21 loop-stall investigation). 32 covers the
@@ -213,6 +219,22 @@ class SpotReference:
                 values = (float(bid["price"]), float(ask["price"]),
                           float(bid["amount"]), float(ask["amount"]))
                 clock = "http-snapshot"
+            elif venue == "kraken":
+                response = await self._get(venue, asset, "https://api.kraken.com/0/public/Ticker",
+                                           params={"pair": KRAKEN_PAIRS[asset]})
+                payload = response.json()
+                if payload.get("error"):
+                    return None
+                book = payload["result"][KRAKEN_RESULT_KEYS[asset]]
+                # Kraken's ticker carries no quote timestamp; like
+                # Gemini, require a fresh uncached server HTTP
+                # snapshot instead and label it.
+                at = parsedate_to_datetime(response.headers["Date"])
+                if int(response.headers.get("Age", "0")) != 0:
+                    return None
+                values = (float(book["b"][0]), float(book["a"][0]),
+                          float(book["b"][1]), float(book["a"][1]))
+                clock = "http-snapshot"
             else:
                 response = await self._get(venue, asset, f"https://api-pub.bitfinex.com/v2/book/t{asset}USD/P0",
                                            params={"len": 1})
@@ -265,6 +287,13 @@ class SpotReference:
                 elif venue == "gemini":
                     response = await self._get(venue, asset, f"https://api.gemini.com/v2/candles/{symbol}/1m")
                     rows = [(int(r[0]) // 1000, r[1], r[4]) for r in response.json()]
+                elif venue == "kraken":
+                    response = await self._get(venue, asset, "https://api.kraken.com/0/public/OHLC",
+                                               params={"pair": KRAKEN_PAIRS[asset], "interval": 1})
+                    payload = response.json()
+                    if payload.get("error"):
+                        raise ValueError(f"kraken ohlc error: {payload['error']}")
+                    rows = [(r[0], r[1], r[4]) for r in payload["result"][KRAKEN_RESULT_KEYS[asset]]]
                 else:
                     response = await self._get(venue, asset,
                         f"https://api-pub.bitfinex.com/v2/candles/trade:1m:t{asset}USD/hist",

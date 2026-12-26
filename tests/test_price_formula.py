@@ -153,13 +153,17 @@ async def test_public_source_wire_formats_and_cooldown(venue):
         requests.append(request)
         if blocked:
             return httpx.Response(429)
-        if 'candles' in request.url.path or 'ohlc' in request.url.path:
+        if 'candles' in request.url.path or 'ohlc' in request.url.path or 'OHLC' in request.url.path:
             if venue == 'coinbase':
                 payload = [[t, o, o+.1, o, c, 1.] for t, o, c in rows]
             elif venue == 'bitstamp':
                 payload = {'data': {'ohlc': [{'timestamp': str(t), 'open':str(o), 'close':str(c)} for t,o,c in rows]}}
             elif venue == 'gemini':
                 payload = [[t*1000, o, o+.1, o, c, 1.] for t,o,c in rows]
+            elif venue == 'kraken':
+                payload = {'error': [], 'result': {'XXBTZUSD': [
+                    [t, str(o), str(o+.1), str(o), str(c), str(o), '1', 1] for t, o, c in rows],
+                    'last': minute}}
             else:
                 payload = [[t*1000, o, c, o+.1, o, 1.] for t,o,c in rows]
         elif venue == 'coinbase':
@@ -168,6 +172,9 @@ async def test_public_source_wire_formats_and_cooldown(venue):
             payload = {'timestamp': str(int(now.timestamp())), 'bids':[['99.99','3']], 'asks':[['100.01','1']]}
         elif venue == 'bitfinex':
             payload = [[99.99, 1, 3.], [100.01, 1, -1.]]
+        elif venue == 'kraken':
+            payload = {'error': [], 'result': {'XXBTZUSD': {
+                'a': ['100.01', '1', '1'], 'b': ['99.99', '3', '3']}}}
         else:
             # Documented dummy timestamp is deliberately old, never trusted.
             payload = {'bids':[{'price':'99.99','amount':'3','timestamp':'1'}],

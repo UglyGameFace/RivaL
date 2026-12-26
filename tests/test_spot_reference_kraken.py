@@ -5,8 +5,8 @@ Kraken is the one reachable venue whose prices sit on the settlement
 level (+0.26 bp median signed at first read) and whose addition
 improved the blend on every pooled measure — median error
 0.57 -> 0.43 bp, p99 3.33 -> 2.05 bp, zero >5 bp misses. These tests
-pin the venue wiring: Ticker book parsing under the same
-fresh-uncached-snapshot discipline as Gemini, OHLC candle parsing
+pin the venue wiring: Ticker book parsing stamped by the server
+HTTP Date under the shared 15 s freshness gate, OHLC candle parsing
 into the shared clean_candles gate, error payloads abstaining, and
 combine() treating kraken as a full quorum member.
 """
@@ -70,6 +70,24 @@ def test_kraken_book_error_payload_abstains():
     async def main():
         reference = SpotReference(client=_client(handler))
         assert await reference._source("kraken", "BTC", candles=[(0, 1.0, 1.0)]) is None
+
+    run(main())
+
+
+def test_kraken_book_cached_one_second_still_fresh():
+    """Kraken's edge cache serves Age 1 on a response generated a
+    second ago (measured live 2026-12-26); the Date-based 15 s gate
+    is the freshness bound, so an Age header alone never abstains."""
+    def handler(request):
+        headers = _date_header(datetime.now(UTC))
+        headers["Age"] = "1"
+        return httpx.Response(200, json=_ticker_payload(), headers=headers)
+
+    async def main():
+        reference = SpotReference(client=_client(handler))
+        source = await reference._source("kraken", "BTC", candles=[(0, 1.0, 1.0)])
+        assert source is not None
+        assert source["price"] == 100.1
 
     run(main())
 

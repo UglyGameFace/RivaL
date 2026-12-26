@@ -226,12 +226,17 @@ class SpotReference:
                 if payload.get("error"):
                     return None
                 book = payload["result"][KRAKEN_RESULT_KEYS[asset]]
-                # Kraken's ticker carries no quote timestamp; like
-                # Gemini, require a fresh uncached server HTTP
-                # snapshot instead and label it.
+                # Kraken's ticker carries no quote timestamp, so the
+                # stamp is the server HTTP Date, labelled a snapshot.
+                # Unlike Gemini there is no Age == 0 requirement:
+                # Kraken's edge cache routinely serves Age 1 on a
+                # response generated a second ago (measured live
+                # 2026-12-26: CF-Cache HIT with Age 0/1/absent across
+                # consecutive calls), and the shared gate below
+                # already rejects any snapshot whose Date is more
+                # than 15 s old — the same freshness bound every
+                # other venue is held to.
                 at = parsedate_to_datetime(response.headers["Date"])
-                if int(response.headers.get("Age", "0")) != 0:
-                    return None
                 values = (float(book["b"][0]), float(book["a"][0]),
                           float(book["b"][1]), float(book["a"][1]))
                 clock = "http-snapshot"

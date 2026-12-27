@@ -3611,6 +3611,9 @@ class RivalDiscordClient(discord.Client):
         from parlay_bot.perpetuals import (
             polymarket_v2_shadow as _v2_shadow,
         )
+        from parlay_bot.perpetuals import (
+            polymarket_v3_learner as _v3_learner,
+        )
 
         challenger = _trigger.PolymarketTriggerChallenger(self.store)
         measurement = _measurement.TriggerLearnerMeasurement(self.store)
@@ -3660,6 +3663,15 @@ class RivalDiscordClient(discord.Client):
         v2_shadow = None
         if bool(self.settings.rival_v2_shadow_enabled):
             v2_shadow = _v2_shadow.V2ShadowCaller(self.store)
+        # RivaL v3 learner — SHADOW challenger (pre-registered
+        # 2026-12-27): the continuously-learning model; decides
+        # off the composite gap + Kalshi's price + the market's
+        # own price into its own tables only, graded in place.
+        # No live calls, no DMs, no live surface reads it; the
+        # Settings flag (default OFF) is its kill switch.
+        v3_learner = None
+        if bool(self.settings.rival_v3_learner_enabled):
+            v3_learner = _v3_learner.V3Learner(self.store)
         # Composite wide-blend sampler (2026-12-24): standing 2 s
         # sampling of the venues the production composite does not
         # use (Kraken, OKX, Binance US, Bitfinex books) into its
@@ -3807,6 +3819,27 @@ class RivalDiscordClient(discord.Client):
                 "RivaL v2 shadow caller live model=%s — own "
                 "table only, no live calls, no live surface "
                 "reads it", _v2_shadow.MODEL)
+        self._v3_learner = v3_learner
+        if v3_learner is not None:
+            # The v3 learner initializes under its OWN guard,
+            # like the v2 shadow: a v3-store fault must never
+            # block or delay the trigger chain's startup.
+            try:
+                await asyncio.to_thread(v3_learner.initialize)
+            except Exception:  # noqa: BLE001 - shadow only
+                _LOG.exception(
+                    "RivaL v3 learner initialization failed; "
+                    "learner absent, chain unaffected")
+                v3_learner = None
+                self._v3_learner = None
+        if v3_learner is not None:
+            self._spawn_worker(
+                self._v3_learner_loop(v3_learner),
+                name="v3-learner")
+            _LOG.info(
+                "RivaL v3 learner live model=%s — own tables "
+                "only, no live calls, no live surface reads it",
+                _v3_learner.MODEL)
         self._composite_twap_wide_sampler = wide_sampler
         if wide_sampler is not None:
             # The wide sampler initializes under its OWN guard,
@@ -3978,6 +4011,16 @@ class RivalDiscordClient(discord.Client):
             await caller.run_forever(should_stop=self.is_closed)
         except Exception:  # noqa: BLE001 - shadow never fatal
             _LOG.exception("RivaL v2 shadow caller loop failed")
+
+    async def _v3_learner_loop(self, learner) -> None:
+        """Run the v3 learner for the life of the process.
+        Shadow only: the learner writes solely to its own
+        tables and is fully guarded internally; this wrapper is
+        the second wall. A v3 fault must never reach the bot."""
+        try:
+            await learner.run_forever(should_stop=self.is_closed)
+        except Exception:  # noqa: BLE001 - shadow never fatal
+            _LOG.exception("RivaL v3 learner loop failed")
 
     async def _shadow_flow_tagger_loop(self, tagger) -> None:
         """Run the trade-flow shadow tagger for the life of the

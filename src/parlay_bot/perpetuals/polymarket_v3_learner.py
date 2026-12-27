@@ -318,13 +318,19 @@ class V3Learner:
                 "FROM rival_v3_learner_params WHERE id = 1").fetchone()
         if row is None:
             return dict(START_PARAMS)
-        params = {"w_gap": float(row[0]), "b": float(row[1]),
-                  "mean_gap": float(row[2]), "sd_gap": float(row[3]),
-                  "w_kalshi": float(row[4]),
-                  "mean_kalshi": float(row[5]),
-                  "sd_kalshi": float(row[6]),
-                  "threshold_bp": clamp_threshold(row[7]),
-                  "source": row[8] or START_PARAMS["source"]}
+        # Named access only: the production Postgres store
+        # returns dict rows (positional indexing raises), the
+        # SQLite test store returns rows that support both.
+        params = {"w_gap": float(row["w_gap"]),
+                  "b": float(row["b"]),
+                  "mean_gap": float(row["mean_gap"]),
+                  "sd_gap": float(row["sd_gap"]),
+                  "w_kalshi": float(row["w_kalshi"]),
+                  "mean_kalshi": float(row["mean_kalshi"]),
+                  "sd_kalshi": float(row["sd_kalshi"]),
+                  "threshold_bp": clamp_threshold(
+                      row["threshold_bp"]),
+                  "source": row["source"] or START_PARAMS["source"]}
         return params
 
     # ---- Kalshi feature ------------------------------------------
@@ -348,7 +354,7 @@ class V3Learner:
                  decided_at.isoformat())).fetchone()
         if row is None:
             return None
-        return normalized_prob_up(row[0], row[1])
+        return normalized_prob_up(row["yes_ask"], row["no_ask"])
 
     # ---- decisions -------------------------------------------------
 

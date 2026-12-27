@@ -260,6 +260,65 @@ def test_poll_records_missing_average(tmp_path):
     assert rows[0]["direction"] is None
 
 
+# ---- production row shape (dict rows) ---------------------------------
+
+class _DictRowConn:
+    """A connection double whose rows are plain dicts — the
+    production Postgres store's shape. Positional row access
+    raises KeyError on these, exactly as it did live."""
+
+    def __init__(self, rows):
+        self._rows = rows
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def execute(self, sql, params=()):
+        rows = self._rows.get(sql.split("FROM ")[1].split(" ")[0])
+        return _DictCursor(rows)
+
+
+class _DictCursor:
+    def __init__(self, rows):
+        self._rows = rows or []
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+
+class _DictStore:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def connect(self):
+        return _DictRowConn(self._rows)
+
+
+def test_params_and_kalshi_read_dict_rows():
+    # Regression: the first live deploy crashed every cycle —
+    # _load_params indexed the params row positionally, which
+    # the Postgres dict-row store rejects (the SQLite test
+    # store tolerates it, so only a dict-row double catches it).
+    store = _DictStore({
+        "rival_v3_learner_params": [{
+            "w_gap": 1.5, "b": 0.1, "mean_gap": 0.0, "sd_gap": 8.0,
+            "w_kalshi": 0.2, "mean_kalshi": 0.0, "sd_kalshi": 4.0,
+            "threshold_bp": 9.0, "source": "refit-x"}],
+        "rival_kalshi_updown": [{"yes_ask": 0.66, "no_ask": 0.36}],
+    })
+    learner = _learner(store)
+    params = learner._load_params()
+    assert params["w_gap"] == 1.5
+    assert params["threshold_bp"] == 6.0  # clamped to the fence
+    assert params["source"] == "refit-x"
+    got = learner._kalshi_lookup(
+        "BTC", int(T0.timestamp()), 5, T0 + timedelta(seconds=120))
+    assert got is not None and abs(got - 0.66 / 1.02) < 1e-9
+
+
 # ---- the default Kalshi lookup ---------------------------------------
 
 def test_kalshi_lookup_containment_and_knowability(tmp_path):

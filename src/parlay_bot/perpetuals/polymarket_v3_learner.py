@@ -15,7 +15,9 @@ OFF) is the kill switch — off, the learner is never constructed,
 never spawned, and writes nothing.
 
 What it learns from (all knowable at the decision instant,
-window open + 120 s, BTC/ETH/SOL/XRP x 5m/15m):
+window open + 120 s, BTC/ETH/SOL/XRP x 5m/15m — plus 60m from
+2026-12-27 under Amendment 1 to the preregistration, owner
+order: same features, same fire legs, no backfill):
 - the spot composite gap: the trailing-60 s average of the live
   composite (Coinbase, Bitstamp, Gemini, Kraken) vs Gamma's
   price to beat — v2's reference definition, read from the same
@@ -87,7 +89,7 @@ MODEL = "rival-v3-learner-v1"
 POLL_SECONDS = 20.0
 
 ASSETS = ("BTC", "ETH", "SOL", "XRP")
-HORIZONS_MIN = (5, 15)
+HORIZONS_MIN = (5, 15, 60)
 DECISION_OFFSET_S = 120
 AVERAGE_WINDOW_S = 60
 ENTRY_CAP = 0.75

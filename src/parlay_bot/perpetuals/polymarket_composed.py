@@ -86,7 +86,17 @@ grading) sees exactly one decision per fire, exactly as for a
 primary fire. The fallback can only trigger on the stream-refusal
 state: a primary read that produced any other outcome composes
 exactly as before, and with the flag off composition is exactly
-what it was before the fallback existed.
+what it was before the fallback existed. A declined consult is
+not silent: whenever either mode consults and does not promote,
+the composed row's evidence carries a ``fallback_consult``
+block — the outcome (no shadow row, a non-agree shadow, no
+recorded gap, a gap at or below the line, a direction
+mismatch, a read failure) and, where known, the shadow's
+decision and the fired gap — so an armed fallback that
+correctly held is visibly different from one that never ran.
+(Added 2026-12-27, after the composite-primary stand-down's
+7+ hours of correct below-line declines proved
+indistinguishable from a dead fallback.)
 
 The composite-primary mode (owner-ordered 2026-12-24): while
 ``RIVAL_COMPOSED_COMPOSITE_PRIMARY_ENABLED`` is on, the composite
@@ -656,13 +666,15 @@ class PolymarketComposedEngine:
         # existed.
         fallback = None
         refusal = None
+        consult_info = None
         if (decision == "unavailable"
                 and read["state_detail"]
                 == BIGGAP_FALLBACK_PRIMARY_DETAIL):
             if self._composite_primary_enabled:
-                fallback = self._biggap_fallback_read(
-                    read, call, min_gap_bp=None,
-                    marker=COMPOSITE_PRIMARY_MARKER)
+                fallback, consult_info = \
+                    self._biggap_fallback_consult(
+                        read, call, min_gap_bp=None,
+                        marker=COMPOSITE_PRIMARY_MARKER)
                 # The near-tie refusal (owner-ordered 2026-12-24):
                 # a composite-primary candidate whose fired gap is
                 # under the refusal line is not promoted. The
@@ -677,7 +689,11 @@ class PolymarketComposedEngine:
                     refusal = fallback
                     fallback = None
             elif self._biggap_fallback_enabled:
-                fallback = self._biggap_fallback_read(read, call)
+                fallback, consult_info = \
+                    self._biggap_fallback_consult(
+                        read, call,
+                        min_gap_bp=BIGGAP_FALLBACK_MIN_GAP_BP,
+                        marker=BIGGAP_FALLBACK_MARKER)
         eff_learner_state = read["learner_state"]
         eff_state_detail = read["state_detail"]
         eff_probability_up = read["probability_up"]
@@ -773,6 +789,16 @@ class PolymarketComposedEngine:
                 "composite_volatility_pct":
                     refusal["composite_volatility_pct"],
             }
+        if fallback is None and refusal is None \
+                and consult_info is not None:
+            # A declined consult leaves its outcome in the
+            # evidence: an armed fallback that correctly held is
+            # visibly different from one that never ran. (Before
+            # this, a decline wrote nothing — the 2026-12-27
+            # stand-down's 7+ hours of correct below-line declines
+            # were indistinguishable from a dead fallback until
+            # the shadow table was dug through by hand.)
+            evidence_fields["fallback_consult"] = consult_info
         evidence = canonical(evidence_fields)
         digest = hashlib.sha256(evidence.encode()).hexdigest()
         with self._lock, self.store.connect() as conn:
@@ -835,6 +861,24 @@ class PolymarketComposedEngine:
         decision standing exactly as composed from the primary
         read, because the fallback is an addition to the live
         path, never a new way for it to break."""
+        fallback, _info = self._biggap_fallback_consult(
+            read, call, min_gap_bp=min_gap_bp, marker=marker)
+        return fallback
+
+    def _biggap_fallback_consult(self, read, call, *,
+                                 min_gap_bp, marker):
+        """The consult behind ``_biggap_fallback_read``, returning
+        ``(fallback, info)``: the same field set (or None) plus an
+        info dict that ALWAYS describes the consult — its outcome
+        (``promoted``, ``no_shadow_table``, ``no_shadow_row``,
+        ``shadow_not_agree``, ``no_gap_recorded``, ``below_line``,
+        ``direction_mismatch``, ``read_failed``) and, where known,
+        the shadow's decision and the fired gap. Composition
+        writes the info into a declined decision's evidence as
+        ``fallback_consult``, so an armed fallback that correctly
+        held is visibly different from one that never ran."""
+        info = {"marker": marker, "min_gap_bp": min_gap_bp,
+                "outcome": "read_failed"}
         try:
             from parlay_bot.perpetuals.polymarket_composite_shadow import (
                 METHOD as SHADOW_METHOD,
@@ -849,7 +893,8 @@ class PolymarketComposedEngine:
                 if not _table_columns(
                         conn, self.store.database.backend,
                         "rival_poly_composite_shadow_decisions"):
-                    return None
+                    info["outcome"] = "no_shadow_table"
+                    return None, info
                 row = conn.execute(
                     """SELECT decision, distance_pct, probability_up,
                               learner_direction, learner_state,
@@ -861,24 +906,35 @@ class PolymarketComposedEngine:
                        WHERE trigger_model=? AND slug=?""",
                     (read["trigger_model"], read["slug"]),
                 ).fetchone()
-            if row is None or row["decision"] != "agree":
-                return None
+            if row is None:
+                info["outcome"] = "no_shadow_row"
+                return None, info
+            info["shadow_decision"] = row["decision"]
+            if row["decision"] != "agree":
+                info["outcome"] = "shadow_not_agree"
+                return None, info
             if row["distance_pct"] is None:
-                return None
+                info["outcome"] = "no_gap_recorded"
+                return None, info
             gap_bp = abs(float(row["distance_pct"])) * 100.0
             if not math.isfinite(gap_bp):
-                return None
+                info["outcome"] = "no_gap_recorded"
+                return None, info
+            info["gap_bp"] = gap_bp
             if min_gap_bp is not None and gap_bp <= min_gap_bp:
-                return None
+                info["outcome"] = "below_line"
+                return None, info
             if row["trigger_direction"] != call["direction"] \
                     or row["learner_direction"] != call["direction"]:
-                return None
+                info["outcome"] = "direction_mismatch"
+                return None, info
             edge, fee = agreement_edge(
                 probability_up=row["probability_up"],
                 direction=call["direction"],
                 entry_price=call["entry_price"],
                 asset=read["asset"], horizon=int(read["horizon"]),
                 issued_at=call["issued_at"])
+            info["outcome"] = "promoted"
             return {
                 "marker": marker,
                 "min_gap_bp": min_gap_bp,
@@ -898,13 +954,14 @@ class PolymarketComposedEngine:
                 "composite_price": row["composite_price"],
                 "composite_volatility_pct":
                     row["composite_volatility_pct"],
-            }
+            }, info
         except Exception:  # noqa: BLE001 - fallback never breaks composition
             _LOG.exception(
                 "RivaL composed composite fallback read failed "
                 "slug=%s; decision stands on the primary read",
                 read["slug"])
-            return None
+            info["outcome"] = "read_failed"
+            return None, info
 
     def _record_calibration_shadow(self, *, read, call, decision,
                                    stamp) -> None:

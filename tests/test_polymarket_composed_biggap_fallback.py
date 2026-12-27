@@ -384,6 +384,63 @@ def test_fallback_holds_below_the_line(tmp_path):
     assert "fallback" not in json.loads(row["evidence_json"])
 
 
+def test_fallback_consult_recorded_below_the_line(tmp_path):
+    # A declined consult leaves its outcome in the evidence: an
+    # armed fallback that correctly held must be visibly
+    # different from one that never ran (2026-12-27: 7+ hours of
+    # correct below-line declines after the composite-primary
+    # stand-down were indistinguishable from a dead fallback).
+    store, shadow_row = _down_setup(tmp_path, price=65100.0)
+    engine = _engine(store)
+    assert engine.compose_for_slug(SLUG) == "unavailable"
+    row = _decision_row(store)
+    evidence = json.loads(row["evidence_json"])
+    assert "fallback" not in evidence
+    consult = evidence["fallback_consult"]
+    assert consult["marker"] == BIGGAP_FALLBACK_MARKER
+    assert consult["min_gap_bp"] == BIGGAP_FALLBACK_MIN_GAP_BP
+    assert consult["outcome"] == "below_line"
+    assert consult["shadow_decision"] == "agree"
+    assert consult["gap_bp"] == pytest.approx(
+        abs(shadow_row["distance_pct"]) * 100.0)
+
+
+def test_fallback_consult_recorded_without_a_shadow_row(tmp_path):
+    store, challenger, _t, _s = _store(tmp_path)
+    _call(challenger)
+    _read_row(store)
+    engine = _engine(store)
+    assert engine.compose_for_slug(SLUG) == "unavailable"
+    evidence = json.loads(_decision_row(store)["evidence_json"])
+    consult = evidence["fallback_consult"]
+    assert consult["outcome"] == "no_shadow_row"
+    assert "gap_bp" not in consult
+
+
+def test_fallback_consult_recorded_for_a_non_agree_shadow(tmp_path):
+    store, challenger, _t, _s = _store(tmp_path)
+    _call(challenger)
+    _read_row(store)
+    _shadow_row(store, decision="skip", distance_pct=0.40)
+    engine = _engine(store)
+    assert engine.compose_for_slug(SLUG) == "unavailable"
+    evidence = json.loads(_decision_row(store)["evidence_json"])
+    consult = evidence["fallback_consult"]
+    assert consult["outcome"] == "shadow_not_agree"
+    assert consult["shadow_decision"] == "skip"
+
+
+def test_fallback_consult_absent_when_the_fallback_is_off(tmp_path):
+    # Kill switch off: composition is exactly what it was before
+    # the fallback existed — no consult block either.
+    store, _row = _down_setup(tmp_path, price=65100.0)
+    engine = _engine(store, fallback=False)
+    assert engine.compose_for_slug(SLUG) == "unavailable"
+    evidence = json.loads(_decision_row(store)["evidence_json"])
+    assert "fallback_consult" not in evidence
+    assert "fallback" not in evidence
+
+
 def test_fallback_holds_at_exactly_the_line(tmp_path):
     store, challenger, _t, _s = _store(tmp_path)
     _call(challenger)

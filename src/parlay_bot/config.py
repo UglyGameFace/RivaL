@@ -384,6 +384,18 @@ class Settings(BaseSettings):
     # its kill switch: off, the caller is never constructed, never
     # spawned, and writes nothing.
     rival_v2_shadow_enabled: bool = Field(default=False)
+    # RivaL v3 learner (pre-registered 2026-12-27): the
+    # continuously-learning shadow challenger — decides at
+    # open+120 s on BTC/ETH/SOL/XRP x 5m/15m from the composite
+    # gap, Kalshi's overlapping price, and the market's own
+    # price, into its own tables only (decisions + the parameter
+    # row the daily refit updates). No live calls, no DMs, no
+    # live surface reads it; takeover is governed by the
+    # preregistration's tournament bar, not by this flag.
+    # Default OFF — the flag is its kill switch: off, the
+    # learner is never constructed, never spawned, and writes
+    # nothing.
+    rival_v3_learner_enabled: bool = Field(default=False)
     # Composite wide-blend sampler (2026-12-24): while enabled, a
     # standing loop samples the top-of-book mid of the venues the
     # production composite does NOT use — Kraken, OKX, Binance US

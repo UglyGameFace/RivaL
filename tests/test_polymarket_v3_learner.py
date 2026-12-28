@@ -234,6 +234,21 @@ def test_poll_decides_once_and_grades(tmp_path):
     assert abs(graded["net_cents"] - 38.8) < 1e-9
 
 
+def test_poll_decides_the_60m_scope(tmp_path):
+    # Amendment 1 (owner order, 2026-12-27): the 60-minute scope
+    # is decided alongside 5m/15m, recorded under its own horizon.
+    store = SQLiteHotStore(tmp_path / "v3.sqlite")
+    PolymarketResearch(store).initialize()
+    learner = _learner(store)
+    learner.initialize()
+    learner.poll_once()
+    rows = [r for r in _rows(store)
+            if r["slug"].startswith("btc-updown-1h")]
+    assert len(rows) == 1
+    assert rows[0]["horizon_min"] == 60
+    assert rows[0]["model"] == MODEL
+
+
 def test_poll_records_kalshi_present(tmp_path):
     store = SQLiteHotStore(tmp_path / "v3.sqlite")
     PolymarketResearch(store).initialize()

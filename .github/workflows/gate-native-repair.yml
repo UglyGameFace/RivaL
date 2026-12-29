@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "diagnose lists and verifies duplicates; resolve trashes one named duplicate manifest"
+        description: "diagnose lists and verifies duplicates; resolve trashes one named identical duplicate; resolve-unprovenanced trashes one named duplicate whose source provenance is disproven"
         default: "diagnose"
         type: choice
-        options: ["diagnose", "resolve"]
+        options: ["diagnose", "resolve", "resolve-unprovenanced"]
       trash_manifest_id:
         description: "Resolve mode only: Drive file id of the duplicate manifest to trash (never the earliest publication)"
         default: ""
@@ -59,7 +59,7 @@ jobs:
         run: |
           set -euo pipefail
           args=(--mode "${{ inputs.mode }}")
-          if [[ "${{ inputs.mode }}" == "resolve" ]]; then
+          if [[ "${{ inputs.mode }}" != "diagnose" ]]; then
             args+=(--trash-manifest-id "${{ inputs.trash_manifest_id }}")
           fi
           python -m parlay_bot.research.gate_native_repair "${args[@]}"

@@ -135,14 +135,26 @@ class SpotReference:
             if loop is not None:
                 loop.create_task(_aclose_quietly(stale))
         if self._client is None:
-            # 32 connections: prepare() gathers 20 candle requests at
-            # once (4 assets x 5 venues) before the book requests,
-            # and the old 12-connection pool queued them behind each
-            # other — a production PoolTimeout is on record
-            # (2026-12-21 loop-stall investigation). 32 covers the
-            # gather plus the books with headroom.
-            self._client = httpx.AsyncClient(timeout=8, follow_redirects=False,
-                                            limits=httpx.Limits(max_connections=32))
+            # 96 connections. This one client serves every concurrent
+            # reader of the shared instance: the bot gathers
+            # snapshots() + native_snapshots() + prepare_native() at
+            # the same time (20 candle requests, then up to 20 book
+            # requests, plus the native bars/books and hour-open
+            # calls — roughly 60 in flight at peak), and decision
+            # paths add single-asset snapshots() calls on top. The
+            # old 32-connection pool (sized when one gather owned the
+            # client; the 12 before it queued the 2026-12-21 gather)
+            # starved under that load: on 2026-12-29 the problem log
+            # recorded same-second PoolTimeout bursts across the
+            # gemini, kraken, coinbase, bitstamp and bitfinex hosts
+            # at 09:20Z, 11:02Z and 18:06Z — every venue failing
+            # together is pool exhaustion, not venue flakiness. 96
+            # covers peak demand with headroom; keepalive 48 keeps
+            # the working set warm instead of re-handshaking.
+            self._client = httpx.AsyncClient(
+                timeout=8, follow_redirects=False,
+                limits=httpx.Limits(max_connections=96,
+                                    max_keepalive_connections=48))
         return self._client
 
     async def aclose(self):

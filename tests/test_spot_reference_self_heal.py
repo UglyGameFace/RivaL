@@ -153,10 +153,13 @@ def test_get_counts_a_single_timeout_with_its_host(monkeypatch, caplog):
 
 
 def test_owned_client_pool_covers_the_prepare_gather(monkeypatch):
-    """Step 2 of the loop-stall fix: prepare() gathers 16 candle
-    requests at once (4 assets x 4 venues) before the book requests;
-    the owned client's pool must not queue them behind each other —
-    a production PoolTimeout was measured on the old 12 pool."""
+    """The bot gathers snapshots() + native_snapshots() +
+    prepare_native() concurrently on the one shared instance
+    (roughly 60 requests in flight at peak, plus single-asset
+    decision-path calls); the owned client's pool must not queue
+    them behind each other — production PoolTimeout bursts across
+    all five spot hosts at once were measured on the old 32 pool
+    (2026-12-29), and on the 12 pool before it (2026-12-21)."""
     captured = {}
     real_client = httpx.AsyncClient
 
@@ -172,4 +175,5 @@ def test_owned_client_pool_covers_the_prepare_gather(monkeypatch):
     reference = SpotReference()
     reference._http()
     run(reference.aclose())
-    assert captured["limits"].max_connections == 32
+    assert captured["limits"].max_connections == 96
+    assert captured["limits"].max_keepalive_connections == 48

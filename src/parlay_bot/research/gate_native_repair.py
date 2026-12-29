@@ -221,10 +221,22 @@ def compare_signatures(
         stamp for stamp in set(left) & set(right)
         if left[stamp] != right[stamp]
     )
+    field_differences: dict[str, list] = {}
+    if differing:
+        first = differing[0]
+        left_fields = dict(left[first])
+        right_fields = dict(right[first])
+        for key in sorted(set(left_fields) | set(right_fields)):
+            if left_fields.get(key) != right_fields.get(key):
+                field_differences[key] = [
+                    left_fields.get(key), right_fields.get(key)]
     return {
         "rows_left": len(left), "rows_right": len(right),
         "only_in_left": only_left[:8], "only_in_right": only_right[:8],
         "differing_timestamps": differing[:8],
+        "differing_count": len(differing),
+        "first_differing_timestamp": differing[0] if differing else None,
+        "field_differences_at_first_difference": field_differences,
         "content_identical": not only_left and not only_right and not differing,
     }
 
@@ -257,6 +269,8 @@ async def _verify_member(drive, entry: dict, *, raw_existing: dict) -> dict:
         "manifest_data_sha256": data_sha,
         "manifest_data_file": data_name,
         "manifest_source_archive_sha256": source_sha,
+        "manifest_generic_source_sha256": manifest.get("source_sha256"),
+        "manifest_schema_version": manifest.get("schema_version"),
         "manifest_api_recovered_count": manifest.get(
             "source_api_recovered_count"),
     })
@@ -415,11 +429,97 @@ async def resolve(drive, *, trash_file_id: str) -> dict:
     }
 
 
+def plan_trash_unprovenanced(report: dict, *, trash_file_id: str) -> dict:
+    """Validate the narrower repair: trash a duplicate manifest that cannot
+    prove its source, while a verified sibling stays as the keeper.
+
+    The target must fail source provenance (its declared source archive SHA
+    is missing or does not match the immutable raw Drive receipt) while its
+    own data bytes still verify against its own manifest — we know exactly
+    what it is, it just cannot prove where it came from. At least one other
+    group member must fully verify (data SHA + source match); that member
+    is the keeper and can never be the target. Content divergence between
+    the copies is expected on this path and is reported, not hidden: the
+    unprovenanced copy is removed because it is unverifiable, never because
+    its candles were preferred or dispreferred.
+    """
+    for group in report["duplicate_groups"]:
+        for member in group["members"]:
+            if member["file_id"] != trash_file_id:
+                continue
+            if member.get("source_matches_raw_receipt") is not False:
+                raise HistoryImportError(
+                    "refusing: target manifest's source provenance is not "
+                    "disproven — it matches the raw receipt or was never "
+                    "checked"
+                )
+            if member.get("data_sha256_verified") is not True:
+                raise HistoryImportError(
+                    "refusing: target manifest's own data does not verify, "
+                    "so its identity is unproven"
+                )
+            keepers = [
+                m for m in group["members"]
+                if m["file_id"] != trash_file_id
+                and m.get("data_sha256_verified") is True
+                and m.get("source_matches_raw_receipt") is True
+            ]
+            if not keepers:
+                raise HistoryImportError(
+                    "refusing: no fully verified sibling manifest to keep"
+                )
+            return {"group": group, "member": member, "keeper": keepers[0]}
+    raise HistoryImportError(
+        "target manifest is not part of any duplicate group"
+    )
+
+
+async def resolve_unprovenanced(drive, *, trash_file_id: str) -> dict:
+    """Trash one unprovenanced duplicate manifest after a fresh diagnosis,
+    then re-list to prove the duplicate is gone."""
+    report = await diagnose(drive)
+    plan = plan_trash_unprovenanced(report, trash_file_id=trash_file_id)
+    member = plan["member"]
+    obj = DriveObject(
+        file_id=member["file_id"], name=member["name"],
+        size_bytes=member["size_bytes"], md5=member["md5"],
+        parents=(drive.folders.manifests,),
+    )
+    await drive._trash_file(obj)
+    entries = await list_native_entries(drive)
+    remaining = duplicate_groups(entries)
+    key = (plan["group"]["asset"], plan["group"]["month"])
+    if key in remaining:
+        raise HistoryImportError(
+            "duplicate still present after trash — repair incomplete"
+        )
+    return {
+        "schema_version": "rival-gate-native-repair-v1",
+        "generated_at": datetime.now(UTC).isoformat(),
+        "action": "trashed_unprovenanced_duplicate_manifest",
+        "asset": key[0], "month": key[1],
+        "trashed_file_id": trash_file_id,
+        "trashed_name": member["name"],
+        "trashed_source_archive_sha256": member.get(
+            "manifest_source_archive_sha256"),
+        "keeper_file_id": plan["keeper"]["file_id"],
+        "keeper_name": plan["keeper"]["name"],
+        "keeper_source_archive_sha256": plan["keeper"].get(
+            "manifest_source_archive_sha256"),
+        "trash_recoverable_days": 30,
+        "data_files_touched": False,
+        "remaining_duplicate_groups": len(remaining),
+        "model_approved": False,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Diagnose or repair duplicate Gate native month manifests")
-    parser.add_argument("--mode", choices=("diagnose", "resolve"),
-                        default="diagnose")
+    parser.add_argument(
+        "--mode",
+        choices=("diagnose", "resolve", "resolve-unprovenanced"),
+        default="diagnose")
     parser.add_argument("--trash-manifest-id", default="")
     parser.add_argument(
         "--out", type=Path,
@@ -430,11 +530,14 @@ def main(argv: list[str] | None = None) -> int:
 
         async def worker():
             try:
-                if args.mode == "resolve":
+                if args.mode in ("resolve", "resolve-unprovenanced"):
                     if not args.trash_manifest_id:
                         raise HistoryImportError(
-                            "resolve mode requires --trash-manifest-id")
-                    return await resolve(
+                            "resolve modes require --trash-manifest-id")
+                    if args.mode == "resolve":
+                        return await resolve(
+                            drive, trash_file_id=args.trash_manifest_id)
+                    return await resolve_unprovenanced(
                         drive, trash_file_id=args.trash_manifest_id)
                 return await diagnose(drive)
             finally:

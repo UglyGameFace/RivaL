@@ -33,7 +33,8 @@ def _rows(stamp: str, *, close_b: str = "100") -> bytes:
     ).encode()
 
 
-def _manifest(data: bytes, *, stamp: str) -> tuple[str, bytes]:
+def _manifest(data: bytes, *, stamp: str,
+              provenanced: bool = True) -> tuple[str, bytes]:
     data_sha = hashlib.sha256(data).hexdigest()
     name = f"gate-BTC_USDT-USDT-5m-{MONTH}--{data_sha[:16]}.manifest.json"
     body = {
@@ -41,10 +42,15 @@ def _manifest(data: bytes, *, stamp: str) -> tuple[str, bytes]:
         "data_sha256": data_sha,
         "file": f"gate-BTC_USDT-USDT-5m-{MONTH}--{data_sha[:16]}.ndjson",
         "records": 2,
-        "source_archive_sha256": RAW_SHA,
-        "source_api_recovered_count": 0,
         "first_observed_at": stamp,
     }
+    if provenanced:
+        body["source_archive_sha256"] = RAW_SHA
+        body["source_api_recovered_count"] = 0
+    else:
+        # The other publisher's shape: a generic source key, no Gate
+        # source-archive provenance at all.
+        body["source_sha256"] = RAW_SHA
     return name, (json.dumps(body, sort_keys=True, indent=2) + "\n").encode()
 
 
@@ -69,7 +75,8 @@ class FakeDrive:
 
     DRIVE_URL = "https://www.googleapis.com/drive/v3"
 
-    def __init__(self, *, close_b_second: str = "100"):
+    def __init__(self, *, close_b_second: str = "100",
+                 second_provenanced: bool = True):
         self.folders = SimpleNamespace(
             root="root", history="history", manifests="manifests",
             staging="staging", models=None, reports=None,
@@ -79,7 +86,8 @@ class FakeDrive:
         data_a = _rows("2023-05-01T00:00:00+00:00")
         data_b = _rows("2023-06-01T00:00:00+00:00", close_b=close_b_second)
         name_a, manifest_a = _manifest(data_a, stamp="2023-05-01")
-        name_b, manifest_b = _manifest(data_b, stamp="2023-06-01")
+        name_b, manifest_b = _manifest(
+            data_b, stamp="2023-06-01", provenanced=second_provenanced)
         self._add("manifest-a", name_a, manifest_a, "manifests",
                   created="2023-05-01T00:00:00Z")
         self._add("manifest-b", name_b, manifest_b, "manifests",
@@ -205,3 +213,39 @@ async def test_resolve_refuses_when_content_diverges():
     with pytest.raises(HistoryImportError, match="content diverges"):
         repair.plan_trash(report, trash_file_id="manifest-b")
     assert drive.trashed == []
+
+
+def test_field_differences_pinpoint_the_diverging_field():
+    left = repair.candle_signatures(_rows("2023-05-01T00:00:00+00:00"))
+    changed = repair.candle_signatures(
+        _rows("2023-06-01T00:00:00+00:00", close_b="999"))
+    result = repair.compare_signatures(left, changed)
+    assert result["content_identical"] is False
+    assert result["differing_count"] == 1
+    assert result["field_differences_at_first_difference"] == {
+        "close": ['"100"', '"999"'],
+    }
+
+
+@pytest.mark.asyncio
+async def test_unprovenanced_path_trashes_only_the_unprovenanced_copy():
+    drive = FakeDrive(second_provenanced=False)
+    report = await repair.diagnose(drive)
+    group = report["duplicate_groups"][0]
+    members = {m["file_id"]: m for m in group["members"]}
+    assert members["manifest-a"]["source_matches_raw_receipt"] is True
+    assert members["manifest-b"]["source_matches_raw_receipt"] is False
+    assert members["manifest-b"]["manifest_source_archive_sha256"] is None
+    assert members["manifest-b"]["manifest_generic_source_sha256"] == RAW_SHA
+    # The strict path still refuses: provenance is incomplete.
+    with pytest.raises(HistoryImportError, match="failed verification"):
+        repair.plan_trash(report, trash_file_id="manifest-b")
+    # The provenanced keeper can never be the target on this path.
+    with pytest.raises(HistoryImportError, match="not disproven"):
+        repair.plan_trash_unprovenanced(report, trash_file_id="manifest-a")
+    result = await repair.resolve_unprovenanced(
+        drive, trash_file_id="manifest-b")
+    assert result["action"] == "trashed_unprovenanced_duplicate_manifest"
+    assert result["keeper_file_id"] == "manifest-a"
+    assert drive.trashed == ["manifest-b"]
+    assert result["remaining_duplicate_groups"] == 0

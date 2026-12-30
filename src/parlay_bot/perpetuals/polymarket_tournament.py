@@ -770,7 +770,20 @@ class PolymarketTournamentRecorder:
         whose settlement has landed. Net is computed only for
         'call' and 'would_have_been' rows; 'none' rows take the
         outcome stamp alone so their window's settlement is on
-        the record without inventing a grade."""
+        the record without inventing a grade.
+
+        The pending read only admits rows whose outcome EXISTS
+        in the outcomes table (slug match, direction valid,
+        condition compatible — the same tests the loop below
+        applies as final authority). Rows whose settlement
+        never landed used to consume the per-pass limit in id
+        order: the 2026-12-30 diagnosis showed a permanent
+        unresolvable residue (162 rows in production, the
+        oldest from Dec 3) sitting at the head of the queue —
+        at 5,000 such rows every newer settled row behind them
+        would starve ungraded, silently. Unresolvable rows now
+        cost the grading pass nothing; they stay pending and
+        are re-admitted the moment an outcome lands."""
         with self.store.connect() as conn:
             pending = conn.execute(
                 """SELECT id, slug, condition_id, direction,
@@ -778,6 +791,18 @@ class PolymarketTournamentRecorder:
                           call_issued_at, grading_basis
                    FROM rival_poly_tournament_rows
                    WHERE outcome IS NULL
+                     AND EXISTS (
+                         SELECT 1 FROM rival_polymarket_ai_outcomes o
+                         WHERE o.slug =
+                               rival_poly_tournament_rows.slug
+                           AND o.direction IN ('UP', 'DOWN')
+                           AND (o.condition_id IS NULL
+                                OR rival_poly_tournament_rows.condition_id
+                                   IS NULL
+                                OR CAST(o.condition_id AS TEXT)
+                                   = CAST(
+                                       rival_poly_tournament_rows.condition_id
+                                       AS TEXT)))
                    ORDER BY id
                    LIMIT ?""",
                 (int(limit),),

@@ -219,6 +219,41 @@ def test_failed_legs_block_the_takeover(tmp_path):
     assert verdict["passes"] is False
 
 
+def test_full_period_money_leg_blocks_a_paired_only_winner():
+    # The 2026-12-30 diagnosis scenario, in miniature: the
+    # challenger beats the holder on every shared window (350
+    # paired, +$30.78 vs +$20.33) but its solo calls lose
+    # enough that over the full period it made only +$0.87
+    # against the holder's +$20.33. Paired-only ranking
+    # promoted it; the full-period leg must not.
+    paired = [{
+        "window_start": 1_800_000_000 + (i // 25) * 86400
+        + (i % 25) * 300,
+        "challenger_net": 30.78 / 350, "holder_net": 20.33 / 350,
+        "direction": "UP", "outcome": "UP",
+        "probability_up": None, "market_probability_up": None,
+    } for i in range(350)]
+    verdict = judge_pairing(paired, full={
+        "challenger_total": 0.87, "holder_total": 20.33,
+        "challenger_settled": 392, "holder_settled": 350})
+    assert verdict["legs"]["beats_holder"]["pass"] is True
+    assert verdict["legs"]["full_period_money"]["pass"] is False
+    assert verdict["passes"] is False
+    # The same paired record with a full record that also
+    # wins takes the scope (every other leg already passes
+    # on this construction).
+    verdict = judge_pairing(paired, full={
+        "challenger_total": 25.00, "holder_total": 20.33,
+        "challenger_settled": 392, "holder_settled": 350})
+    assert verdict["legs"]["full_period_money"]["pass"] is True
+    assert verdict["passes"] is True
+    # Without full-period data the leg reports itself
+    # not-applicable rather than inventing a judgement.
+    verdict = judge_pairing(paired)
+    leg = verdict["legs"]["full_period_money"]
+    assert leg["status"] == "not_applicable" and leg["pass"] is True
+
+
 def test_killed_challenger_stops_being_judged(tmp_path):
     store, slots = _store(tmp_path)
     epoch = slots.epoch_window_start()

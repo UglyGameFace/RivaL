@@ -155,7 +155,7 @@ def day_cluster_ci(day_diffs: dict) -> dict | None:
             "centre": _round(centre), "days": len(means)}
 
 
-def judge_pairing(paired: list) -> dict:
+def judge_pairing(paired: list, full: dict | None = None) -> dict:
     """The frozen bar judged on ONE challenger's paired record
     against the current holder in ONE scope. ``paired`` is the
     chronological list of windows where both engines fired and
@@ -164,7 +164,18 @@ def judge_pairing(paired: list) -> dict:
     challenger's ``probability_up`` / ``market_probability_up``
     (either may be None). Pure: the same rows always judge the
     same verdict, and every leg reports its own value so a failed
-    promotion names the leg that failed."""
+    promotion names the leg that failed.
+
+    ``full`` carries each engine's FULL-period record over the
+    same epoch — its own settled total with intentional skips
+    counting $0 — and adds the ``full_period_money`` leg: a
+    challenger whose solo calls lose money the paired record
+    never sees must not take the slot on the paired record
+    alone (2026-12-30 outside diagnosis, reproduced in code:
+    paired-only ranking promoted a challenger at +$0.87 full
+    over an incumbent at +$20.33 full). The live evaluator
+    always supplies ``full``; it is optional only so pure
+    callers can still judge the paired legs on their own."""
     n = len(paired)
     challenger_total = sum(float(row["challenger_net"]) for row in paired)
     holder_total = sum(float(row["holder_net"]) for row in paired)
@@ -237,11 +248,29 @@ def judge_pairing(paired: list) -> dict:
             "market_brier": _round(market_brier),
             "pass": calibration_pass},
     }
+    if full is None:
+        legs["full_period_money"] = {
+            "status": "not_applicable", "pass": True}
+    else:
+        legs["full_period_money"] = {
+            "status": "judged",
+            "challenger_total_cents": _round(
+                float(full["challenger_total"]) * 100, 4),
+            "holder_total_cents": _round(
+                float(full["holder_total"]) * 100, 4),
+            "challenger_settled": int(full["challenger_settled"]),
+            "holder_settled": int(full["holder_settled"]),
+            "pass": float(full["challenger_total"])
+            > float(full["holder_total"])}
     return {
         "paired_settled": n,
         "distinct_days": len(days),
         "challenger_total_net": challenger_total,
         "holder_total_net": holder_total,
+        "full_challenger_total_net": (
+            None if full is None else float(full["challenger_total"])),
+        "full_holder_total_net": (
+            None if full is None else float(full["holder_total"])),
         "challenger_mean_net_cents": (
             challenger_mean * 100 if challenger_mean is not None else None),
         "legs": legs,
@@ -572,7 +601,16 @@ class ScopeTournament:
                         continue  # paired_n <= own settled count
                     paired = self._paired_rows(
                         conn, scope, engine_id, reference, epoch)
-                    verdict = judge_pairing(paired)
+                    verdict = judge_pairing(paired, full={
+                        "challenger_total":
+                            own[engine_id]["total_net"],
+                        "holder_total":
+                            own[reference]["total_net"],
+                        "challenger_settled":
+                            own[engine_id]["settled"],
+                        "holder_settled":
+                            own[reference]["settled"],
+                    })
                     verdict["engine"] = engine_id
                     verdict["reference"] = reference
                     verdicts[engine_id] = verdict
@@ -688,6 +726,8 @@ class ScopeTournament:
         trailing_sum = sum(float(item["net"]) for item in trailing)
         return {
             "settled": settled,
+            "total_net": net_sum,
+            "total_net_cents": _round(net_sum * 100, 4),
             "mean_net": net_sum / settled if settled else None,
             "mean_net_cents": (
                 _round(net_sum / settled * 100, 4) if settled else None),

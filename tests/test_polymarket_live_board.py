@@ -931,14 +931,15 @@ async def test_ping_scope_fires_once_for_a_fresh_decision(tmp_path):
         service.composed_engine = object()
         store.save(LivePolymarketTracker(str(user.id), "BTC", 5, "555", "901", "old"))
         tracker = store.get(str(user.id))
-        # Pin the clock mid-window: the production rule refuses
-        # to ping inside a window's final minute (nothing
-        # actionable left), so a wall-clock `now` made this
-        # test fail whenever it happened to run in that minute
-        # — the long-standing flake documented on PR #1120.
-        base = datetime.now(UTC)
-        start_ts = int(base.timestamp()) // 300 * 300
-        now = datetime.fromtimestamp(start_ts + 120, UTC)
+        # Fixed clock, mid-window: _ping_scope refuses inside
+        # a window's final minute by design, and _ping reads
+        # the REAL clock for the same rule — so a wall-clock
+        # `now` (or even a now pinned relative to it) made
+        # this test fail whenever the suite reached it late in
+        # a window: the long-standing flake documented on PR
+        # #1120. A fixed future window satisfies both clocks
+        # at any execution phase.
+        now = datetime(2030, 1, 1, 0, 2, 0, tzinfo=UTC)
         call = _scope_call(now, decided_ago_s=10)
         service._desk_call = AsyncMock(return_value=call)
         service._desk_state_cache[("BTC", 5)] = ("kept state", None)
@@ -988,12 +989,11 @@ async def test_ping_scope_decision_fresh_beats_the_minute_rule(tmp_path):
         service.composed_engine = object()
         store.save(LivePolymarketTracker(str(user.id), "BTC", 5, "555", "901", "old"))
         tracker = store.get(str(user.id))
-        # Same phase pin as the fresh-decision test above: a
-        # wall-clock `now` in a window's final minute makes
-        # _ping_scope skip by design and flakes this test.
-        base = datetime.now(UTC)
-        start_ts = int(base.timestamp()) // 300 * 300
-        now = datetime.fromtimestamp(start_ts + 120, UTC)
+        # Same fixed clock as the fresh-decision test above:
+        # _ping reads the real clock for its final-minute
+        # rule, so any wall-clock-derived `now` flakes this
+        # test late in a window.
+        now = datetime(2030, 1, 1, 0, 2, 0, tzinfo=UTC)
         call = _scope_call(now, decided_ago_s=90)
         service._desk_call = AsyncMock(return_value=call)
 

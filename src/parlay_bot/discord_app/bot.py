@@ -785,12 +785,12 @@ class RivalDiscordClient(discord.Client):
             passphrase=secret_value(settings.polymarket_clob_api_passphrase),
         )
         self._polybolt_spot_task: asyncio.Task[None] | None = None
-        self.spot_reference = SpotReferenceRecorder(
+        self.spot_ref_recorder = SpotReferenceRecorder(
             self.store,
             throttle_seconds=settings.rival_settlement_index_seconds,
         )
         if settings.rival_polybolt_spot_enabled:
-            self.polybolt_spot.tick_sink = self.spot_reference.note
+            self.polybolt_spot.tick_sink = self.spot_ref_recorder.note
         self._settlement_index_task: asyncio.Task[None] | None = None
         self.kalshi_brti = KalshiBRTI(
             key_id=secret_value(settings.kalshi_api_key_id),
@@ -2734,7 +2734,7 @@ class RivalDiscordClient(discord.Client):
             except Exception:  # noqa: BLE001 - research collection only
                 _LOG.exception("RivaL settlement index flush failed")
             try:
-                await asyncio.to_thread(self.spot_reference.flush)
+                await asyncio.to_thread(self.spot_ref_recorder.flush)
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - research collection only

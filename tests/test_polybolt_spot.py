@@ -162,3 +162,20 @@ def test_recorder_drops_stale_ticks():
         received_at=now, price=3000.0, receipt_sha256="c" * 64,
     ))
     assert recorder.flush() == 0
+
+
+def test_bot_wiring_uses_the_dedicated_attribute():
+    # Regression (2026-12-30): the recorder was first wired to
+    # self.spot_reference, an attribute the composite engine already
+    # owns -- its later assignment silently replaced the recorder,
+    # so the flush loop never reached it and no table was created.
+    # The spot recorder must live on its own attribute end to end.
+    from pathlib import Path
+    bot_src = (
+        Path(__file__).resolve().parents[1]
+        / "src" / "parlay_bot" / "discord_app" / "bot.py"
+    ).read_text()
+    assert "self.spot_ref_recorder = SpotReferenceRecorder(" in bot_src
+    assert "tick_sink = self.spot_ref_recorder.note" in bot_src
+    assert "to_thread(self.spot_ref_recorder.flush)" in bot_src
+    assert "self.spot_reference = SpotReferenceRecorder(" not in bot_src

@@ -52,6 +52,9 @@ from parlay_bot.perpetuals.live_direction import LiveShiftNotice
 from parlay_bot.perpetuals.live_quotes import MAX_QUOTE_AGE
 from parlay_bot.perpetuals.markets import LEGACY_ALERT_ASSETS, LEGACY_ALERT_HORIZONS
 from parlay_bot.perpetuals.pmus_target_calls import MODEL as TARGET_CALL_MODEL
+from parlay_bot.perpetuals.polymarket_composed import (
+    MODEL as COMPOSED_ENGINE_MODEL,
+)
 from parlay_bot.perpetuals.polymarket_research import ContractCall
 from parlay_bot.perpetuals.promotion import multi_summary, promoted_engine
 from parlay_bot.storage.hot import RelationalHotStore
@@ -288,7 +291,21 @@ class AutoHuntStore:
                        qualified INTEGER NOT NULL DEFAULT 0,
                        polymarket INTEGER NOT NULL DEFAULT 0,
                        updated_at TEXT NOT NULL
-                   );"""
+                   );
+                   CREATE TABLE IF NOT EXISTS rival_hunt_blocked (
+                       user_id TEXT NOT NULL DEFAULT '',
+                       forecast_key TEXT NOT NULL,
+                       slug TEXT,
+                       scope_key TEXT,
+                       reason TEXT NOT NULL,
+                       holder TEXT,
+                       first_blocked_at TEXT NOT NULL,
+                       last_blocked_at TEXT NOT NULL
+                   );
+                   CREATE UNIQUE INDEX IF NOT EXISTS
+                       rival_hunt_blocked_key
+                       ON rival_hunt_blocked(
+                           user_id, forecast_key, reason);"""
             )
             prefs_columns = self.store.database.column_names(
                 conn, "rival_hunt_preferences",
@@ -706,6 +723,14 @@ class AutoHuntStore:
             if apply_cooldown and eligible["last_sent_at"] and (
                 now - _instant(eligible["last_sent_at"]) < COOLDOWN
             ):
+                # A cooldown decline used to leave no trace, so
+                # a call that expired inside the cooldown was
+                # indistinguishable from one nobody wanted.
+                # Count it (once per user + candidate).
+                self._record_block_on(
+                    conn, user_id=user_id,
+                    forecast_key=effective_key, reason="cooldown",
+                    now=now)
                 return False
             created = conn.execute(
                 """INSERT INTO rival_hunt_delivery
@@ -727,6 +752,54 @@ class AutoHuntStore:
                     (now.isoformat(), user_id),
                 )
             return True
+
+    def _record_block_on(
+        self, conn, *, user_id: str, forecast_key: str,
+        reason: str, slug: str | None = None,
+        scope_key: str | None = None, holder: str | None = None,
+        now: datetime,
+    ) -> None:
+        """One durable row per (user, candidate, reason) that a
+        delivery did not happen. Repeat declines only advance
+        last_blocked_at — the row's existence is the count, so
+        the delivery path's losses stay countable instead of
+        evaporating with the poll cycle (2026-12-30, on the
+        outside diagnosis's delivery-path item)."""
+        conn.execute(
+            """INSERT INTO rival_hunt_blocked
+                   (user_id, forecast_key, slug, scope_key,
+                    reason, holder, first_blocked_at,
+                    last_blocked_at)
+               VALUES (?,?,?,?,?,?,?,?)
+               ON CONFLICT(user_id, forecast_key, reason)
+               DO UPDATE SET
+                   last_blocked_at=excluded.last_blocked_at,
+                   holder=excluded.holder""",
+            (user_id or "", forecast_key, slug, scope_key,
+             reason, holder, now.isoformat(), now.isoformat()))
+
+    def record_block(
+        self, *, forecast_key: str, reason: str,
+        user_id: str = "", slug: str | None = None,
+        scope_key: str | None = None, holder: str | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        stamp = now or datetime.now(UTC)
+        with self.store.connect() as conn:
+            self._record_block_on(
+                conn, user_id=user_id, forecast_key=forecast_key,
+                reason=reason, slug=slug, scope_key=scope_key,
+                holder=holder, now=stamp)
+
+    def blocked_counts(self) -> dict:
+        """Recorded non-deliveries by reason — the delivery
+        path's losses, counted durably (see _record_block_on)."""
+        with self.store.connect() as conn:
+            rows = conn.execute(
+                """SELECT reason, COUNT(*) AS n
+                   FROM rival_hunt_blocked GROUP BY reason""",
+            ).fetchall()
+        return {str(row["reason"]): int(row["n"]) for row in rows}
 
     def begin_delivery(
         self, user_id: str, candidate: HuntCandidate, *,
@@ -2303,14 +2376,37 @@ class AutoHuntService:
                        ORDER BY id ASC LIMIT 500""",
                     (self._composed_watermark_id,),
                 ).fetchall()
+                holders = {
+                    str(row["scope_key"]): row["holder_engine_id"]
+                    for row in conn.execute(
+                        "SELECT scope_key, holder_engine_id "
+                        "FROM rival_poly_tournament_slots",
+                    ).fetchall()
+                }
             discovered = 0
             for row in rows:
                 self._composed_watermark_id = max(
                     self._composed_watermark_id, int(row["id"]))
                 candidate = _composed_candidate_from_row(row)
-                if candidate is not None and candidate.expires > now:
-                    self._composed_pending[candidate.slug] = candidate
-                    discovered += 1
+                if candidate is None or candidate.expires <= now:
+                    continue
+                # A call DM is a qualified alert only while the
+                # engine that made the call holds the scope's
+                # tournament slot (2026-12-30, the outside
+                # diagnosis's delivery-path item). An empty or
+                # foreign-held slot suppresses the alert, and
+                # the suppression is counted, not silent.
+                scope = f"{candidate.asset}:{candidate.horizon}"
+                holder = holders.get(scope)
+                if holder != COMPOSED_ENGINE_MODEL:
+                    self.store.record_block(
+                        forecast_key=candidate.key,
+                        slug=candidate.slug, scope_key=scope,
+                        reason="slot_not_held", holder=holder,
+                        now=now)
+                    continue
+                self._composed_pending[candidate.slug] = candidate
+                discovered += 1
             if discovered:
                 _LOG.info(
                     "RivaL composed call DM poll new=%d pending=%d",
@@ -2318,10 +2414,36 @@ class AutoHuntService:
         except Exception:  # noqa: BLE001 - fail soft, logged, no sends
             _LOG.warning(
                 "RivaL composed call DM poll unavailable", exc_info=True)
+        expired = [
+            call for call in self._composed_pending.values()
+            if call.expires <= now
+        ]
         self._composed_pending = {
             slug: call for slug, call in self._composed_pending.items()
             if call.expires > now
         }
+        for call in expired:
+            # A call whose window closed with no recorded sent
+            # delivery to anyone is a blocked delivery, counted
+            # durably (its per-user cooldown blocks, if any, are
+            # already on the same ledger).
+            try:
+                with self.store.store.connect() as conn:
+                    sent = conn.execute(
+                        "SELECT 1 FROM rival_hunt_delivery "
+                        "WHERE forecast_key=? AND state='sent' "
+                        "LIMIT 1",
+                        (call.key,),
+                    ).fetchone()
+                if sent is None:
+                    self.store.record_block(
+                        forecast_key=call.key, slug=call.slug,
+                        scope_key=f"{call.asset}:{call.horizon}",
+                        reason="expired_undelivered", now=now)
+            except Exception:  # noqa: BLE001 - counting never breaks the poll
+                _LOG.warning(
+                    "RivaL composed call expiry count failed",
+                    exc_info=True)
         return sorted(
             self._composed_pending.values(),
             key=lambda call: (call.decided_at, call.slug))

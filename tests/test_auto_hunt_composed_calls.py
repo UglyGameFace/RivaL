@@ -67,6 +67,19 @@ def hunt_store(tmp_path):
                    trigger_direction TEXT, entry_price REAL,
                    probability_up REAL, decided_at TEXT,
                    state_detail TEXT, decision TEXT)""")
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS
+               rival_poly_tournament_slots (
+                   scope_key TEXT PRIMARY KEY,
+                   holder_engine_id TEXT)""")
+        for asset in ("BTC", "ETH", "SOL", "XRP"):
+            for horizon in (5, 15, 60):
+                conn.execute(
+                    "INSERT OR IGNORE INTO "
+                    "rival_poly_tournament_slots "
+                    "(scope_key, holder_engine_id) VALUES (?, ?)",
+                    (f"{asset}:{horizon}",
+                     "polymarket-composed-engine-v1"))
     return store
 
 
@@ -289,3 +302,81 @@ def test_cooldown_defers_instead_of_dropping(hunt_store):
             ((datetime.now(UTC) - timedelta(seconds=121)).isoformat(),))
     assert run(service.composed_call_cycle()) == 1
     assert "SOL" in channel.sends[-1].title
+
+
+def _set_holder(store, scope, holder):
+    with store.store.connect() as conn:
+        conn.execute(
+            "UPDATE rival_poly_tournament_slots "
+            "SET holder_engine_id=? WHERE scope_key=?",
+            (holder, scope))
+
+
+def test_call_dm_suppressed_and_counted_when_slot_not_held(
+        hunt_store):
+    # 2026-12-30 delivery-path fix: a composed call DM is a
+    # qualified alert only while the composed engine holds the
+    # scope's tournament slot. An empty or foreign-held slot
+    # suppresses the alert and the suppression is counted.
+    channel = _Channel()
+    service = _service(hunt_store, {1001: channel}, alerts=False)
+    _subscribe_poly(hunt_store, "1001")
+    assert run(service.composed_call_cycle()) == 0  # prime
+    _set_holder(hunt_store, "ETH:5", None)
+    _insert_call(hunt_store)
+    assert run(service.composed_call_cycle()) == 0
+    assert len(channel.sends) == 0
+    assert hunt_store.blocked_counts() == {"slot_not_held": 1}
+    _set_holder(hunt_store, "ETH:5", "some-other-engine")
+    _insert_call(hunt_store, opened_ago=30)
+    assert run(service.composed_call_cycle()) == 0
+    assert hunt_store.blocked_counts() == {"slot_not_held": 2}
+    with hunt_store.store.connect() as conn:
+        holders = [row["holder"] for row in conn.execute(
+            "SELECT holder FROM rival_hunt_blocked "
+            "ORDER BY rowid").fetchall()]
+    assert holders == [None, "some-other-engine"]
+    # Restoring the composed holder lets the next call through.
+    _set_holder(hunt_store, "ETH:5",
+                "polymarket-composed-engine-v1")
+    _insert_call(hunt_store, opened_ago=10)
+    assert run(service.composed_call_cycle()) == 1
+    assert len(channel.sends) == 1
+
+
+def test_cooldown_decline_is_counted_once_per_user_and_call(
+        hunt_store):
+    now = datetime.now(UTC)
+    _subscribe_poly(hunt_store, "1001", now=now)
+    with hunt_store.store.connect() as conn:
+        conn.execute(
+            "UPDATE rival_hunt_subscriptions SET last_sent_at=? "
+            "WHERE user_id='1001'", (now.isoformat(),))
+    slug = _insert_call(hunt_store)
+    candidate = auto_hunt._composed_candidate_from_row({
+        "slug": slug, "asset": "ETH", "horizon": 5,
+        "trigger_direction": "DOWN", "entry_price": 0.68,
+        "probability_up": 0.31, "decided_at": now.isoformat(),
+        "state_detail": "composite_primary:x"})
+    assert candidate is not None
+    assert hunt_store.claim("1001", candidate, now=now) is False
+    assert hunt_store.blocked_counts() == {"cooldown": 1}
+    # A retry inside the same cooldown is the same blocked
+    # delivery, not a new one.
+    assert hunt_store.claim("1001", candidate, now=now) is False
+    assert hunt_store.blocked_counts() == {"cooldown": 1}
+
+
+def test_undelivered_call_is_counted_at_expiry(hunt_store):
+    channel = _Channel()
+    service = _service(hunt_store, {1001: channel}, alerts=False)
+    _subscribe_poly(hunt_store, "1001")
+    now = datetime.now(UTC)
+    assert service._poll_composed_calls(now) == []  # prime
+    _insert_call(hunt_store)
+    pending = service._poll_composed_calls(now)
+    assert len(pending) == 1
+    later = now + timedelta(seconds=400)
+    assert service._poll_composed_calls(later) == []
+    assert hunt_store.blocked_counts() == {
+        "expired_undelivered": 1}

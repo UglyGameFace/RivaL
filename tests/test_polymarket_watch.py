@@ -194,6 +194,19 @@ def test_polymarket_alert_works_without_rival_collector(tmp_path):
                    trigger_direction TEXT, entry_price REAL,
                    probability_up REAL, decided_at TEXT,
                    state_detail TEXT, decision TEXT)""")
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS
+               rival_poly_tournament_slots (
+                   scope_key TEXT PRIMARY KEY,
+                   holder_engine_id TEXT)""")
+        for asset in ("BTC", "ETH", "SOL", "XRP"):
+            for horizon in (5, 15, 60):
+                conn.execute(
+                    "INSERT OR IGNORE INTO "
+                    "rival_poly_tournament_slots "
+                    "(scope_key, holder_engine_id) VALUES (?, ?)",
+                    (f"{asset}:{horizon}",
+                     "polymarket-composed-engine-v1"))
     try:
         assert run(service.cycle()) == 0  # notice only: no DM; poll primed
         assert channel.send.await_count == 0

@@ -142,6 +142,7 @@ from parlay_bot.perpetuals.spike_watch import SpikeWatch
 from parlay_bot.perpetuals.stock_calls import StockCalls
 from parlay_bot.perpetuals.stock_gate import StockGate
 from parlay_bot.perpetuals.stock_learner import StockLearner
+from parlay_bot.perpetuals.stock_learner_v2 import StockLearnerV2
 from parlay_bot.perpetuals.stock_outcomes import StockOutcomeSettler
 from parlay_bot.perpetuals.stock_thresholds import StockThresholdsRecorder
 from parlay_bot.perpetuals.stream_quotes import StreamingBookHub
@@ -830,6 +831,14 @@ class RivalDiscordClient(discord.Client):
         # windows into its own tables and updates itself from the
         # baseline's venue grades. No live behavior or gate effect.
         self.stock_learner = StockLearner(self.store)
+        # Second-generation challenger (shadow only, 2026-12-30):
+        # shrunk-gap recalibrator built from the Phase 1
+        # measurements. Mirrors the same baseline windows into
+        # its OWN tables alongside v1 (v1 keeps running
+        # untouched) and updates itself from the same grades.
+        # No live behavior or gate effect; its gate count starts
+        # fresh from its first shadow day.
+        self.stock_learner_v2 = StockLearnerV2(self.store)
         # Call-source switch machinery (2026-12-10): per-scope
         # source resolution + automatic fallback for a future
         # learner promotion. Disarmed unless the
@@ -2879,6 +2888,7 @@ class RivalDiscordClient(discord.Client):
         await asyncio.to_thread(self.stock_outcomes.initialize)
         await asyncio.to_thread(self.stock_gate.initialize)
         await asyncio.to_thread(self.stock_learner.initialize)
+        await asyncio.to_thread(self.stock_learner_v2.initialize)
         async with httpx.AsyncClient(
                 timeout=httpx.Timeout(30.0),
                 transport=healing_transport("stock recorder")) as client:
@@ -2990,6 +3000,28 @@ class RivalDiscordClient(discord.Client):
                                     _LOG.info(
                                         "RivaL stock learner receipt=%s",
                                         lreceipt)
+                            # V2 shadow issuance mirrors the same
+                            # window into its own tables; v1 above
+                            # is untouched. Failure-isolated like
+                            # every shadow step.
+                            try:
+                                from parlay_bot.perpetuals.stock_calls import window_label
+                                v2receipt = await \
+                                    self.stock_learner_v2.issue_shadow(
+                                        now=now,
+                                        window_label=window_label(
+                                            day, window))
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:  # noqa: BLE001 - shadow
+                                _LOG.exception(
+                                    "RivaL stock learner v2 issuance"
+                                    " failed")
+                            else:
+                                if v2receipt.get("issued"):
+                                    _LOG.info(
+                                        "RivaL stock learner v2"
+                                        " receipt=%s", v2receipt)
                 try:
                     after_close = now.astimezone(ET).time() >= \
                         session_close(day)
@@ -3023,6 +3055,21 @@ class RivalDiscordClient(discord.Client):
                             _LOG.info(
                                 "RivaL stock learner update receipt=%s",
                                 lreceipt)
+                # V2 self-learning step, same isolation as v1's.
+                if self.settings.rival_stock_learner_enabled:
+                    try:
+                        v2receipt = await asyncio.to_thread(
+                            self.stock_learner_v2.learn, now=now)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001 - shadow only
+                        _LOG.exception(
+                            "RivaL stock learner v2 update failed")
+                    else:
+                        if v2receipt.get("updated_calls"):
+                            _LOG.info(
+                                "RivaL stock learner v2 update"
+                                " receipt=%s", v2receipt)
                 # Call-source fallback watch: only entered when a
                 # scope is armed to the learner (the setting is
                 # non-empty). With the default empty setting this

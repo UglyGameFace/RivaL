@@ -123,6 +123,10 @@ from parlay_bot.perpetuals.pmus_weather_gate import PmusWeatherGate
 from parlay_bot.perpetuals.pmus_weather_outcomes import (
     PmusWeatherOutcomeSettler,
 )
+from parlay_bot.perpetuals.polybolt_spot import (
+    PolyBoltSpot,
+    SpotReferenceRecorder,
+)
 from parlay_bot.perpetuals.polybolt_twap import PolyBoltTWAP
 from parlay_bot.perpetuals.polymarket_research import PolymarketResearch
 from parlay_bot.perpetuals.pooled_model import PooledModelSet
@@ -770,6 +774,23 @@ class RivalDiscordClient(discord.Client):
                     receipt_sha256=tick.receipt_sha256,
                 ))
             self.polybolt.tick_sink = _record_polybolt_tick
+        # Shadow spot reference (2026-12-30): a second PolyBolt
+        # connection carrying the Pyth spot stream, recorded to its
+        # own table for basis measurement. Collection only -- no
+        # live path reads it, and it is never a settlement or
+        # strike source (see polybolt_spot's module docstring).
+        self.polybolt_spot = PolyBoltSpot(
+            api_key=secret_value(settings.polymarket_clob_api_key),
+            secret=secret_value(settings.polymarket_clob_api_secret),
+            passphrase=secret_value(settings.polymarket_clob_api_passphrase),
+        )
+        self._polybolt_spot_task: asyncio.Task[None] | None = None
+        self.spot_reference = SpotReferenceRecorder(
+            self.store,
+            throttle_seconds=settings.rival_settlement_index_seconds,
+        )
+        if settings.rival_polybolt_spot_enabled:
+            self.polybolt_spot.tick_sink = self.spot_reference.note
         self._settlement_index_task: asyncio.Task[None] | None = None
         self.kalshi_brti = KalshiBRTI(
             key_id=secret_value(settings.kalshi_api_key_id),
@@ -1234,6 +1255,8 @@ class RivalDiscordClient(discord.Client):
                 ("Perpetual data", self._perp_task),
                 ("Model evaluation", self._shadow_task),
                 ("Polymarket oracle", self._polybolt_task),
+                ("Polymarket spot reference (Pyth)",
+                 self._polybolt_spot_task),
                 ("Kalshi learning", self._kalshi_research_task),
                 ("Convergence quotes", self._convergence_task),
                 ("Settlement index recorder", self._settlement_index_task),
@@ -1897,6 +1920,19 @@ class RivalDiscordClient(discord.Client):
         if self.settings.rival_convergence_quotes_enabled and self._convergence_task is None:
             self._convergence_task = self._spawn_worker(
                 self._convergence_quote_loop(), name="rival-convergence-quote-collection",
+            )
+        if (
+            self.settings.rival_polybolt_spot_enabled
+            and self.polybolt_spot.configured
+            and self._polybolt_spot_task is None
+        ):
+            self._polybolt_spot_task = self._spawn_worker(
+                self.polybolt_spot.run(),
+                name="rival-read-only-polybolt-spot-pyth",
+            )
+            _LOG.info(
+                "RivaL PolyBolt spot (Pyth) shadow recorder started; "
+                "collection only, no live path reads it"
             )
         if self.settings.rival_polybolt_recorder_enabled and self._settlement_index_task is None:
             self._settlement_index_task = self._spawn_worker(
@@ -2697,6 +2733,12 @@ class RivalDiscordClient(discord.Client):
                 raise
             except Exception:  # noqa: BLE001 - research collection only
                 _LOG.exception("RivaL settlement index flush failed")
+            try:
+                await asyncio.to_thread(self.spot_reference.flush)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - research collection only
+                _LOG.exception("RivaL spot reference flush failed")
             await asyncio.sleep(self.settings.rival_settlement_index_seconds)
 
     async def _n1_collection_loop(self) -> None:

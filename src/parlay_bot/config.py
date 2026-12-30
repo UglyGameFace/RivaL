@@ -264,6 +264,12 @@ class Settings(BaseSettings):
     # Three CLOB credentials are used ONLY for the read-only live WS auth.
     # Never use a private wallet key or create/place any trading orders.
     rival_polybolt_enabled: bool = Field(default=True)
+    # Shadow spot reference (2026-12-30): the PolyBolt spot channel
+    # with the Pyth provider, recorded only -- never a settlement
+    # substitute, never a strike source, no model reads it. Exists
+    # because the Chainlink TWAP channel is key-gated; this stream
+    # is served under the same CLOB credentials with no extra key.
+    rival_polybolt_spot_enabled: bool = Field(default=True)
 
     # Engine rebuild S5/S6: the composed engine (Desk trigger proposes,
     # full-context learner decides, disagreements recorded as vetoes)

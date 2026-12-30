@@ -29,11 +29,20 @@ unified rows, judged with Phase 2's per-scope discipline.
   >= 150 paired settled (the house settled floor,
   ``MIN_PROSPECTIVE_SETTLED`` — stricter than §2.6's 100, so the
   §2.6 count floor is met by construction); >= 7 distinct UTC
-  days (§2.6); the challenger's mean net is strictly above
-  +5c/call (the house money bar); the challenger's total net
+  days (§2.6); the challenger's mean net is positive (the
+  money leg as reconciled 2026-12-30 with the owner's
+  2026-12-24 earning-bar amendment: positive money is the
+  gate, judged with the interval and halves legs; +5c/call
+  is reported on the leg as a 'strong' label, never a gate);
+  the challenger's total net
   beats the holder's total on the same windows (§2.6's
   beat-the-incumbent leg, and the brief's same-set total-money
-  leg — one comparison on a paired set); both chronological
+  leg — one comparison on a paired set); the challenger ALSO
+  beats the holder's full-period total over the epoch, its
+  own record with intentional skips at $0 (the
+  full_period_money leg, added 2026-12-30 — paired-only
+  ranking could promote a challenger whose solo calls lost
+  money the pairing never sees); both chronological
   halves of the challenger's paired record are positive (§2.6);
   the day-clustered 95% interval of the paired difference
   (challenger net - holder net, clustered by UTC day, the
@@ -109,12 +118,18 @@ MIN_PAIRED_SETTLED = MIN_PROSPECTIVE_SETTLED
 # §2.6's distinct-days floor for a paired record.
 MIN_DISTINCT_DAYS = 7
 
-# The house money bar (SPEC frozen rules): strictly above
-# +5c/call after fees is a money engine; 0 to +5c is PROVING
-# only; negative on a large sample is killed for the scope.
-# Row nets are dollars (payout - entry - fee), so the bar is
-# 0.05 dollars per call.
-MONEY_BAR_MEAN_NET = 0.05
+# The money labels (owner amendment 2026-12-24, reconciled
+# into the takeover test 2026-12-30 on the owner's order to
+# follow the outside diagnosis): the earning bar's money
+# content is POSITIVE money judged with the day-clustered
+# interval and both-halves legs — +5c/call is a 'strong'
+# LABEL on a record, never a gate. Row nets are dollars
+# (payout - entry - fee), so the label line is 0.05 dollars
+# per call. Before this reconciliation the money_bar leg
+# demanded > +5c as a takeover condition, which contradicted
+# the amendment: a +2.80c challenger beating a +0.81c holder
+# over 350 shared windows failed on this leg alone.
+STRONG_LABEL_MEAN_NET = 0.05
 
 # §2.6's decay ruler: break-even judged on the trailing this-many
 # graded calls.
@@ -228,9 +243,12 @@ def judge_pairing(paired: list, full: dict | None = None) -> dict:
             "value_cents": _round(
                 challenger_mean * 100 if challenger_mean is not None
                 else None, 4),
-            "floor_cents": MONEY_BAR_MEAN_NET * 100,
+            "floor_cents": 0.0,
             "pass": challenger_mean is not None
-            and challenger_mean > MONEY_BAR_MEAN_NET},
+            and challenger_mean > 0,
+            "strong_floor_cents": STRONG_LABEL_MEAN_NET * 100,
+            "strong": challenger_mean is not None
+            and challenger_mean > STRONG_LABEL_MEAN_NET},
         "beats_holder": {
             "challenger_total_cents": _round(challenger_total * 100, 4),
             "holder_total_cents": _round(holder_total * 100, 4),

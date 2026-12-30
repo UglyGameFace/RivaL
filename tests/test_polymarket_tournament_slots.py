@@ -119,11 +119,19 @@ def test_challenger_takes_only_the_scope_it_earned(tmp_path):
     _paired_block(store, scope="BTC:5", first_engine=BASE_ENGINE,
                   first_net=0.10, second_engine=INCUMBENT_ENGINE_ID,
                   second_net=-0.02, epoch=epoch)
-    # ETH:5 — the same challenger is merely fine there (+3c):
-    # the money leg fails, so the scope stays with the incumbent.
+    # ETH:5 — the same challenger is merely fine on the shared
+    # windows (+3c against the incumbent's +1c): after the
+    # 2026-12-30 reconciliation the money leg passes (positive
+    # money is the gate; +5c is only a 'strong' label). But the
+    # incumbent's FULL record in this scope is far stronger —
+    # 100 solo windows at +10c the challenger never contested —
+    # so the full-period leg keeps the scope with the incumbent.
     _paired_block(store, scope="ETH:5", first_engine=BASE_ENGINE,
                   first_net=0.03, second_engine=INCUMBENT_ENGINE_ID,
                   second_net=0.01, epoch=epoch)
+    for j in range(100):
+        _seed(store, scope="ETH:5", engine=INCUMBENT_ENGINE_ID,
+              window_start=epoch + 7 * 86400 + j * 300, net=0.10)
     results = slots.evaluate_once()
     assert results["BTC:5"]["transition"] == "promotion"
     assert results["BTC:5"]["holder_after"] == BASE_ENGINE
@@ -131,7 +139,8 @@ def test_challenger_takes_only_the_scope_it_earned(tmp_path):
     assert results["ETH:5"]["holder_after"] == INCUMBENT_ENGINE_ID
     verdict = results["ETH:5"]["verdicts"][BASE_ENGINE]
     assert verdict["passes"] is False
-    assert verdict["legs"]["money_bar"] is False
+    assert verdict["legs"]["money_bar"] is True
+    assert verdict["legs"]["full_period_money"] is False
     assert slots.current_holder("BTC:5") == BASE_ENGINE
     assert slots.current_holder("ETH:5") == INCUMBENT_ENGINE_ID
     for scope in ALL_SCOPES:
@@ -159,19 +168,38 @@ def test_challenger_takes_only_the_scope_it_earned(tmp_path):
 
 
 def test_failed_legs_block_the_takeover(tmp_path):
-    # Money leg: a +3c mean never takes a scope, however clean
-    # the rest of the record.
+    # Money leg (reconciled 2026-12-30 with the owner's
+    # 2026-12-24 amendment): the gate is POSITIVE paired money;
+    # +5c/call is a 'strong' label on the leg, never a gate. A
+    # negative mean never takes a scope, however clean the rest
+    # of the record.
     paired = [{
         "window_start": 1_800_000_000 + (i // 25) * 86400 + (i % 25) * 300,
-        "challenger_net": 0.03, "holder_net": -0.05,
+        "challenger_net": -0.03, "holder_net": -0.05,
         "direction": "UP", "outcome": "UP",
         "probability_up": None, "market_probability_up": None,
     } for i in range(175)]
     verdict = judge_pairing(paired)
     assert verdict["passes"] is False
     assert verdict["legs"]["money_bar"]["pass"] is False
+    assert verdict["legs"]["money_bar"]["strong"] is False
     assert verdict["legs"]["beats_holder"]["pass"] is True
     assert verdict["legs"]["paired_difference_ci"]["pass"] is True
+    # A +3c mean passes the money gate and is NOT labelled
+    # strong; a +8c mean carries the strong label. (The
+    # pre-reconciliation rule failed the +3c record on this
+    # leg alone — the outside diagnosis's +2.80c case.)
+    for mean, strong in ((0.03, False), (0.08, True)):
+        paired = [{
+            "window_start": 1_800_000_000 + (i // 25) * 86400
+            + (i % 25) * 300,
+            "challenger_net": mean, "holder_net": -0.05,
+            "direction": "UP", "outcome": "UP",
+            "probability_up": None, "market_probability_up": None,
+        } for i in range(175)]
+        verdict = judge_pairing(paired)
+        assert verdict["legs"]["money_bar"]["pass"] is True
+        assert verdict["legs"]["money_bar"]["strong"] is strong
     # Halves leg: a record that lost its first half has not
     # passed, even at a strong overall mean.
     paired = [{

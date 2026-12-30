@@ -592,6 +592,30 @@ def test_grading_update_casts_float_case_arms(tmp_path):
     assert "outcome = CASE id WHEN ? THEN ?" in sql
 
 
+def test_unresolvable_rows_cannot_starve_grading(tmp_path):
+    # 2026-12-30 diagnosis: the grading pass read pending rows
+    # oldest-first under a per-pass limit, so a residue of rows
+    # whose outcomes never landed would eventually fill the
+    # whole window and leave newer SETTLED rows ungraded. Six
+    # unresolvable calls ahead of one resolvable call, graded
+    # with a limit of 2: the settled row must still grade.
+    store, challenger, _engine, tournament = _store(tmp_path)
+    for i in range(6):
+        _call(challenger, slug=_slug(start=WS + i * 900),
+              start=WS + i * 900)
+    _call(challenger, slug=_slug(start=WS + 6 * 900),
+          start=WS + 6 * 900)
+    tournament.record_pending()
+    _outcome(store, slug=_slug(start=WS + 6 * 900), direction="UP")
+    counts = {"graded": 0}
+    tournament._grade_pending(counts, 2)
+    assert counts["graded"] >= 1
+    graded = [row for row in _rows(store, "trigger-base")
+              if row["outcome"] == "UP"]
+    assert len(graded) == 1
+    assert graded[0]["slug"] == _slug(start=WS + 6 * 900)
+
+
 def test_pending_grading_index_exists(tmp_path):
     store, _challenger, _engine, _tournament = _store(tmp_path)
     with store.connect() as conn:

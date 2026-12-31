@@ -2539,6 +2539,27 @@ class AutoHuntService:
                         "FROM rival_poly_tournament_slots",
                     ).fetchall()
                 }
+                # The authoritative call record's holder for each
+                # candidate's own window, resolved as of that
+                # window's open (call-record part 4, 2026-12-31):
+                # the gate judges the window by who held the
+                # slot when it opened, so a promotion mid-window
+                # never retroactively qualifies or disqualifies
+                # its calls. Windows the sweep has not synced
+                # yet fall back to the slots table's current
+                # holder — the pre-record behavior.
+                records = {
+                    (str(row["asset"]), int(row["horizon"]),
+                     int(row["window_start"])):
+                        row["holder_engine_id"]
+                    for row in conn.execute(
+                        "SELECT asset, horizon, window_start, "
+                        "holder_engine_id FROM rival_call_record "
+                        "WHERE venue='polymarket' "
+                        "AND window_start >= ?",
+                        (int(now.timestamp()) - 86400,),
+                    ).fetchall()
+                }
             discovered = 0
             for row in rows:
                 self._composed_watermark_id = max(
@@ -2553,7 +2574,10 @@ class AutoHuntService:
                 # foreign-held slot suppresses the alert, and
                 # the suppression is counted, not silent.
                 scope = f"{candidate.asset}:{candidate.horizon}"
-                holder = holders.get(scope)
+                record_key = (
+                    candidate.asset, int(candidate.horizon),
+                    int(candidate.issued.timestamp()))
+                holder = records.get(record_key, holders.get(scope))
                 if holder != COMPOSED_ENGINE_MODEL:
                     self.store.record_block(
                         forecast_key=candidate.key,

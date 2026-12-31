@@ -532,3 +532,59 @@ def test_slot_block_is_noted_on_the_call_record(hunt_store):
     assert record["sent_count"] == 0
     assert json.loads(record["blocked_reasons_json"]) == {
         "slot_not_held": 1}
+
+
+# ---- the DM gate reads the holder from the call record (part 4) --
+
+def _record_holder(store, holder):
+    """Write the authoritative record's holder for the window
+    of the most recently inserted composed call."""
+    with store.store.connect() as conn:
+        slug = conn.execute(
+            "SELECT slug FROM rival_poly_composed_decisions "
+            "ORDER BY id DESC LIMIT 1").fetchone()["slug"]
+        asset, horizon = conn.execute(
+            "SELECT asset, horizon FROM "
+            "rival_poly_composed_decisions "
+            "ORDER BY id DESC LIMIT 1").fetchone()
+        window_start = int(slug.rsplit("-", 1)[1])
+        conn.execute(
+            """INSERT INTO rival_call_record
+               (venue, asset, horizon, window_start, slug,
+                holder_engine_id, updated_at)
+               VALUES ('polymarket', ?, ?, ?, ?, ?, ?)""",
+            (asset, horizon, window_start, slug, holder,
+             datetime.now(UTC).isoformat()))
+
+
+def test_gate_follows_the_record_over_the_slots_table(hunt_store):
+    # The slots table says the composed engine holds ETH:5
+    # (the fixture default), but the record for this call's
+    # window — resolved as of the window's open — names
+    # another holder: the DM is suppressed. A promotion after
+    # the window opened does not qualify its calls.
+    channel = _Channel()
+    service = _service(hunt_store, {1001: channel}, alerts=False)
+    _subscribe_poly(hunt_store, "1001")
+    assert run(service.composed_call_cycle()) == 0  # prime
+    _insert_call(hunt_store)
+    _record_holder(hunt_store, "some-other-engine")
+    assert run(service.composed_call_cycle()) == 0
+    assert len(channel.sends) == 0
+    assert hunt_store.blocked_counts() == {"slot_not_held": 1}
+
+
+def test_gate_follows_the_record_when_slots_table_is_empty(
+        hunt_store):
+    # The reverse: the slot is empty NOW, but the composed
+    # engine held it when this window opened — the record
+    # qualifies the call and the DM goes out.
+    channel = _Channel()
+    service = _service(hunt_store, {1001: channel}, alerts=False)
+    _subscribe_poly(hunt_store, "1001")
+    assert run(service.composed_call_cycle()) == 0  # prime
+    _set_holder(hunt_store, "ETH:5", None)
+    _insert_call(hunt_store)
+    _record_holder(hunt_store, auto_hunt.COMPOSED_ENGINE_MODEL)
+    assert run(service.composed_call_cycle()) == 1
+    assert len(channel.sends) == 1

@@ -149,12 +149,13 @@ async def test_board_lists_only_found_markets_with_real_lines(store):
     assert hourly[0]["line"] == 99_000.0
     assert hourly[0]["up_price"] == 0.50
     # The Kalshi frame carries the ladder's strikes near the
-    # price, each with its own real line. (The Polymarket hourly
-    # window also ends at 5:00 PM ET and is listed beside them.)
+    # price, each with its own real line — and nothing else: the
+    # Polymarket hourly window also ends at 5:00 PM ET, but it is
+    # a different duration's market and is never substituted in.
     close_frame = frames["kalshi_close"]["markets"]
-    assert close_frame[0]["venue"] == "polymarket"
     ladder = [entry for entry in close_frame
               if entry["venue"] == "kalshi"]
+    assert len(close_frame) == len(ladder)
     assert [entry["line"] for entry in ladder] == [
         97_000.0, 98_000.0, 99_000.0, 100_000.0, 101_000.0,
         102_000.0, 103_000.0]
@@ -163,6 +164,102 @@ async def test_board_lists_only_found_markets_with_real_lines(store):
     # ladder does not expire then): it lists no market rather than
     # inventing one.
     assert frames["5m"]["markets"] == []
+    # The stub answers only the hourly window. The 15-minute
+    # preset's own horizon is 15 minutes, so it lists nothing —
+    # and the 4-hour frame lists nothing either, even though its
+    # settle is an hour boundary the hourly window ends at.
+    assert frames["15m"]["markets"] == []
+    assert frames["4h"]["markets"] == []
+
+
+@pytest.mark.asyncio
+async def test_board_presets_keep_their_own_duration_at_a_shared_settle(
+        store):
+    # 20:55Z: the 5-minute, 15-minute and hourly presets all
+    # resolve to the same settle (21:00Z) — the collision behind
+    # the owner's 2:55 PM ET report. Each preset must still carry
+    # its OWN duration's market, with that market's own line.
+    moment = datetime(2026, 12, 30, 20, 55, tzinfo=UTC)
+    closes = closes_around(100_000.0, per_minute_sigma=0.002)
+    box = RefBox(price=100_000.0, closes=closes, now=moment)
+
+    async def poly(asset, horizon, *, opened):
+        return SimpleNamespace(
+            price_to_beat=100_000.0 + horizon, up_ask=0.50,
+            down_ask=0.52)
+
+    shared_settle = preset_settle("15m", now=moment)
+    assert preset_settle("5m", now=moment) == shared_settle
+    assert preset_settle("1h", now=moment) == shared_settle
+
+    async def series(ticker):
+        return kalshi_ladder(99_500.0, close=shared_settle)
+
+    eng = make_engine(store, box, polymarket_market=poly,
+                      kalshi_series_markets=series)
+    board = await eng.market_board(now=moment)
+    frames = {frame["id"]: frame
+              for frame in board["assets"]["BTC"]["timeframes"]}
+
+    def poly_entries(preset_id):
+        return [m for m in frames[preset_id]["markets"]
+                if m["venue"] == "polymarket"]
+
+    five, fifteen, hourly = (poly_entries("5m"),
+                             poly_entries("15m"),
+                             poly_entries("1h"))
+    assert len(five) == len(fifteen) == len(hourly) == 1
+    assert five[0]["ref"].startswith("btc-updown-5m-")
+    assert fifteen[0]["ref"].startswith("btc-updown-15m-")
+    assert hourly[0]["ref"].startswith("btc-updown-1h-")
+    # Each entry's line is its own window's line.
+    assert five[0]["line"] == 100_005.0
+    assert fifteen[0]["line"] == 100_015.0
+    assert hourly[0]["line"] == 100_060.0
+    # The hourly Kalshi ladder expiring at the shared settle is
+    # the hourly preset's own market — and no other preset's.
+    for preset_id in ("5m", "15m", "4h"):
+        assert [m for m in frames[preset_id]["markets"]
+                if m["venue"] == "kalshi"] == []
+    one_hour_kalshi = [m for m in frames["1h"]["markets"]
+                       if m["venue"] == "kalshi"]
+    assert len(one_hour_kalshi) == 1
+    assert one_hour_kalshi[0]["line"] == 99_500.0
+    # The 4-hour preset and the Kalshi close never borrow the
+    # hourly Polymarket window that ends at their settles.
+    assert poly_entries("4h") == []
+    assert poly_entries("kalshi_close") == []
+
+
+@pytest.mark.asyncio
+async def test_board_never_substitutes_another_durations_market(store):
+    # The owner's case: at a shared settle, only the hourly
+    # Polymarket window answers. The 15-minute preset must list
+    # nothing — never the hourly market under a 15-minute pick.
+    moment = datetime(2026, 12, 30, 20, 55, tzinfo=UTC)
+    closes = closes_around(100_000.0, per_minute_sigma=0.002)
+    box = RefBox(price=100_000.0, closes=closes, now=moment)
+
+    async def poly(asset, horizon, *, opened):
+        if horizon != 60:
+            return None
+        return SimpleNamespace(price_to_beat=99_000.0, up_ask=0.50,
+                               down_ask=0.52)
+
+    async def series(ticker):
+        return []
+
+    eng = make_engine(store, box, polymarket_market=poly,
+                      kalshi_series_markets=series)
+    board = await eng.market_board(now=moment)
+    frames = {frame["id"]: frame
+              for frame in board["assets"]["BTC"]["timeframes"]}
+    assert frames["15m"]["markets"] == []
+    assert frames["5m"]["markets"] == []
+    hourly = frames["1h"]["markets"]
+    assert len(hourly) == 1
+    assert hourly[0]["venue"] == "polymarket"
+    assert hourly[0]["ref"].startswith("btc-updown-1h-")
 
 
 # ---------------------------------------------------------------------------

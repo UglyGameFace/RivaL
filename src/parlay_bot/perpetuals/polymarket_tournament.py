@@ -379,6 +379,58 @@ class PolymarketTournamentRecorder:
                         idx_poly_tournament_rows_pending
                         ON rival_poly_tournament_rows(id)
                         WHERE outcome IS NULL;
+                    CREATE TABLE IF NOT EXISTS
+                        rival_call_record (
+                        venue TEXT NOT NULL,
+                        asset TEXT NOT NULL,
+                        horizon INTEGER NOT NULL,
+                        window_start INTEGER NOT NULL,
+                        slug TEXT,
+                        condition_id TEXT,
+                        holder_engine_id TEXT,
+                        state TEXT,
+                        state_detail TEXT,
+                        direction TEXT,
+                        entry_price DOUBLE PRECISION,
+                        probability_up DOUBLE PRECISION,
+                        decided_at TEXT,
+                        call_issued_at TEXT,
+                        grading_basis TEXT,
+                        source_ref TEXT,
+                        outcome TEXT,
+                        fee DOUBLE PRECISION,
+                        net DOUBLE PRECISION,
+                        sent_count INTEGER NOT NULL DEFAULT 0,
+                        first_sent_at TEXT,
+                        blocked_reasons_json TEXT,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY(venue, asset, horizon,
+                                    window_start)
+                    );
+                    -- The slot tables are owned semantically by
+                    -- polymarket_tournament_slots; the recorder
+                    -- reads them for the call record, so it
+                    -- ensures they exist (identical DDL, both
+                    -- initializers idempotent) rather than
+                    -- depending on initialization order.
+                    CREATE TABLE IF NOT EXISTS
+                        rival_poly_tournament_slots (
+                        scope_key TEXT PRIMARY KEY,
+                        holder_engine_id TEXT,
+                        updated_at TEXT NOT NULL,
+                        last_evaluated_at TEXT,
+                        evidence_json TEXT NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS
+                        rival_poly_tournament_slot_log (
+                        id {auto_id},
+                        scope_key TEXT NOT NULL,
+                        kind TEXT NOT NULL,
+                        from_holder TEXT,
+                        to_holder TEXT,
+                        at TEXT NOT NULL,
+                        evidence_json TEXT NOT NULL
+                    );
                 """)
                 stamp = datetime.now(UTC).isoformat()
                 for key, engine in registrations():
@@ -425,7 +477,7 @@ class PolymarketTournamentRecorder:
         projected_at = datetime.now(UTC).isoformat()
         counts = {"projected": 0, "incumbent": 0, "trigger_fired": 0,
                   "trigger_no_fire": 0, "learner_direction": 0,
-                  "graded": 0, "unscopable": 0}
+                  "graded": 0, "unscopable": 0, "call_record": 0}
         self._project_incumbent(counts, limit, projected_at)
         for engine in ENGINES:
             if engine.role != "challenger" \
@@ -449,6 +501,7 @@ class PolymarketTournamentRecorder:
         counts["projected"] = (
             counts["incumbent"] + counts["trigger_fired"]
             + counts["trigger_no_fire"] + counts["learner_direction"])
+        self._sync_call_record(counts, now_epoch)
         return counts
 
     @staticmethod
@@ -894,6 +947,126 @@ class PolymarketTournamentRecorder:
                 counts["graded"] += cur.rowcount
 
     # ---- per-scope reads (never pooled) ------------------------------
+
+    def _sync_call_record(self, counts, now_epoch):
+        """Mirror the slot holder's projected row for every
+        recent window into rival_call_record — the one
+        authoritative record of the selected model per venue,
+        coin and window that the Desk, Discord and grading
+        read (the outside diagnosis's structural item,
+        2026-12-30).
+
+        The holder is resolved as of each window's open from
+        the slot log, so a later promotion never rewrites who
+        held a past window. Windows re-derive over a rolling
+        48 hours, so a grade landing after projection reaches
+        the record on a later pass; the upsert is idempotent. A window whose slot is empty —
+        or whose holder projected nothing — is recorded with
+        no decision fields: the absence is itself the record
+        (no qualified winner, no qualified alert). Dispatch
+        fields (sent_count and friends) belong to the hunt
+        store and are never written here."""
+        floor = int(now_epoch) - 48 * 3600
+        with self.store.connect() as conn:
+            holders = {
+                row["scope_key"]: row["holder_engine_id"]
+                for row in conn.execute(
+                    """SELECT scope_key, holder_engine_id
+                       FROM rival_poly_tournament_slots""",
+                ).fetchall()
+            }
+            log: dict[str, list] = {}
+            for row in conn.execute(
+                """SELECT scope_key, from_holder, to_holder, at
+                   FROM rival_poly_tournament_slot_log
+                   ORDER BY scope_key, at, id""",
+            ).fetchall():
+                log.setdefault(row["scope_key"], []).append(row)
+            rows = conn.execute(
+                """SELECT * FROM rival_poly_tournament_rows
+                   WHERE window_start >= ?
+                   ORDER BY window_start, scope_key""",
+                (floor,),
+            ).fetchall()
+
+            def holder_at(scope, at_text):
+                entries = log.get(scope) or []
+                chosen = None
+                for entry in entries:
+                    if entry["at"] <= at_text:
+                        chosen = entry["to_holder"]
+                    else:
+                        break
+                if chosen is not None:
+                    return chosen
+                if entries:
+                    return entries[0]["from_holder"]
+                return holders.get(scope)
+
+            windows: dict[tuple, list] = {}
+            for row in rows:
+                windows.setdefault(
+                    (row["scope_key"], int(row["window_start"])),
+                    []).append(row)
+            stamp = datetime.now(UTC).isoformat()
+            synced = 0
+            for (scope, window_start), group in windows.items():
+                opened = datetime.fromtimestamp(
+                    window_start, UTC).isoformat()
+                holder = holder_at(scope, opened)
+                mine = next(
+                    (r for r in group
+                     if r["engine_id"] == holder), None)
+                first = group[0]
+                if mine is None:
+                    values = (
+                        "polymarket", first["asset"],
+                        int(first["horizon"]), window_start,
+                        None, None, holder, None, None, None,
+                        None, None, None, None, None, None,
+                        None, None, None, stamp)
+                else:
+                    values = (
+                        "polymarket", mine["asset"],
+                        int(mine["horizon"]), window_start,
+                        mine["slug"], mine["condition_id"], holder,
+                        mine["state"], mine["state_detail"],
+                        mine["direction"], mine["entry_price"],
+                        mine["probability_up"], mine["decided_at"],
+                        mine["call_issued_at"],
+                        mine["grading_basis"], mine["source_ref"],
+                        mine["outcome"], mine["fee"], mine["net"],
+                        stamp)
+                conn.execute(
+                    """INSERT INTO rival_call_record
+                       (venue, asset, horizon, window_start, slug,
+                        condition_id, holder_engine_id, state,
+                        state_detail, direction, entry_price,
+                        probability_up, decided_at, call_issued_at,
+                        grading_basis, source_ref, outcome, fee,
+                        net, updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                       ON CONFLICT(venue, asset, horizon, window_start)
+                       DO UPDATE SET
+                           slug=excluded.slug,
+                           condition_id=excluded.condition_id,
+                           holder_engine_id=
+                               excluded.holder_engine_id,
+                           state=excluded.state,
+                           state_detail=excluded.state_detail,
+                           direction=excluded.direction,
+                           entry_price=excluded.entry_price,
+                           probability_up=excluded.probability_up,
+                           decided_at=excluded.decided_at,
+                           call_issued_at=excluded.call_issued_at,
+                           grading_basis=excluded.grading_basis,
+                           source_ref=excluded.source_ref,
+                           outcome=excluded.outcome,
+                           fee=excluded.fee, net=excluded.net,
+                           updated_at=excluded.updated_at""",
+                    values)
+                synced += 1
+            counts["call_record"] += synced
 
     def scope_summary(self, scope: str, engine_id: str) -> dict:
         """One engine's record in ONE scope — the only summary

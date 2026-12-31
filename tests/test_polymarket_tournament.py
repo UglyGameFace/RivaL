@@ -654,3 +654,126 @@ def test_pending_grading_index_exists(tmp_path):
             "SELECT name FROM sqlite_master WHERE type='index' "
             "AND tbl_name='rival_poly_tournament_rows'").fetchall()}
     assert "idx_poly_tournament_rows_pending" in names
+
+
+# ---- the authoritative call record (2026-12-31) -----------------
+# One record of the selected model per venue/coin/window, written
+# by the sweep from the holder's own projected row.
+
+def _seed_slots(store, *, holder=INCUMBENT_ENGINE_ID, scope="BTC:15"):
+    with store.connect() as conn:
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS
+                rival_poly_tournament_slots (
+                scope_key TEXT PRIMARY KEY, holder_engine_id TEXT,
+                updated_at TEXT NOT NULL, last_evaluated_at TEXT,
+                evidence_json TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS
+                rival_poly_tournament_slot_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scope_key TEXT NOT NULL, kind TEXT NOT NULL,
+                from_holder TEXT, to_holder TEXT, at TEXT NOT NULL,
+                evidence_json TEXT NOT NULL);
+        """)
+        conn.execute(
+            """INSERT INTO rival_poly_tournament_slots
+               (scope_key, holder_engine_id, updated_at,
+                last_evaluated_at, evidence_json)
+               VALUES (?,?,?,?,?)""",
+            (scope, holder, ISSUED.isoformat(), None, "{}"))
+
+
+def _call_records(store):
+    with store.connect() as conn:
+        return conn.execute(
+            "SELECT * FROM rival_call_record "
+            "ORDER BY window_start").fetchall()
+
+
+def test_call_record_mirrors_the_holders_row(tmp_path):
+    store, challenger, engine, tournament = _store(tmp_path)
+    _seed_slots(store)
+    slugs = _seed_composed_mix(store, challenger, engine)
+    for slug in slugs.values():
+        _outcome(store, slug=slug, direction="UP")
+    counts = tournament.record_pending(now=WS + 7200)
+    assert counts["call_record"] >= 4
+    records = {row["slug"]: row for row in _call_records(store)}
+    holder_rows = {row["slug"]: row
+                   for row in _rows(store, INCUMBENT_ENGINE_ID)}
+    agree = records[slugs["agree"]]
+    source = holder_rows[slugs["agree"]]
+    assert agree["holder_engine_id"] == INCUMBENT_ENGINE_ID
+    for field in ("state", "direction", "entry_price",
+                  "probability_up", "decided_at", "grading_basis",
+                  "outcome", "net"):
+        assert agree[field] == source[field], field
+    assert agree["state"] == "fired"
+    assert agree["outcome"] == "UP"
+    assert agree["net"] is not None
+    # Dispatch fields exist and start untouched.
+    assert agree["sent_count"] == 0
+    assert agree["first_sent_at"] is None
+
+
+def test_call_record_grade_lands_on_a_later_pass(tmp_path):
+    store, challenger, engine, tournament = _store(tmp_path)
+    _seed_slots(store)
+    slug = _call(challenger)
+    _read(store, slug=slug, probability=0.90)
+    assert engine.compose_for_slug(slug) == "agree"
+    tournament.record_pending(now=WS + 7200)
+    record = _call_records(store)[0]
+    assert record["state"] == "fired"
+    assert record["outcome"] is None
+    _outcome(store, slug=slug, direction="UP")
+    tournament.record_pending(now=WS + 7200)
+    record = _call_records(store)[0]
+    assert record["outcome"] == "UP"
+    assert record["net"] is not None
+
+
+def test_call_record_holder_is_resolved_as_of_window_open(tmp_path):
+    store, challenger, engine, tournament = _store(tmp_path)
+    _seed_slots(store)
+    slug_a = _call(challenger)
+    _read(store, slug=slug_a, probability=0.90)
+    assert engine.compose_for_slug(slug_a) == "agree"
+    # The slot changes hands between the two windows.
+    # Slot holders are ENGINE ids (the incumbent's engine id
+    # happens to equal its model id; trigger engines' differ).
+    early60_engine = "trigger-early60"
+    switch_at = datetime.fromtimestamp(WS + 450, UTC).isoformat()
+    with store.connect() as conn:
+        conn.execute(
+            """INSERT INTO rival_poly_tournament_slot_log
+               (scope_key, kind, from_holder, to_holder, at,
+                evidence_json) VALUES (?,?,?,?,?,?)""",
+            ("BTC:15", "promotion", INCUMBENT_ENGINE_ID,
+             early60_engine, switch_at, "{}"))
+        conn.execute(
+            """UPDATE rival_poly_tournament_slots
+               SET holder_engine_id=? WHERE scope_key=?""",
+            (early60_engine, "BTC:15"))
+    _call(challenger, slug=_slug(start=WS + 900), start=WS + 900,
+          entry=0.70, model="polymarket-desk-trigger-early60-v1")
+    tournament.record_pending(now=WS + 7200)
+    records = {row["window_start"]: row
+               for row in _call_records(store)}
+    assert records[WS]["holder_engine_id"] == INCUMBENT_ENGINE_ID
+    assert records[WS]["state"] == "fired"
+    assert records[WS + 900]["holder_engine_id"] == "trigger-early60"
+    assert records[WS + 900]["state"] == "fired"
+
+
+def test_call_record_records_an_empty_slot_as_absence(tmp_path):
+    store, challenger, engine, tournament = _store(tmp_path)
+    _seed_slots(store, holder=None)
+    slug = _call(challenger)
+    _read(store, slug=slug, probability=0.90)
+    assert engine.compose_for_slug(slug) == "agree"
+    tournament.record_pending(now=WS + 7200)
+    record = _call_records(store)[0]
+    assert record["holder_engine_id"] is None
+    assert record["state"] is None
+    assert record["direction"] is None

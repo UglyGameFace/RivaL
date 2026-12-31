@@ -20,6 +20,17 @@ outbound, the same direction as every other bot-to-web path here:
   written by the engine's own grading sweep; this bridge only
   carries requests in and records out.
 
+Selection and watches (owner order 2026-12-31): the Desk form's
+timeframe and market pick lists are fed by the engine's market
+board, which this bridge posts to ``/line-markets`` on a slow
+cadence — the board is a read the bot computes, the worker only
+holds it for the page. A Desk submission can also carry
+``kind: "watch"`` (start a standing watch through the same
+engine; the watch itself is evaluated bot-side by the engine's
+watch sweep, never here) or ``kind: "cancel_watch"`` with the
+watch's key (a state change on the record, answered with the
+watch's card). The instant ``/line`` behavior is unchanged.
+
 The line endpoints have their OWN secret (``DESK_LINE_SECRET`` on
 the worker, ``RIVAL_DESK_LINE_SECRET`` here), separate from the
 Desk snapshot ingest secret: holding the line secret lets the bot
@@ -60,6 +71,11 @@ POLL_SECONDS = 4.0
 # also re-posts an unchanged record a few times an hour so a worker
 # that lost its copy (a fresh KV) heals without a new call.
 RECORD_REFRESH_SECONDS = 900.0
+# The market board behind the Desk form's pick lists is rebuilt
+# and re-posted on this cadence: fresh enough that a picked
+# market's line and prices are the venue's current ones, slow
+# enough that the venue reads stay a background hum.
+MARKETS_REFRESH_SECONDS = 60.0
 
 
 def _iso(value: datetime) -> str:
@@ -88,6 +104,7 @@ class TargetLineDeskBridge:
         self.poll_seconds = poll_seconds
         self._record_hash: str | None = None
         self._record_posted_at: datetime | None = None
+        self._markets_posted_at: datetime | None = None
 
     async def aclose(self) -> None:
         if self._client is not None:
@@ -147,6 +164,10 @@ class TargetLineDeskBridge:
 
     async def _answer(self, request: dict, *, now: datetime) -> None:
         request_id = str(request["id"])
+        kind = str(request.get("kind") or "call")
+        if kind == "cancel_watch":
+            await self._answer_cancel(request_id, request, now=now)
+            return
         payload: dict = {"sent_at": _iso(now), "id": request_id}
         try:
             line = float(request.get("line"))
@@ -161,6 +182,22 @@ class TargetLineDeskBridge:
                 str(request.get("settle") or ""), now=now)
         except ValueError as exc:
             payload.update(status="error", card=[str(exc)])
+            await self._post("/line-result", payload)
+            return
+        if kind == "watch":
+            try:
+                watch = await self.engine.create_watch(
+                    asset=str(request.get("asset") or ""),
+                    line=line, settle_at=settle_at,
+                    market_text=request.get("market") or None,
+                    now=now, source="desk", request_key=request_id)
+            except ValueError as exc:
+                payload.update(status="error", card=[str(exc)])
+                await self._post("/line-result", payload)
+                return
+            payload.update(
+                status="done", decision="watching",
+                watch_key=watch["watch_key"], card=watch["card"])
             await self._post("/line-result", payload)
             return
         try:
@@ -178,18 +215,76 @@ class TargetLineDeskBridge:
             call_key=result["call_key"], card=result["card"])
         await self._post("/line-result", payload)
 
+    async def _answer_cancel(self, request_id: str, request: dict,
+                             *, now: datetime) -> None:
+        """A watch cancellation: a state change on the record,
+        answered with the watch's own card (or the plain reason it
+        cannot be cancelled). Nothing is ever deleted."""
+        payload: dict = {"sent_at": _iso(now), "id": request_id}
+        watch_id = str(request.get("watch_id") or "")
+        if not watch_id:
+            payload.update(
+                status="error",
+                card=["That cancel did not name a watch."])
+            await self._post("/line-result", payload)
+            return
+        try:
+            watch = await self.engine.cancel_watch(watch_id, now=now)
+        except ValueError as exc:
+            payload.update(status="error", card=[str(exc)])
+            await self._post("/line-result", payload)
+            return
+        payload.update(
+            status="done", decision=watch["state"],
+            watch_key=watch["watch_key"], card=watch["card"])
+        await self._post("/line-result", payload)
+
     # -- the family's record out -----------------------------------------
 
     async def record_payload(self, *, now: datetime) -> dict:
         calls = await asyncio.to_thread(
             self.engine.recent_calls, limit=20)
+        watches = await asyncio.to_thread(
+            self.engine.recent_watches, limit=20)
         summary = await asyncio.to_thread(self.engine.summary)
         return {
-            "schema": 1,
+            "schema": 2,
             "generated_at": _iso(now),
             "summary": summary,
             "calls": calls,
+            "watches": watches,
         }
+
+    async def publish_markets(self, *, now: datetime | None = None,
+                              force: bool = False) -> bool:
+        """Post the engine's market board to the Desk worker.
+
+        The board feeds the form's timeframe/market pick lists;
+        the worker only holds it. Returns True when a post was
+        made (the refresh cadence, or ``force``). A failed board
+        build or post simply retries next cycle — the form keeps
+        its own-line path either way.
+        """
+        stamp = (now or datetime.now(UTC)).astimezone(UTC)
+        due = (
+            self._markets_posted_at is None
+            or (stamp - self._markets_posted_at).total_seconds()
+            >= MARKETS_REFRESH_SECONDS)
+        if not force and not due:
+            return False
+        try:
+            board = await asyncio.wait_for(
+                self.engine.market_board(now=stamp), timeout=50)
+        except Exception:  # noqa: BLE001 - next cycle retries
+            _LOG.info("owner-line market board build failed",
+                      exc_info=True)
+            return False
+        reply = await self._post(
+            "/line-markets", {"sent_at": _iso(stamp), "board": board})
+        if reply is None:
+            return False
+        self._markets_posted_at = stamp
+        return True
 
     async def sync_record(self, *, now: datetime | None = None,
                           force: bool = False) -> bool:
@@ -231,6 +326,7 @@ class TargetLineDeskBridge:
             try:
                 answered = await self.poll_once()
                 await self.sync_record(force=answered > 0)
+                await self.publish_markets()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - next poll retries

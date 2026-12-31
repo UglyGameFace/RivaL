@@ -57,6 +57,35 @@ record, and a Desk request carries the worker's request id in
 ``request_key`` — a repeat delivery of the same Desk request
 returns the stored card instead of logging a second row, so a
 Desk-submitted call can never double-count.
+
+Selection, not typing (owner order 2026-12-31): the Desk form
+offers the timeframe and the market as pick lists, fed by
+``market_board`` — for each coin and each preset timeframe, the
+markets the auto-follow actually finds (the Polymarket window and
+the Kalshi strikes near the price), with their own lines and
+prices. Picking one fills the owner's line with the venue's line;
+the typed own-line path is untouched underneath.
+
+Watch mode (owner order 2026-12-31): beside the instant answer, a
+Desk user can start a WATCH — a standing line request stored in
+``rival_owner_line_watches`` and evaluated by ``evaluate_watches``
+on the grading sweep's cadence through the SAME consult the
+instant path runs. The watch fires the call itself at the first
+evaluation where the verdict is a call in the honest band — the
+shared discipline passed, the favored side at or above the
+near-tie floor and BELOW the already-decided line (a watch that
+fires at 99¢ is the disease the guard was built against), the fee
+rule cleared when a venue price matches the line. The fired call
+is logged exactly as an instant call is, with the watch's key on
+the row. A watch that reaches its settle with no confident moment
+closes as a no-call on the record (reason ``never_confident``) —
+visible, never silent — and a watch can be cancelled from the
+Desk before it fires (a state change, never a deletion). A watch
+fires at most one call, ever: firing and closing are conditional
+state transitions in the same transaction as the fired/closed
+row's insert, so repeat evaluations and repeat deliveries cannot
+double-fire. Calls only, as everywhere here: a watch never
+places a bet or an order.
 """
 from __future__ import annotations
 
@@ -132,6 +161,33 @@ KALSHI_CLOSE_TOLERANCE_SECONDS = 1.0
 # marked ungradeable rather than retried forever.
 GRADE_GIVE_UP_AFTER = timedelta(hours=24)
 
+# Watch mode: at most this many watches stand open at once — the
+# same spirit as the Desk queue's guards (a handful of standing
+# lines, each evaluated once a sweep, never a flood).
+MAX_OPEN_WATCHES = 6
+# The plain reason a watch closes with when its settle arrives
+# and no evaluation ever reached a confident call.
+WATCH_CLOSE_REASON = "never_confident"
+WATCH_CLOSE_TEXT = ("The watch never reached a confident call "
+                    "before the settle.")
+# The Desk form's timeframe presets: the window presets resolve
+# to the next aligned window close after now; the Kalshi preset
+# resolves to the next 5:00 PM ET close (today's, or tomorrow's
+# once today's has passed). "other" is the form's typed-time
+# fallback and resolves to nothing here.
+WINDOW_PRESET_SECONDS = {"5m": 300, "15m": 900, "1h": 3600,
+                         "4h": 14400}
+TIMEFRAME_PRESETS = (
+    {"id": "5m", "label": "Next 5 minutes"},
+    {"id": "15m", "label": "Next 15 minutes"},
+    {"id": "1h", "label": "Next hour"},
+    {"id": "4h", "label": "Next 4 hours"},
+    {"id": "kalshi_close", "label": "Kalshi close — 5:00 PM ET"},
+)
+# How many Kalshi strikes around the price the board lists for
+# the Kalshi close — a pickable handful, never the whole ladder.
+KALSHI_BOARD_STRIKES = 9
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS rival_owner_line_calls (
     call_key TEXT PRIMARY KEY,
@@ -164,10 +220,27 @@ CREATE TABLE IF NOT EXISTS rival_owner_line_calls (
     grade_basis TEXT,
     reference_at_settle DOUBLE PRECISION,
     outcome_up INTEGER,
-    won INTEGER
+    won INTEGER,
+    watch_key TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_owner_line_calls_pending
     ON rival_owner_line_calls (settle_at, graded_at);
+CREATE TABLE IF NOT EXISTS rival_owner_line_watches (
+    watch_key TEXT PRIMARY KEY,
+    request_key TEXT,
+    source TEXT NOT NULL DEFAULT 'desk',
+    asset TEXT NOT NULL,
+    line DOUBLE PRECISION NOT NULL,
+    settle_at TEXT NOT NULL,
+    market_text TEXT,
+    state TEXT NOT NULL DEFAULT 'watching',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    fired_call_key TEXT,
+    closed_reason TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_owner_line_watches_state
+    ON rival_owner_line_watches (state, settle_at);
 """
 
 _COLUMNS = (
@@ -177,7 +250,7 @@ _COLUMNS = (
     "seconds_left", "fair_up", "fair_side", "already_decided",
     "venue", "venue_ref",
     "venue_line", "venue_side_price", "venue_fee", "gap",
-    "edge_after_fee", "venues_json", "evidence_json",
+    "edge_after_fee", "venues_json", "evidence_json", "watch_key",
 )
 
 # The plain reason for each refusal code, for rebuilding a stored
@@ -193,6 +266,7 @@ _REASON_TEXT = {
                  "left — a coin flip, not a call."),
     "no_room_after_fees": ("The venue's price already has this "
                            "covered — no room left after its fee."),
+    "never_confident": WATCH_CLOSE_TEXT,
 }
 
 _SOURCES = ("discord", "desk")
@@ -269,6 +343,33 @@ def parse_settle(text: str, *, now: datetime) -> datetime:
     raise ValueError(
         "That settle time does not parse — try 30m, 2h, 4:00 PM, "
         "or a full date and time.")
+
+
+def preset_settle(preset_id: str, *, now: datetime) -> datetime:
+    """A Desk timeframe preset's settle instant (aware UTC).
+
+    The window presets resolve to the next aligned window close
+    strictly after ``now`` (a window ending right now has no time
+    left to call into); the Kalshi preset resolves to the next
+    5:00 PM ET close — today's, or tomorrow's once today's has
+    passed. The Desk form and the market board resolve presets
+    through this one function, so the settle the form shows is
+    the settle the board priced.
+    """
+    stamp = now.astimezone(UTC)
+    period = WINDOW_PRESET_SECONDS.get(preset_id)
+    if period is not None:
+        ts = int(stamp.timestamp())
+        boundary = (ts // period + 1) * period
+        return datetime.fromtimestamp(boundary, UTC)
+    if preset_id == "kalshi_close":
+        local = stamp.astimezone(ET)
+        close = local.replace(hour=17, minute=0, second=0,
+                              microsecond=0)
+        if close <= local:
+            close += timedelta(days=1)
+        return close.astimezone(UTC)
+    raise ValueError(f"Unknown timeframe preset: {preset_id}.")
 
 
 def parse_market_ref(text: str | None) -> dict | None:
@@ -551,7 +652,7 @@ class TargetLineCalls:
         is on the row's own venue columns and in their evidence).
         """
         added = ("source", "request_key", "already_decided",
-                 "venues_json")
+                 "venues_json", "watch_key")
         database = getattr(self.store, "database", None)
         if database is not None:
             present = set(database.column_names(
@@ -582,10 +683,19 @@ class TargetLineCalls:
             conn.execute(
                 "ALTER TABLE rival_owner_line_calls ADD COLUMN "
                 "venues_json TEXT")
+        if "watch_key" not in present:
+            conn.execute(
+                "ALTER TABLE rival_owner_line_calls ADD COLUMN "
+                "watch_key TEXT")
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS "
             "idx_owner_line_calls_request_key ON "
             "rival_owner_line_calls (request_key) "
+            "WHERE request_key IS NOT NULL")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS "
+            "idx_owner_line_watches_request_key ON "
+            "rival_owner_line_watches (request_key) "
             "WHERE request_key IS NOT NULL")
 
     async def aclose(self) -> None:
@@ -751,6 +861,41 @@ class TargetLineCalls:
                 break
         return markets
 
+    @staticmethod
+    def _kalshi_ladder_from_markets(
+            markets: list[dict], *, settle_at: datetime,
+            center: float | None) -> list[dict]:
+        """Every priced strike of the ladder expiring at the
+        settle, closest to ``center`` first (strike order when no
+        center is known). The market-board and the single-pick
+        auto-follow read the same list, so a line the board shows
+        is a line the consult can find."""
+        found: list[tuple[float, float, str, dict]] = []
+        for market in markets:
+            if market.get("strike_type") != "greater":
+                continue
+            close = _time(market.get("close_time"))
+            if close is None or abs(
+                    (close - settle_at).total_seconds()) \
+                    > KALSHI_CLOSE_TOLERANCE_SECONDS:
+                continue
+            venue = TargetLineCalls._kalshi_venue(market)
+            if venue is None or venue.get("line") is None:
+                continue
+            ticker = str(market.get("ticker") or "")
+            if not ticker:
+                continue
+            distance = (abs(venue["line"] - center)
+                        if center is not None else 0.0)
+            found.append((distance, venue["line"], ticker, venue))
+        found.sort(key=lambda item: (item[0], item[1]))
+        return [{"venue": "kalshi", "ref": ticker,
+                 "line": venue["line"],
+                 "up_price": venue["up_price"],
+                 "down_price": venue["down_price"],
+                 "horizon": None, "named": False}
+                for _distance, _strike, ticker, venue in found]
+
     async def _kalshi_auto(self, *, asset: str, line: float,
                            settle_at: datetime) -> dict | None:
         """The above/below ladder expiring at the settle time: the
@@ -768,29 +913,9 @@ class TargetLineCalls:
             _LOG.info("owner-line Kalshi auto-follow failed asset=%s",
                       asset, exc_info=True)
             return None
-        best: tuple[float, str, dict] | None = None
-        for market in markets:
-            if market.get("strike_type") != "greater":
-                continue
-            close = _time(market.get("close_time"))
-            if close is None or abs(
-                    (close - settle_at).total_seconds()) \
-                    > KALSHI_CLOSE_TOLERANCE_SECONDS:
-                continue
-            venue = self._kalshi_venue(market)
-            if venue is None or venue.get("line") is None:
-                continue
-            distance = abs(venue["line"] - line)
-            if best is None or distance < best[0]:
-                best = (distance, str(market.get("ticker") or ""),
-                        venue)
-        if best is None or not best[1]:
-            return None
-        _, ticker, venue = best
-        return {"venue": "kalshi", "ref": ticker,
-                "line": venue["line"], "up_price": venue["up_price"],
-                "down_price": venue["down_price"], "horizon": None,
-                "named": False}
+        ladder = self._kalshi_ladder_from_markets(
+            markets, settle_at=settle_at, center=line)
+        return ladder[0] if ladder else None
 
     async def _found_venues(self, ref: dict | None, *, asset: str,
                             line: float, settle_at: datetime,
@@ -876,6 +1001,56 @@ class TargetLineCalls:
             raise ValueError(
                 "That settle time is more than a week out — too far "
                 "for a line call.")
+        result, row = await self._consult_core(
+            asset=asset, line=float(line), settle_at=settle_at,
+            market_text=market_text, now=stamp, source=source,
+            request_key=request_key)
+        try:
+            await asyncio.to_thread(self._insert_row, row)
+        except Exception:
+            # The request-key unique index is the last word: if a
+            # twin delivery of this Desk request landed first, its
+            # stored card is the answer, not a second row.
+            if request_key is not None:
+                existing = await asyncio.to_thread(
+                    self._row_for_request_key, request_key)
+                if existing is not None:
+                    return self._result_from_row(existing)
+            raise
+        return result
+
+    def _insert_row(self, row: dict) -> None:
+        """One calls-table insert (sync; callers run it off the
+        event loop — a store round trip never blocks it)."""
+        with self.store.connect() as conn:
+            marks = ",".join("?" for _ in _COLUMNS)
+            conn.execute(
+                f"INSERT INTO rival_owner_line_calls "
+                f"({','.join(_COLUMNS)}) VALUES ({marks})",
+                tuple(row[name] for name in _COLUMNS))
+
+    async def _consult_core(self, *, asset: str, line: float,
+                            settle_at: datetime,
+                            market_text: str | None,
+                            now: datetime, source: str,
+                            request_key: str | None = None,
+                            watch_key: str | None = None,
+                            reason_override: tuple[str, str]
+                            | None = None) -> tuple[dict, dict]:
+        """The consult itself: read, follow the venues, decide.
+
+        Returns (card dict, ledger row) and writes NOTHING — the
+        instant path inserts the row itself, and watch mode
+        inserts it only inside the firing/closing transition, so
+        an evaluation that does not fire leaves no row behind.
+        ``reason_override`` replaces the refusal's reason (a watch
+        closing at its settle answers "never reached confidence",
+        whatever the final read's own refusal would have said).
+        Inputs are the caller's already-validated ones.
+        """
+        stamp = now.astimezone(UTC)
+        settle_at = settle_at.astimezone(UTC)
+        seconds_left = (settle_at - stamp).total_seconds()
         ref = parse_market_ref(market_text)
         reference = None
         if self._reference_for is not None:
@@ -909,6 +1084,9 @@ class TargetLineCalls:
             seconds_left=seconds_left,
             reference_age_seconds=reference_age,
             venue=venue, asset=asset, issued_at=stamp)
+        if reason_override is not None \
+                and verdict["decision"] == "no_call":
+            verdict = {**verdict, "reason": reason_override}
         reason_code = reason_text = None
         if verdict["reason"] is not None:
             reason_code, reason_text = verdict["reason"]
@@ -1008,28 +1186,8 @@ class TargetLineCalls:
             "edge_after_fee": verdict["edge_after_fee"],
             "venues_json": json.dumps(venues_record, sort_keys=True),
             "evidence_json": json.dumps(evidence, sort_keys=True),
+            "watch_key": watch_key,
         }
-        def record() -> None:
-            # Off the event loop: a store round trip never blocks it.
-            with self.store.connect() as conn:
-                marks = ",".join("?" for _ in _COLUMNS)
-                conn.execute(
-                    f"INSERT INTO rival_owner_line_calls "
-                    f"({','.join(_COLUMNS)}) VALUES ({marks})",
-                    tuple(row[name] for name in _COLUMNS))
-
-        try:
-            await asyncio.to_thread(record)
-        except Exception:
-            # The request-key unique index is the last word: if a
-            # twin delivery of this Desk request landed first, its
-            # stored card is the answer, not a second row.
-            if request_key is not None:
-                existing = await asyncio.to_thread(
-                    self._row_for_request_key, request_key)
-                if existing is not None:
-                    return self._result_from_row(existing)
-            raise
         result = dict(row)
         result["reason_text"] = reason_text
         result["reference_label"] = reference_label or "live price read"
@@ -1037,7 +1195,7 @@ class TargetLineCalls:
         result["venue_info"] = venue_info
         result["venue_infos"] = venue_infos
         result["card"] = card_lines(result)
-        return result
+        return result, row
 
     # -- stored rows back into cards (the Desk door's repeat path) ------
 
@@ -1094,7 +1252,7 @@ class TargetLineCalls:
                 "SELECT call_key, requested_at, asset, line, "
                 "settle_at, decision, reason, side, source, spot, "
                 "fair_side, already_decided, venue, venue_line, "
-                "venue_side_price, venues_json, "
+                "venue_side_price, venues_json, watch_key, "
                 "gap, graded_at, "
                 "grade_basis, reference_at_settle, outcome_up, won "
                 "FROM rival_owner_line_calls "
@@ -1114,6 +1272,378 @@ class TargetLineCalls:
                 else []
             out.append(item)
         return out
+
+    # -- the market board (the Desk form's pick lists) -----------------
+
+    async def market_board(self, *, now: datetime | None = None
+                           ) -> dict:
+        """The live markets behind the Desk form's selections.
+
+        For every coin and every timeframe preset: the settle the
+        preset resolves to, the composite's spot, and the markets
+        the auto-follow actually finds for that coin and settle —
+        the Polymarket window (its own line and prices) and the
+        Kalshi ladder (for the Kalshi close, the strikes nearest
+        the price, a pickable handful; for the window presets, the
+        single closest strike when the ladder covers that settle
+        at all). Nothing is listed that was not found: a venue
+        that cannot be read contributes no entry, exactly as a
+        consult shows no venue for that side. Each asset's Kalshi
+        series is read once per board, however many presets ask.
+        """
+        self.initialize()
+        stamp = (now or datetime.now(UTC)).astimezone(UTC)
+
+        async def board_for(asset: str) -> dict:
+            reference = None
+            if self._reference_for is not None:
+                try:
+                    reference = await self._reference_for(asset)
+                except Exception:  # noqa: BLE001 - an abstaining read
+                    reference = None
+            spot = reference.get("price") if reference else None
+            series = KALSHI_ABOVE_SERIES.get(asset)
+            markets: list[dict] = []
+            if series is not None:
+                try:
+                    markets = await asyncio.wait_for(
+                        self._kalshi_series(series), timeout=12.0)
+                except Exception:  # noqa: BLE001 - no ladder this board
+                    markets = []
+            frames = []
+            for preset in TIMEFRAME_PRESETS:
+                settle_at = preset_settle(preset["id"], now=stamp)
+                poly = await self._polymarket_auto(
+                    asset=asset, settle_at=settle_at)
+                entries: list[dict] = []
+                if poly is not None:
+                    entries.append({
+                        "venue": "polymarket", "ref": poly["ref"],
+                        "line": poly.get("line"),
+                        "up_price": poly.get("up_price"),
+                        "down_price": poly.get("down_price")})
+                if preset["id"] == "kalshi_close":
+                    ladder = self._kalshi_ladder_from_markets(
+                        markets, settle_at=settle_at, center=spot)
+                    chosen = sorted(
+                        ladder[:KALSHI_BOARD_STRIKES],
+                        key=lambda entry: entry["line"])
+                else:
+                    center = spot if spot is not None else (
+                        poly.get("line") if poly else None)
+                    chosen = self._kalshi_ladder_from_markets(
+                        markets, settle_at=settle_at,
+                        center=center)[:1]
+                for entry in chosen:
+                    entries.append({
+                        "venue": "kalshi", "ref": entry["ref"],
+                        "line": entry["line"],
+                        "up_price": entry["up_price"],
+                        "down_price": entry["down_price"]})
+                frames.append({
+                    "id": preset["id"], "label": preset["label"],
+                    "settle_at": _iso(settle_at), "markets": entries})
+            return {"spot": spot, "timeframes": frames}
+
+        assets = await asyncio.gather(
+            *(board_for(asset) for asset in ASSETS))
+        return {"generated_at": _iso(stamp),
+                "assets": dict(zip(ASSETS, assets))}
+
+    # -- watch mode ------------------------------------------------------
+
+    @staticmethod
+    def _watch_card(watch: dict) -> list[str]:
+        """The plain-words card for a watch, by its state."""
+        settle = _time(watch["settle_at"])
+        when = (settle.astimezone(ET).strftime("%-I:%M %p ET")
+                if settle is not None else watch["settle_at"])
+        head = (f"{watch['asset']} vs your line "
+                f"{_money(watch['line'])} — settles {when}")
+        state = watch["state"]
+        if state == "watching":
+            return [
+                head,
+                ("**WATCHING** — RivaL will make this call itself "
+                 "the first moment the call is confident: a clear "
+                 "lean, not already decided, and room after the "
+                 "venue's fee when a venue price matches your line."),
+                ("If no confident moment comes before the settle, "
+                 "the watch closes as a no-call on the record."),
+            ]
+        if state == "fired":
+            return [head, ("**FIRED** — the call is on the record "
+                           "below, with its grade once it settles.")]
+        if state == "closed":
+            return [head, f"**NO CALL** — {WATCH_CLOSE_TEXT}"]
+        return [head, "This watch was cancelled before it fired."]
+
+    def _watch_for_request_key(self, request_key: str) -> dict | None:
+        with self.store.connect() as conn:
+            found = conn.execute(
+                "SELECT * FROM rival_owner_line_watches "
+                "WHERE request_key = ?", (request_key,)).fetchone()
+        return dict(found) if found is not None else None
+
+    def _open_watch_count(self) -> int:
+        with self.store.connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM rival_owner_line_watches "
+                "WHERE state = 'watching'").fetchone()
+        return int(row["n"]) if row is not None else 0
+
+    async def create_watch(self, *, asset: str, line: float,
+                           settle_at: datetime,
+                           market_text: str | None = None,
+                           now: datetime | None = None,
+                           source: str = "desk",
+                           request_key: str | None = None) -> dict:
+        """Start a watch: a standing line request, stored durably.
+
+        The watch dict returned carries its card. Raises ValueError
+        for inputs that cannot be a watch at all (the same plain
+        messages the instant path uses), for a settle too close to
+        leave any time to call into, and when the open-watch cap
+        is reached. A repeat delivery of the same Desk request key
+        returns the existing watch — one submission, one watch.
+        """
+        self.initialize()
+        stamp = (now or datetime.now(UTC)).astimezone(UTC)
+        asset = (asset or "").strip().upper()
+        if asset not in ASSETS:
+            raise ValueError(
+                f"RivaL can call lines on {', '.join(ASSETS)}.")
+        if not math.isfinite(line) or line <= 0:
+            raise ValueError("The line has to be a positive price.")
+        if source not in _SOURCES:
+            raise ValueError(f"Unknown target-line door: {source}.")
+        if request_key is not None:
+            existing = await asyncio.to_thread(
+                self._watch_for_request_key, request_key)
+            if existing is not None:
+                return {**existing,
+                        "card": self._watch_card(existing)}
+        settle_at = settle_at.astimezone(UTC)
+        seconds_left = (settle_at - stamp).total_seconds()
+        if seconds_left > MAX_SECONDS_LEFT:
+            raise ValueError(
+                "That settle time is more than a week out — too far "
+                "for a line call.")
+        if seconds_left < MIN_SECONDS_LEFT:
+            raise ValueError(
+                "That settle is too close to watch — RivaL would "
+                "have no time to call it. Pick a later settle.")
+        watch = {
+            "watch_key": uuid.uuid4().hex,
+            "request_key": request_key, "source": source,
+            "asset": asset, "line": float(line),
+            "settle_at": _iso(settle_at),
+            "market_text": market_text,
+            "state": "watching",
+            "created_at": _iso(stamp), "updated_at": _iso(stamp),
+            "fired_call_key": None, "closed_reason": None,
+        }
+
+        def insert() -> None:
+            with self.store.connect() as conn:
+                if int(conn.execute(
+                        "SELECT COUNT(*) AS n FROM "
+                        "rival_owner_line_watches "
+                        "WHERE state = 'watching'"
+                        ).fetchone()["n"]) >= MAX_OPEN_WATCHES:
+                    raise ValueError(
+                        f"There are already {MAX_OPEN_WATCHES} "
+                        "watches standing — cancel one, or let one "
+                        "finish, before starting another.")
+                names = tuple(watch)
+                marks = ",".join("?" for _ in names)
+                conn.execute(
+                    f"INSERT INTO rival_owner_line_watches "
+                    f"({','.join(names)}) VALUES ({marks})",
+                    tuple(watch[name] for name in names))
+
+        try:
+            await asyncio.to_thread(insert)
+        except Exception:
+            # The request-key unique index is the last word, as on
+            # the calls table: a twin delivery landed first.
+            if request_key is not None:
+                existing = await asyncio.to_thread(
+                    self._watch_for_request_key, request_key)
+                if existing is not None:
+                    return {**existing,
+                            "card": self._watch_card(existing)}
+            raise
+        return {**watch, "card": self._watch_card(watch)}
+
+    async def cancel_watch(self, watch_key: str, *,
+                           now: datetime | None = None) -> dict:
+        """Cancel a standing watch — a state change, never a delete.
+
+        Only a watch still watching can be cancelled; a fired or
+        closed watch is history and answers so, plainly.
+        """
+        self.initialize()
+        stamp = (now or datetime.now(UTC)).astimezone(UTC)
+
+        def load() -> dict | None:
+            with self.store.connect() as conn:
+                found = conn.execute(
+                    "SELECT * FROM rival_owner_line_watches "
+                    "WHERE watch_key = ?", (watch_key,)).fetchone()
+            return dict(found) if found is not None else None
+
+        watch = await asyncio.to_thread(load)
+        if watch is None:
+            raise ValueError("That watch is not on the record.")
+        if watch["state"] == "fired":
+            raise ValueError(
+                "That watch already fired its call — it cannot be "
+                "cancelled now.")
+        if watch["state"] == "closed":
+            raise ValueError(
+                "That watch already closed at its settle — there "
+                "is nothing left to cancel.")
+        if watch["state"] == "cancelled":
+            return {**watch, "card": self._watch_card(watch)}
+
+        def transition() -> int:
+            with self.store.connect() as conn:
+                done = conn.execute(
+                    "UPDATE rival_owner_line_watches "
+                    "SET state = 'cancelled', updated_at = ? "
+                    "WHERE watch_key = ? AND state = 'watching'",
+                    (_iso(stamp), watch_key))
+                return int(done.rowcount or 0)
+
+        if await asyncio.to_thread(transition) != 1:
+            # It moved under us (fired or closed between the read
+            # and the write) — answer with what it is now.
+            watch = await asyncio.to_thread(load)
+            if watch is not None and watch["state"] == "cancelled":
+                return {**watch, "card": self._watch_card(watch)}
+            raise ValueError(
+                "That watch just changed state — check the record "
+                "for where it landed.")
+        watch = await asyncio.to_thread(load)
+        return {**watch, "card": self._watch_card(watch)}
+
+    def recent_watches(self, *, limit: int = 20) -> list[dict]:
+        """The family's watches, newest first — the Desk record's
+        watch block, states exactly as stored."""
+        self.initialize()
+        with self.store.connect() as conn:
+            rows = conn.execute(
+                "SELECT watch_key, source, asset, line, settle_at, "
+                "state, created_at, updated_at, fired_call_key, "
+                "closed_reason FROM rival_owner_line_watches "
+                "ORDER BY created_at DESC LIMIT ?",
+                (int(limit),)).fetchall()
+        return [dict(row) for row in rows]
+
+    def _open_watches(self) -> list[dict]:
+        with self.store.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM rival_owner_line_watches "
+                "WHERE state = 'watching' ORDER BY settle_at"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def _transition_watch(self, watch_key: str, row: dict, *,
+                          state: str, stamp: datetime,
+                          closed_reason: str | None = None) -> bool:
+        """Fire or close a watch and log its row, in one write.
+
+        The conditional state transition and the calls-table
+        insert share one connection, and the insert happens only
+        when the transition took the watch out of 'watching' —
+        so a watch fires or closes at most once, ever, however
+        many evaluations or deliveries race it.
+        """
+        with self.store.connect() as conn:
+            done = conn.execute(
+                "UPDATE rival_owner_line_watches SET state = ?, "
+                "updated_at = ?, fired_call_key = ?, "
+                "closed_reason = ? WHERE watch_key = ? "
+                "AND state = 'watching'",
+                (state, _iso(stamp),
+                 row["call_key"] if state == "fired" else None,
+                 closed_reason, watch_key))
+            if int(done.rowcount or 0) != 1:
+                return False
+            marks = ",".join("?" for _ in _COLUMNS)
+            conn.execute(
+                f"INSERT INTO rival_owner_line_calls "
+                f"({','.join(_COLUMNS)}) VALUES ({marks})",
+                tuple(row[name] for name in _COLUMNS))
+        return True
+
+    async def evaluate_watches(self, *,
+                               now: datetime | None = None) -> dict:
+        """One watch sweep: fire the confident, close the settled.
+
+        Runs the SAME consult the instant path runs — no forked
+        math, no second discipline. A watch fires at the first
+        evaluation whose verdict is a call in the honest band:
+        ``decide`` already enforces the near-tie floor and the
+        fee rule, and the already-decided flag withholds the
+        band's top — a standing call priced at or beyond it is
+        exactly what a watch must never fire. A watch whose
+        settle has arrived closes as a no-call with the
+        never-confident reason, its closing row logged like any
+        request's. Returns the sweep's counts.
+        """
+        self.initialize()
+        stamp = (now or datetime.now(UTC)).astimezone(UTC)
+        counts = {"evaluated": 0, "fired": 0, "closed": 0}
+        watches = await asyncio.to_thread(self._open_watches)
+        for watch in watches:
+            settle_at = _time(watch["settle_at"])
+            if settle_at is None:
+                continue
+            try:
+                if stamp >= settle_at:
+                    _result, row = await self._consult_core(
+                        asset=watch["asset"], line=watch["line"],
+                        settle_at=settle_at,
+                        market_text=watch["market_text"], now=stamp,
+                        source=watch["source"],
+                        watch_key=watch["watch_key"],
+                        reason_override=(WATCH_CLOSE_REASON,
+                                         WATCH_CLOSE_TEXT))
+                    if await asyncio.to_thread(
+                            self._transition_watch,
+                            watch["watch_key"], row, state="closed",
+                            stamp=stamp,
+                            closed_reason=WATCH_CLOSE_REASON):
+                        counts["closed"] += 1
+                    continue
+                counts["evaluated"] += 1
+                result, row = await self._consult_core(
+                    asset=watch["asset"], line=watch["line"],
+                    settle_at=settle_at,
+                    market_text=watch["market_text"], now=stamp,
+                    source=watch["source"],
+                    watch_key=watch["watch_key"])
+                if result["decision"] != "call" \
+                        or result["already_decided"]:
+                    continue
+                if await asyncio.to_thread(
+                        self._transition_watch, watch["watch_key"],
+                        row, state="fired", stamp=stamp):
+                    counts["fired"] += 1
+                    _LOG.info(
+                        "owner-line watch fired key=%s asset=%s "
+                        "line=%s side=%s fair=%s",
+                        watch["watch_key"], watch["asset"],
+                        watch["line"], result["side"],
+                        result["fair_side"])
+            except Exception:  # noqa: BLE001 - one watch never
+                # stalls the sweep; it is retried next cycle
+                _LOG.warning("owner-line watch evaluation failed "
+                             "key=%s", watch["watch_key"],
+                             exc_info=True)
+        return counts
 
     # -- grading ---------------------------------------------------------
 

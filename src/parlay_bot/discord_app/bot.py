@@ -2535,7 +2535,10 @@ class RivalDiscordClient(discord.Client):
             await bridge.aclose()
 
     async def _target_line_loop(self) -> None:
-        """Grading sweep for owner target-line calls (/line)."""
+        """Grading sweep for owner target-line calls (/line), and
+        the watch sweep on the same cadence: standing watches are
+        evaluated through the same engine consult and fire
+        themselves the first time the call is genuinely confident."""
         await self.wait_until_ready()
         engine = self._target_line_engine()
         try:
@@ -2546,6 +2549,13 @@ class RivalDiscordClient(discord.Client):
                     if graded:
                         _LOG.info(
                             "RivaL owner-line calls graded=%d", graded)
+                    watches = await asyncio.wait_for(
+                        engine.evaluate_watches(), timeout=50)
+                    if watches["fired"] or watches["closed"]:
+                        _LOG.info(
+                            "RivaL owner-line watches fired=%d "
+                            "closed=%d", watches["fired"],
+                            watches["closed"])
                 except asyncio.CancelledError:
                     raise
                 except Exception:  # noqa: BLE001 - grading retries next sweep

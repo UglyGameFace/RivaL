@@ -5,10 +5,20 @@ optionally naming the Polymarket or Kalshi market the line belongs
 to. RivaL fetches everything else itself: the live exchange-blend
 spot (the production SpotReference composite, the same read the live
 big-gap caller consults), realized volatility from the composite's
-trailing one-minute closes, and the venue's own price when a market
-was identified. The fair price is the reviewed digital-option
-formula (``price_formula.chance_up``) with the owner's line in the
-strike role — no second price engine, no invented inputs.
+trailing one-minute closes, and the venues' own prices. The fair
+price is the reviewed digital-option formula
+(``price_formula.chance_up``) with the owner's line in the strike
+role — no second price engine, no invented inputs.
+
+Venue follow is automatic (owner order 2026-12-31): every request
+looks up BOTH venues for the coin and the settle time — the
+Polymarket Up/Down window ending at the settle, and the Kalshi
+above/below strike ladder expiring at the settle, closest strike to
+the owner's line — whether or not the owner named a market. A named
+market keeps precedence for its own venue's identification; a
+lookup that fails or finds nothing simply shows no venue for that
+side and never blocks the call. Every found venue's price is on the
+card, labeled with the venue's own line when that line differs.
 
 The discipline is the live engine's, unchanged:
 
@@ -28,10 +38,15 @@ The discipline is the live engine's, unchanged:
 
 Every request — call or no-call — is logged in its own family
 (``rival_owner_line_calls``), separate from the engine's big-gap
-record and from every gate. At settle time each row is graded: on
-the venue's published result when a venue market was identified
-and that result answers this line, otherwise on the blend print at
-the settle moment, with the basis labeled on the row. Calls only:
+record and from every gate. At settle time each row is graded: when
+a found venue's line matches the owner's line (within the same
+tolerance the fee rule uses), that venue's published result grades
+the call — the closer line when both match; a Kalshi market the
+owner named by ticker keeps the shipped rule (its published
+expiration value answers the owner's line even when its strike is
+a different line); otherwise the blend print at the settle moment
+grades. The basis is labeled on the row (``kalshi_result`` /
+``polymarket_result`` / ``blend_print_at_settle``). Calls only:
 this module never places a bet or an order on any venue.
 
 Two doors, one call path (owner order 2026-12-30): the Discord
@@ -97,6 +112,22 @@ ALREADY_DECIDED_MIN_SIDE = 0.95
 # rounding of it); beyond it the venue price is context, labeled
 # with the venue's own line, and never gap-judged.
 LINE_MATCH_REL_TOLERANCE = 0.001
+# Auto-follow: the Polymarket windows probed for a settle time, in
+# preference order — the longest window ending exactly at the
+# settle is the venue's headline market for that moment.
+POLYMARKET_AUTO_HORIZONS = (60, 15, 5)
+# Auto-follow: the Kalshi above/below series per asset — the
+# strike ladder whose markets expire on the hour marks (all four
+# verified against the venue's series list 2026-12-31; the series
+# carries strike_type "greater" markets with a floor_strike).
+KALSHI_ABOVE_SERIES = {
+    "BTC": "KXBTCD", "ETH": "KXETHD",
+    "SOL": "KXSOLD", "XRP": "KXXRPD",
+}
+# A Kalshi market belongs to the owner's settle when its close
+# time lands within this of it (the venue's closes are exact hour
+# marks; the slack only absorbs stamp dust).
+KALSHI_CLOSE_TOLERANCE_SECONDS = 1.0
 # Grading retries until this long past settle, then the row is
 # marked ungradeable rather than retried forever.
 GRADE_GIVE_UP_AFTER = timedelta(hours=24)
@@ -127,6 +158,7 @@ CREATE TABLE IF NOT EXISTS rival_owner_line_calls (
     venue_fee DOUBLE PRECISION,
     gap DOUBLE PRECISION,
     edge_after_fee DOUBLE PRECISION,
+    venues_json TEXT,
     evidence_json TEXT,
     graded_at TEXT,
     grade_basis TEXT,
@@ -145,7 +177,7 @@ _COLUMNS = (
     "seconds_left", "fair_up", "fair_side", "already_decided",
     "venue", "venue_ref",
     "venue_line", "venue_side_price", "venue_fee", "gap",
-    "edge_after_fee", "evidence_json",
+    "edge_after_fee", "venues_json", "evidence_json",
 )
 
 # The plain reason for each refusal code, for rebuilding a stored
@@ -269,6 +301,43 @@ def parse_market_ref(text: str | None) -> dict | None:
 # The verdict (pure)
 # ---------------------------------------------------------------------------
 
+def _line_matches(venue_line: float | None, line: float) -> bool | None:
+    """Whether a venue's line IS the owner's line, within tolerance.
+
+    None when the venue published no line to compare — no match is
+    claimed either way, so the price is context and never grades.
+    """
+    if venue_line is None:
+        return None
+    return abs(venue_line - line) <= LINE_MATCH_REL_TOLERANCE * line
+
+
+def _pick_verdict_venue(candidates: list[dict],
+                        line: float) -> dict | None:
+    """The one venue the verdict is judged against (and that grades).
+
+    The closest matching line wins — the same pick the grader
+    makes, so the fee rule and the grade always answer to the same
+    venue. Ties break toward the market the owner named (their own
+    identification), then toward Kalshi (its published expiration
+    value is the plainest grade). With no matching line, the named
+    venue still rides along as labeled context, exactly as a named
+    market always has; auto-found non-matching venues never judge.
+    """
+    matching = [c for c in candidates if c.get("matches")]
+    if matching:
+        def rank(candidate: dict) -> tuple:
+            distance = (abs(candidate["line"] - line) / line
+                        if candidate.get("line") is not None
+                        else math.inf)
+            return (distance, 0 if candidate.get("named") else 1,
+                    0 if candidate["venue"] == "kalshi" else 1)
+
+        return min(matching, key=rank)
+    named = [c for c in candidates if c.get("named")]
+    return named[0] if named else None
+
+
 def decide(*, fair_up: float | None, spot: float | None,
            line: float, seconds_left: float,
            reference_age_seconds: float | None,
@@ -310,8 +379,8 @@ def decide(*, fair_up: float | None, spot: float | None,
     out["side"] = side
     out["fair_side"] = fair_side
     if venue is not None and venue.get("line") is not None:
-        out["venue_line_matches"] = (
-            abs(venue["line"] - line) <= LINE_MATCH_REL_TOLERANCE * line)
+        out["venue_line_matches"] = bool(
+            _line_matches(venue["line"], line))
     if fair_side < NEAR_TIE_MIN_SIDE:
         out["reason"] = (
             "near_tie",
@@ -393,8 +462,11 @@ def card_lines(result: dict) -> list[str]:
             lines.append(
                 f"(The lean was {side_word} at {_cents(fair)}, "
                 "not strong enough to call.)")
-    venue = result.get("venue_info")
-    if venue is not None:
+    infos = result.get("venue_infos")
+    if infos is None:
+        legacy = result.get("venue_info")
+        infos = [legacy] if legacy is not None else []
+    for venue in infos:
         venue_name = "Polymarket" if venue["venue"] == "polymarket" \
             else "Kalshi"
         shown = venue.get("display_side_price", venue.get("side_price"))
@@ -408,10 +480,10 @@ def card_lines(result: dict) -> list[str]:
             if venue.get("gap") is not None:
                 lines.append(
                     f"Gap: {venue['gap'] * 100:+.1f}¢ before the venue's fee")
-    elif result.get("venue_unreadable"):
+    if result.get("venue_unreadable"):
         lines.append(
             "(That market reference could not be used for this "
-            "call, so no venue price is shown.)")
+            "call, so no venue price is shown for it.)")
     left = result.get("seconds_left")
     if left is not None and left >= 0:
         minutes = int(left // 60)
@@ -436,19 +508,23 @@ class TargetLineCalls:
     the combined read dict (price, closes, at, sources,
     reference_label) or None when the composite abstains.
     ``polymarket_market(asset, horizon, opened)`` returns the
-    reader's notice for one Up/Down window or None. Both are the
-    production paths, injected so the consult logic is testable
-    without a network; the Kalshi reads use this module's own
-    read-only client against the same public root the Kalshi lanes
-    use. Nothing here places an order.
+    reader's notice for one Up/Down window or None.
+    ``kalshi_series_markets(series_ticker)`` returns one Kalshi
+    series' open-market payloads; the default reads the venue's
+    public API, and tests inject fixtures. All are the production
+    paths, injected so the consult logic is testable without a
+    network; the Kalshi reads use this module's own read-only
+    client against the same public root the Kalshi lanes use.
+    Nothing here places an order.
     """
 
     def __init__(self, store, *, reference_for=None,
-                 polymarket_market=None,
+                 polymarket_market=None, kalshi_series_markets=None,
                  client: httpx.AsyncClient | None = None) -> None:
         self.store = store
         self._reference_for = reference_for
         self._polymarket_market = polymarket_market
+        self._kalshi_series_markets = kalshi_series_markets
         self._client = client
         self._ready = False
 
@@ -470,9 +546,12 @@ class TargetLineCalls:
         keep source='discord' (they all came through the command)
         and a NULL request key; rows logged before the
         already-decided guard keep already_decided=0 (none of them
-        were flagged — the flag did not exist).
+        were flagged — the flag did not exist); rows logged before
+        auto-follow keep venues_json NULL (the one venue they knew
+        is on the row's own venue columns and in their evidence).
         """
-        added = ("source", "request_key", "already_decided")
+        added = ("source", "request_key", "already_decided",
+                 "venues_json")
         database = getattr(self.store, "database", None)
         if database is not None:
             present = set(database.column_names(
@@ -499,6 +578,10 @@ class TargetLineCalls:
             conn.execute(
                 "ALTER TABLE rival_owner_line_calls ADD COLUMN "
                 "already_decided INTEGER NOT NULL DEFAULT 0")
+        if "venues_json" not in present:
+            conn.execute(
+                "ALTER TABLE rival_owner_line_calls ADD COLUMN "
+                "venues_json TEXT")
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS "
             "idx_owner_line_calls_request_key ON "
@@ -576,17 +659,178 @@ class TargetLineCalls:
                 return None
             if notice is None:
                 return None
-            return {"venue": "polymarket",
+            return {"venue": "polymarket", "ref": ref["ref"],
                     "line": notice.price_to_beat,
                     "up_price": notice.up_ask,
                     "down_price": notice.down_ask,
-                    "horizon": ref["horizon"]}
+                    "horizon": ref["horizon"], "named": True}
         if ref["venue"] == "kalshi":
             market = await self._kalshi_market(ref["ref"])
             if market is None:
                 return None
-            return self._kalshi_venue(market)
+            venue = self._kalshi_venue(market)
+            if venue is None:
+                return None
+            return {**venue, "ref": ref["ref"], "named": True}
         return None
+
+    # -- auto-follow: both venues, found on their own -------------------
+
+    async def _polymarket_auto(self, *, asset: str,
+                               settle_at: datetime) -> dict | None:
+        """The Up/Down window ending at the settle time, unfetched
+        by name: every horizon whose window ends exactly at the
+        settle is probed (longest first — the headline window for
+        that moment), and the first the reader answers for is the
+        venue's market. A failed probe is simply no market."""
+        if self._polymarket_market is None:
+            return None
+        settle_ts = int(settle_at.timestamp())
+        probes = []
+        for horizon in POLYMARKET_AUTO_HORIZONS:
+            period = horizon * 60
+            if settle_ts % period:
+                continue
+            opened = datetime.fromtimestamp(settle_ts - period, UTC)
+            probes.append((horizon, opened))
+        if not probes:
+            return None
+
+        async def probe(horizon: int, opened: datetime):
+            try:
+                return await self._polymarket_market(
+                    asset, horizon, opened=opened)
+            except Exception:  # noqa: BLE001 - a failed read finds nothing
+                _LOG.info("owner-line Polymarket auto-follow failed "
+                          "asset=%s horizon=%s", asset, horizon,
+                          exc_info=True)
+                return None
+
+        notices = await asyncio.gather(
+            *(probe(horizon, opened) for horizon, opened in probes))
+        for (horizon, opened), notice in zip(probes, notices):
+            if notice is None:
+                continue
+            if notice.price_to_beat is None and notice.up_ask is None \
+                    and notice.down_ask is None:
+                continue  # an empty shell of a market shows nothing
+            label = {5: "5m", 15: "15m", 60: "1h"}[horizon]
+            return {"venue": "polymarket",
+                    "ref": (f"{asset.lower()}-updown-{label}-"
+                            f"{int(opened.timestamp())}"),
+                    "line": notice.price_to_beat,
+                    "up_price": notice.up_ask,
+                    "down_price": notice.down_ask,
+                    "horizon": horizon, "named": False}
+        return None
+
+    async def _kalshi_series(self, series: str) -> list[dict]:
+        """One series' open markets, from the injected source or
+        the venue's public list (bounded paging)."""
+        if self._kalshi_series_markets is not None:
+            return await self._kalshi_series_markets(series)
+        markets: list[dict] = []
+        cursor: str | None = None
+        for _page in range(3):
+            params = {"series_ticker": series, "status": "open",
+                      "limit": 1000}
+            if cursor:
+                params["cursor"] = cursor
+            response = await self._http().get(
+                f"{KALSHI_ROOT}/markets", params=params)
+            response.raise_for_status()
+            payload = response.json()
+            if not isinstance(payload, dict):
+                break
+            page = payload.get("markets")
+            if not isinstance(page, list):
+                break
+            markets.extend(m for m in page if isinstance(m, dict))
+            cursor = payload.get("cursor")
+            if not cursor or not page:
+                break
+        return markets
+
+    async def _kalshi_auto(self, *, asset: str, line: float,
+                           settle_at: datetime) -> dict | None:
+        """The above/below ladder expiring at the settle time: the
+        strike closest to the owner's line, with its prices. The
+        venue lists an hour's ladder only once it opens it, so a
+        settle the ladder does not cover yet finds nothing — the
+        blend path answers as always."""
+        series = KALSHI_ABOVE_SERIES.get(asset)
+        if series is None:
+            return None
+        try:
+            markets = await asyncio.wait_for(
+                self._kalshi_series(series), timeout=12.0)
+        except Exception:  # noqa: BLE001 - a failed read finds nothing
+            _LOG.info("owner-line Kalshi auto-follow failed asset=%s",
+                      asset, exc_info=True)
+            return None
+        best: tuple[float, str, dict] | None = None
+        for market in markets:
+            if market.get("strike_type") != "greater":
+                continue
+            close = _time(market.get("close_time"))
+            if close is None or abs(
+                    (close - settle_at).total_seconds()) \
+                    > KALSHI_CLOSE_TOLERANCE_SECONDS:
+                continue
+            venue = self._kalshi_venue(market)
+            if venue is None or venue.get("line") is None:
+                continue
+            distance = abs(venue["line"] - line)
+            if best is None or distance < best[0]:
+                best = (distance, str(market.get("ticker") or ""),
+                        venue)
+        if best is None or not best[1]:
+            return None
+        _, ticker, venue = best
+        return {"venue": "kalshi", "ref": ticker,
+                "line": venue["line"], "up_price": venue["up_price"],
+                "down_price": venue["down_price"], "horizon": None,
+                "named": False}
+
+    async def _found_venues(self, ref: dict | None, *, asset: str,
+                            line: float, settle_at: datetime,
+                            now: datetime) -> tuple[list[dict], bool]:
+        """Every venue found for this request, named first.
+
+        The owner's own market (when named and fetchable) plus
+        auto-follow for each venue the owner did not name, all
+        failure-isolated: a venue that cannot be read contributes
+        nothing and never delays the answer into a refusal.
+        Returns (candidates, venue_asset_mismatch) — the mismatch
+        flag keeps the named-for-another-coin note the card has
+        always carried.
+        """
+        mismatch = bool(
+            ref is not None and ref.get("venue") == "polymarket"
+            and ref.get("asset") != asset)
+        candidates: list[dict] = []
+        if not mismatch:
+            named = await self._venue_for(ref, asset=asset, now=now)
+            if named is not None:
+                candidates.append(named)
+        named_venues = {ref["venue"]} if ref is not None \
+            and "venue" in ref else set()
+        jobs = []
+        if "polymarket" not in named_venues:
+            jobs.append(self._polymarket_auto(
+                asset=asset, settle_at=settle_at))
+        if "kalshi" not in named_venues:
+            jobs.append(self._kalshi_auto(
+                asset=asset, line=line, settle_at=settle_at))
+        if jobs:
+            found = await asyncio.gather(*jobs, return_exceptions=True)
+            for item in found:
+                if isinstance(item, dict):
+                    candidates.append(item)
+        for candidate in candidates:
+            candidate["matches"] = _line_matches(
+                candidate.get("line"), line)
+        return candidates, mismatch
 
     # -- the consult ----------------------------------------------------
 
@@ -656,11 +900,10 @@ class TargetLineCalls:
                     and seconds_left >= MIN_SECONDS_LEFT:
                 fair_up = chance_up(float(spot), float(line), sigma,
                                     seconds_left)
-        venue_mismatch = bool(
-            ref is not None and ref.get("venue") == "polymarket"
-            and ref.get("asset") != asset)
-        venue = None if venue_mismatch else await self._venue_for(
-            ref, asset=asset, now=stamp)
+        candidates, venue_mismatch = await self._found_venues(
+            ref, asset=asset, line=float(line), settle_at=settle_at,
+            now=stamp)
+        venue = _pick_verdict_venue(candidates, float(line))
         verdict = decide(
             fair_up=fair_up, spot=spot, line=float(line),
             seconds_left=seconds_left,
@@ -671,23 +914,52 @@ class TargetLineCalls:
             reason_code, reason_text = verdict["reason"]
         venue_unreadable = bool(
             (ref is not None and "unreadable" in ref) or venue_mismatch)
-        venue_info = None
-        if venue is not None:
-            display_price = verdict["venue_side_price"]
+
+        def info_for(candidate: dict) -> dict:
+            is_verdict = candidate is venue
+            display_price = None
+            if is_verdict:
+                display_price = verdict["venue_side_price"]
             if display_price is None and verdict["side"] is not None:
-                # The venue's line is not the owner's line: its price
-                # is shown as context, labeled with its own line, and
-                # never recorded as this call's venue price.
-                display_price = (venue["up_price"]
+                # A price for a line that is not the owner's line —
+                # or any non-verdict venue's price — is shown as
+                # context, labeled with its own line, and never
+                # recorded as this call's venue price.
+                display_price = (candidate["up_price"]
                                  if verdict["side"] == "above"
-                                 else venue["down_price"])
-            venue_info = {
-                "venue": venue["venue"], "line": venue.get("line"),
-                "side_price": verdict["venue_side_price"],
+                                 else candidate["down_price"])
+            return {
+                "venue": candidate["venue"],
+                "ref": candidate.get("ref"),
+                "line": candidate.get("line"),
+                "side_price": (verdict["venue_side_price"]
+                               if is_verdict else None),
                 "display_side_price": display_price,
-                "gap": verdict["gap"],
-                "matches": verdict["venue_line_matches"],
+                "gap": verdict["gap"] if is_verdict else None,
+                "matches": (verdict["venue_line_matches"] if is_verdict
+                            else candidate.get("matches")),
+                "named": bool(candidate.get("named")),
             }
+
+        # The card shows the verdict venue first, then the other
+        # found venue — one block per venue, each with its own line.
+        ordered = sorted(
+            candidates,
+            key=lambda c: (0 if c is venue else 1,
+                           0 if c["venue"] == "polymarket" else 1))
+        venue_infos = [info_for(candidate) for candidate in ordered]
+        venue_info = next(
+            (info for info, candidate in zip(venue_infos, ordered)
+             if candidate is venue), None)
+        venues_record = [{
+            "venue": candidate["venue"],
+            "ref": candidate.get("ref"),
+            "line": candidate.get("line"),
+            "up_price": candidate.get("up_price"),
+            "down_price": candidate.get("down_price"),
+            "matches": candidate.get("matches"),
+            "named": bool(candidate.get("named")),
+        } for candidate in candidates]
         evidence = {
             "model": MODEL,
             "reference_label": reference_label,
@@ -698,9 +970,11 @@ class TargetLineCalls:
             "reference_sources": (sorted(reference["sources"])
                                   if reference is not None
                                   and reference.get("sources") else None),
-            "venue_ref": (ref.get("ref") if ref and "ref" in ref
-                          else None),
+            "venue_ref": (venue.get("ref") if venue is not None
+                          else (ref.get("ref") if ref and "ref" in ref
+                                else None)),
             "venue_line_matches": verdict["venue_line_matches"],
+            "venues": venues_record,
             "venue_asset_mismatch": venue_mismatch,
             # Everything the card renders beyond the row's own
             # columns, so a stored row can rebuild its exact card
@@ -709,6 +983,7 @@ class TargetLineCalls:
                 "reason_text": reason_text,
                 "venue_unreadable": venue_unreadable,
                 "venue_info": venue_info,
+                "venue_infos": venue_infos,
             },
         }
         call_key = uuid.uuid4().hex
@@ -731,6 +1006,7 @@ class TargetLineCalls:
             "venue_side_price": verdict["venue_side_price"],
             "venue_fee": verdict["venue_fee"], "gap": verdict["gap"],
             "edge_after_fee": verdict["edge_after_fee"],
+            "venues_json": json.dumps(venues_record, sort_keys=True),
             "evidence_json": json.dumps(evidence, sort_keys=True),
         }
         def record() -> None:
@@ -759,6 +1035,7 @@ class TargetLineCalls:
         result["reference_label"] = reference_label or "live price read"
         result["venue_unreadable"] = venue_unreadable
         result["venue_info"] = venue_info
+        result["venue_infos"] = venue_infos
         result["card"] = card_lines(result)
         return result
 
@@ -794,6 +1071,13 @@ class TargetLineCalls:
         result["venue_unreadable"] = bool(
             context.get("venue_unreadable"))
         result["venue_info"] = context.get("venue_info")
+        infos = context.get("venue_infos")
+        if infos is None and result["venue_info"] is not None:
+            # Rows logged before auto-follow carried the one venue
+            # they knew in the singular key; the card loop takes
+            # the list, so wrap it rather than lose the venue.
+            infos = [result["venue_info"]]
+        result["venue_infos"] = infos
         result["card"] = card_lines(result)
         return result
 
@@ -809,13 +1093,27 @@ class TargetLineCalls:
             rows = conn.execute(
                 "SELECT call_key, requested_at, asset, line, "
                 "settle_at, decision, reason, side, source, spot, "
-                "fair_side, already_decided, venue, venue_side_price, "
+                "fair_side, already_decided, venue, venue_line, "
+                "venue_side_price, venues_json, "
                 "gap, graded_at, "
                 "grade_basis, reference_at_settle, outcome_up, won "
                 "FROM rival_owner_line_calls "
                 "ORDER BY requested_at DESC LIMIT ?",
                 (int(limit),)).fetchall()
-        return [dict(row) for row in rows]
+        out = []
+        for row in rows:
+            item = dict(row)
+            raw = item.pop("venues_json", None)
+            venues = None
+            if raw:
+                try:
+                    venues = json.loads(raw)
+                except ValueError:
+                    venues = None
+            item["venues"] = venues if isinstance(venues, list) \
+                else []
+            out.append(item)
+        return out
 
     # -- grading ---------------------------------------------------------
 
@@ -863,17 +1161,43 @@ class TargetLineCalls:
             return None
         return parse_polymarket_resolution(markets[0])
 
+    async def _grade_via_kalshi(self, ref: str, line: float):
+        """A Kalshi market's published expiration value against the
+        owner's line, or None while the venue has not published it."""
+        market = await self._kalshi_market(ref)
+        resolution = (parse_kalshi_resolution(market)
+                      if market is not None else None)
+        if resolution is None \
+                or resolution.get("expiration_value") is None:
+            return None
+        reference = float(resolution["expiration_value"])
+        outcome_up = None if reference == line else \
+            (1 if reference > line else 0)
+        return "kalshi_result", reference, outcome_up
+
+    async def _grade_via_polymarket(self, ref: str):
+        """A Polymarket market's published result, or None while
+        the venue has not published a decisive one."""
+        resolution = await self._polymarket_resolution(ref)
+        if resolution is None:
+            return None
+        outcome_up = (1 if resolution["venue_result"] == "yes" else 0)
+        return "polymarket_result", None, outcome_up
+
     async def settle(self, *, now: datetime | None = None) -> int:
         """Grade every due row once. Returns the number graded.
 
-        Basis, in order: a Kalshi market's published expiration
-        value (the venue's own final number, graded against the
-        owner's line); a Polymarket result when the venue's line
-        was this line; otherwise the blend print at the settle
-        moment — the first composite read at or after settle, its
-        stamp recorded in graded_at. A row whose reference cannot
-        be read yet stays pending; a day past settle it is marked
-        ungradeable instead of retried forever.
+        Basis, in order: the published result of the found venue
+        whose line matches the owner's line (the closer line when
+        both match — Kalshi on its published expiration value,
+        Polymarket on its published result); a Kalshi market the
+        owner named by ticker, whose expiration value answers the
+        owner's line even on a different strike (the shipped rule);
+        otherwise the blend print at the settle moment — the first
+        composite read at or after settle, its stamp recorded in
+        graded_at. A row whose reference cannot be read yet stays
+        pending; a day past settle it is marked ungradeable instead
+        of retried forever.
         """
         self.initialize()
         stamp = (now or datetime.now(UTC)).astimezone(UTC)
@@ -882,30 +1206,63 @@ class TargetLineCalls:
         for row in pending:
             settle_at = _time(row["settle_at"])
             basis = reference = outcome_up = None
-            if row["venue"] == "kalshi" and row["venue_ref"]:
-                market = await self._kalshi_market(row["venue_ref"])
-                resolution = (parse_kalshi_resolution(market)
-                              if market is not None else None)
-                if resolution is not None \
-                        and resolution.get("expiration_value") is not None:
-                    reference = float(resolution["expiration_value"])
-                    basis = "venue_published_value"
-                    outcome_up = None if reference == row["line"] else \
-                        (1 if reference > row["line"] else 0)
-            if basis is None and row["venue"] == "polymarket" \
-                    and row["venue_ref"]:
+            evidence = {}
+            try:
+                evidence = json.loads(row["evidence_json"] or "{}")
+            except ValueError:
                 evidence = {}
-                try:
-                    evidence = json.loads(row["evidence_json"] or "{}")
-                except ValueError:
-                    evidence = {}
-                if evidence.get("venue_line_matches"):
-                    resolution = await self._polymarket_resolution(
+            venues = evidence.get("venues")
+            if isinstance(venues, list) and venues:
+                matching = [v for v in venues
+                            if v.get("matches") and v.get("ref")]
+                grader = None
+                if matching:
+                    grader = min(
+                        matching,
+                        key=lambda v: (
+                            abs(v["line"] - row["line"]) / row["line"]
+                            if v.get("line") is not None else math.inf,
+                            0 if v["venue"] == "kalshi" else 1))
+                if grader is not None and grader["venue"] == "kalshi":
+                    graded_via = await self._grade_via_kalshi(
+                        grader["ref"], row["line"])
+                    if graded_via is not None:
+                        basis, reference, outcome_up = graded_via
+                if basis is None and grader is not None \
+                        and grader["venue"] == "polymarket":
+                    graded_via = await self._grade_via_polymarket(
+                        grader["ref"])
+                    if graded_via is not None:
+                        basis, reference, outcome_up = graded_via
+                if basis is None:
+                    # The shipped named-Kalshi rule: a market the
+                    # owner named by ticker grades on its published
+                    # expiration value even when its strike is not
+                    # this line — the value answers the line itself.
+                    named_kalshi = next(
+                        (v for v in venues
+                         if v.get("named") and v["venue"] == "kalshi"
+                         and v.get("ref")), None)
+                    if named_kalshi is not None:
+                        graded_via = await self._grade_via_kalshi(
+                            named_kalshi["ref"], row["line"])
+                        if graded_via is not None:
+                            basis, reference, outcome_up = graded_via
+            else:
+                # Rows logged before auto-follow: the original
+                # named-venue paths, on the row's own venue columns.
+                if row["venue"] == "kalshi" and row["venue_ref"]:
+                    graded_via = await self._grade_via_kalshi(
+                        row["venue_ref"], row["line"])
+                    if graded_via is not None:
+                        basis, reference, outcome_up = graded_via
+                if basis is None and row["venue"] == "polymarket" \
+                        and row["venue_ref"] \
+                        and evidence.get("venue_line_matches"):
+                    graded_via = await self._grade_via_polymarket(
                         row["venue_ref"])
-                    if resolution is not None:
-                        basis = "venue_result"
-                        outcome_up = (1 if resolution["venue_result"]
-                                      == "yes" else 0)
+                    if graded_via is not None:
+                        basis, reference, outcome_up = graded_via
             if basis is None and self._reference_for is not None:
                 try:
                     current = await self._reference_for(row["asset"])

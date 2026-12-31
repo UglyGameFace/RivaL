@@ -7,6 +7,7 @@ inputs the live path supplies.
 """
 from __future__ import annotations
 
+import json
 import math
 import random
 from datetime import UTC, datetime, timedelta
@@ -268,7 +269,7 @@ async def test_kalshi_published_value_grades_the_line(store):
     with store.connect() as conn:
         row = conn.execute(
             "SELECT * FROM rival_owner_line_calls").fetchone()
-    assert row["grade_basis"] == "venue_published_value"
+    assert row["grade_basis"] == "kalshi_result"
     assert row["reference_at_settle"] == 101_500.0
     assert row["won"] == 1
     await eng.aclose()
@@ -435,6 +436,255 @@ async def test_both_doors_flag_identically_and_repeat_stays_flagged(store):
     assert repeat["call_key"] == via_desk["call_key"]
     assert repeat["card"] == via_desk["card"]
     assert any("ALREADY DECIDED" in text for text in repeat["card"])
+    assert eng.summary()["requests"] == 2
+
+
+# ---------------------------------------------------------------------------
+# Auto-follow: both venues found on their own, no named market
+# ---------------------------------------------------------------------------
+
+# A settle exactly on the hour: every Polymarket window (1h, 15m,
+# 5m) ends there, and a Kalshi ladder expiring then can be found.
+SETTLE = NOW + timedelta(hours=1)
+
+
+def kalshi_ladder(*strikes: float, close: datetime = SETTLE,
+                  expiration: str | None = None) -> list[dict]:
+    """One Kalshi above/below event's open markets, venue-shaped."""
+    markets = []
+    for strike in strikes:
+        ticker = f"KXBTCD-TEST-T{int(strike)}"
+        market = {
+            "ticker": ticker, "strike_type": "greater",
+            "floor_strike": strike,
+            "close_time": close.astimezone(UTC).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"),
+            "yes_ask_dollars": "0.40", "no_ask_dollars": "0.62",
+            "result": "", "expiration_value": ""}
+        if expiration is not None:
+            market["result"] = "yes"
+            market["expiration_value"] = expiration
+        markets.append(market)
+    return markets
+
+
+def kalshi_http(markets_by_ticker: dict) -> httpx.AsyncClient:
+    """The module's own Kalshi client, serving single markets."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        ticker = request.url.path.rsplit("/", 1)[-1]
+        market = markets_by_ticker.get(ticker)
+        if market is None:
+            return httpx.Response(404, json={})
+        return httpx.Response(200, json={"market": market})
+
+    return httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="https://x")
+
+
+@pytest.mark.asyncio
+async def test_auto_follow_finds_both_venues_and_labels_them(store):
+    closes = closes_around(100_000.0, per_minute_sigma=0.002)
+
+    async def poly(asset, horizon, *, opened):
+        # Only the hourly window is answered for; its line is the
+        # owner's line, so its price is the verdict venue's.
+        if horizon != 60:
+            return None
+        return SimpleNamespace(price_to_beat=99_000.0, up_ask=0.50,
+                               down_ask=0.52)
+
+    async def series(ticker):
+        assert ticker == "KXBTCD"
+        return kalshi_ladder(97_000.0, 99_500.0)
+
+    eng = engine(store, reference(price=100_000.0, closes=closes),
+                 polymarket_market=poly, kalshi_series_markets=series)
+    result = await eng.request_call(
+        asset="BTC", line=99_000.0, settle_at=SETTLE, now=NOW)
+    assert result["decision"] == "call"
+    infos = {info["venue"]: info for info in result["venue_infos"]}
+    assert set(infos) == {"polymarket", "kalshi"}
+    # Polymarket's line IS the owner's line: it judges the verdict.
+    assert infos["polymarket"]["matches"] is True
+    assert result["venue"] == "polymarket"
+    assert result["venue_side_price"] == 0.50
+    # Kalshi's closest strike (99,500) is a different line: shown,
+    # labeled with its own line, never gap-judged.
+    assert infos["kalshi"]["matches"] is False
+    assert infos["kalshi"]["gap"] is None
+    card = "\n".join(result["card"])
+    assert "Polymarket: 50¢ for the above side" in card
+    assert "Kalshi: 40¢ for the above side for its own line $99,500" \
+        in card
+    # The row records both venues' lines and prices.
+    with store.connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM rival_owner_line_calls").fetchone()
+    recorded = {v["venue"]: v
+                for v in json.loads(row["venues_json"])}
+    assert recorded["polymarket"]["line"] == 99_000.0
+    assert recorded["kalshi"]["line"] == 99_500.0
+    assert recorded["kalshi"]["up_price"] == 0.40
+    # And the Desk record payload carries both venues.
+    recent = eng.recent_calls()
+    assert {v["venue"] for v in recent[0]["venues"]} == \
+        {"polymarket", "kalshi"}
+
+
+@pytest.mark.asyncio
+async def test_auto_kalshi_same_line_strike_grades_on_kalshi(store):
+    closes = closes_around(100_000.0, per_minute_sigma=0.0005)
+    markets = kalshi_ladder(90_000.0, expiration="101500.00")
+    by_ticker = {m["ticker"]: m for m in markets}
+
+    async def series(ticker):
+        return markets
+
+    eng = engine(store, reference(price=100_000.0, closes=closes),
+                 kalshi_series_markets=series,
+                 client=kalshi_http(by_ticker))
+    result = await eng.request_call(
+        asset="BTC", line=90_000.0, settle_at=SETTLE, now=NOW)
+    assert result["decision"] == "call"
+    assert result["venue"] == "kalshi"
+    assert result["venue_side_price"] == 0.40
+    assert await eng.settle(now=SETTLE + timedelta(minutes=1)) == 1
+    with store.connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM rival_owner_line_calls").fetchone()
+    assert row["grade_basis"] == "kalshi_result"
+    assert row["reference_at_settle"] == 101_500.0
+    assert row["won"] == 1
+    await eng.aclose()
+
+
+@pytest.mark.asyncio
+async def test_auto_nonmatching_lines_fall_back_to_blend(store):
+    closes = closes_around(100_000.0, per_minute_sigma=0.0005)
+    live = {"ref": reference(price=100_000.0, closes=closes)}
+
+    async def reference_for(asset: str):
+        return live["ref"]
+
+    async def poly(asset, horizon, *, opened):
+        if horizon != 60:
+            return None
+        # The venue's window line is 2% away from the owner's line.
+        return SimpleNamespace(price_to_beat=92_000.0, up_ask=0.30,
+                               down_ask=0.72)
+
+    async def series(ticker):
+        return kalshi_ladder(92_500.0)
+
+    eng = TargetLineCalls(
+        store, reference_for=reference_for, polymarket_market=poly,
+        kalshi_series_markets=series)
+    result = await eng.request_call(
+        asset="BTC", line=90_000.0, settle_at=SETTLE, now=NOW)
+    assert result["decision"] == "call"
+    # Neither venue's line is the owner's: no gap, no venue price
+    # recorded as the call's, both shown labeled with their lines.
+    assert result["gap"] is None
+    assert result["venue_side_price"] is None
+    assert result["venue"] is None
+    card = "\n".join(result["card"])
+    assert "for its own line $92,000" in card
+    assert "for its own line $92,500" in card
+    live["ref"] = reference(price=101_000.0, closes=closes,
+                            at=SETTLE + timedelta(minutes=1))
+    assert await eng.settle(now=SETTLE + timedelta(minutes=1)) == 1
+    with store.connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM rival_owner_line_calls").fetchone()
+    assert row["grade_basis"] == "blend_print_at_settle"
+    assert row["won"] == 1
+
+
+@pytest.mark.asyncio
+async def test_auto_lookup_failure_still_answers_on_the_blend(store):
+    closes = closes_around(100_000.0, per_minute_sigma=0.0005)
+
+    async def poly(asset, horizon, *, opened):
+        raise RuntimeError("venue down")
+
+    async def series(ticker):
+        raise RuntimeError("venue down")
+
+    eng = engine(store, reference(price=100_000.0, closes=closes),
+                 polymarket_market=poly, kalshi_series_markets=series)
+    result = await eng.request_call(
+        asset="BTC", line=90_000.0, settle_at=SETTLE, now=NOW)
+    assert result["decision"] == "call"
+    assert result["venue_infos"] == []
+    assert result["venue"] is None
+    assert eng.summary()["calls"] == 1
+
+
+@pytest.mark.asyncio
+async def test_named_market_takes_precedence_and_auto_fills_in(store):
+    closes = closes_around(100_000.0, per_minute_sigma=0.0005)
+    named = {"ticker": "KXBTCD-NAMED-1", "strike_type": "greater",
+             "floor_strike": 90_000.0, "close_time": "x",
+             "yes_ask_dollars": "0.40", "no_ask_dollars": "0.62",
+             "result": "yes", "expiration_value": "101500.00"}
+
+    async def poly(asset, horizon, *, opened):
+        if horizon != 60:
+            return None
+        return SimpleNamespace(price_to_beat=95_000.0, up_ask=0.30,
+                               down_ask=0.72)
+
+    async def series(ticker):  # pragma: no cover - must not be read
+        raise AssertionError("auto Kalshi must not run when named")
+
+    eng = engine(store, reference(price=100_000.0, closes=closes),
+                 polymarket_market=poly, kalshi_series_markets=series,
+                 client=kalshi_http({"KXBTCD-NAMED-1": named}))
+    result = await eng.request_call(
+        asset="BTC", line=90_000.0, settle_at=SETTLE,
+        market_text="KXBTCD-NAMED-1", now=NOW)
+    assert result["decision"] == "call"
+    # The named Kalshi market identifies the Kalshi side; auto
+    # Polymarket still fills in beside it.
+    assert result["venue"] == "kalshi"
+    assert result["venue_ref"] == "KXBTCD-NAMED-1"
+    assert {i["venue"] for i in result["venue_infos"]} == \
+        {"kalshi", "polymarket"}
+    assert await eng.settle(now=SETTLE + timedelta(minutes=1)) == 1
+    with store.connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM rival_owner_line_calls").fetchone()
+    assert row["grade_basis"] == "kalshi_result"
+    await eng.aclose()
+
+
+@pytest.mark.asyncio
+async def test_auto_follow_both_doors_identical(store):
+    closes = closes_around(100_000.0, per_minute_sigma=0.002)
+
+    async def poly(asset, horizon, *, opened):
+        if horizon != 60:
+            return None
+        return SimpleNamespace(price_to_beat=99_000.0, up_ask=0.50,
+                               down_ask=0.52)
+
+    async def series(ticker):
+        return kalshi_ladder(99_500.0)
+
+    eng = engine(store, reference(price=100_000.0, closes=closes),
+                 polymarket_market=poly, kalshi_series_markets=series)
+    via_command = await eng.request_call(
+        asset="BTC", line=99_000.0, settle_at=SETTLE, now=NOW)
+    via_desk = await eng.request_call(
+        asset="BTC", line=99_000.0, settle_at=SETTLE, now=NOW,
+        source="desk", request_key="desk-auto-1")
+    assert via_desk["card"] == via_command["card"]
+    repeat = await eng.request_call(
+        asset="BTC", line=99_000.0, settle_at=SETTLE,
+        now=NOW + timedelta(minutes=2),
+        source="desk", request_key="desk-auto-1")
+    assert repeat["card"] == via_desk["card"]
     assert eng.summary()["requests"] == 2
 
 

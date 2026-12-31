@@ -86,6 +86,26 @@ state transitions in the same transaction as the fired/closed
 row's insert, so repeat evaluations and repeat deliveries cannot
 double-fire. Calls only, as everywhere here: a watch never
 places a bet or an order.
+
+The profit bar (owner order 2026-12-31): winning often is not
+the same as making money — most of this family's early calls
+went in at 82–100¢, where a win pays pennies and a loss costs
+nearly a dollar. So every CALL also carries a profit-bar mark,
+computed by ``profit_bar`` from the same measured inputs: the
+call is ACTIONABLE only when a venue whose line matches the
+owner's sells the called side, the after-fee gap against that
+verdict venue reaches ``PROFIT_MIN_GAP_AFTER_FEE`` (the verdict
+pack's selectivity law: never fire on a claimed edge under ~5
+points), and RivaL's fair price for the side sits in the money
+band (``PROFIT_BAND_MIN``..``PROFIT_BAND_MAX``) where a correct
+call pays real money. Every other call is NOT ACTIONABLE with
+the one plain reason. The mark is a label only — it never
+refuses anything, never changes what counts as a call, and
+never changes the verdict or grading venue; watch firing rules
+are untouched, and a watch-fired call simply carries its mark.
+When more than one venue's line matches, the card also ranks
+the matching venues by their after-fee gap for the called
+side, best first, naming the best price to buy at.
 """
 from __future__ import annotations
 
@@ -136,6 +156,23 @@ NEAR_TIE_MIN_SIDE = 0.60
 # the card and the record flag it so a 98¢ "win" never presents as
 # a live call. A label only; it never refuses anything.
 ALREADY_DECIDED_MIN_SIDE = 0.95
+# The profit bar (owner order 2026-12-31): the after-fee gap a
+# call must leave against the verdict venue before it is worth
+# acting on — the Dec 30 verdict pack's selectivity law, never
+# fire on a claimed edge under ~5 points — and the money band
+# the fair price must sit in: at or above the near-tie floor
+# (below it there is no call at all) and at or below 85¢ (above
+# it a win pays pennies against a near-dollar loss). A label on
+# calls only; it refuses nothing and changes no verdict.
+PROFIT_MIN_GAP_AFTER_FEE = 0.05
+PROFIT_BAND_MIN = NEAR_TIE_MIN_SIDE
+PROFIT_BAND_MAX = 0.85
+_PROFIT_REASON_TEXT = {
+    "no_venue_price": "No venue price to buy at for this line.",
+    "gap_too_small": "The gap is under 5¢ after the venue's fee.",
+    "outside_money_band": (
+        "The price is outside the money band (60¢ to 85¢)."),
+}
 # A venue line within this relative distance of the owner's line
 # is the same line (the venue's published strike vs the owner's
 # rounding of it); beyond it the venue price is context, labeled
@@ -207,6 +244,8 @@ CREATE TABLE IF NOT EXISTS rival_owner_line_calls (
     fair_up DOUBLE PRECISION,
     fair_side DOUBLE PRECISION,
     already_decided INTEGER NOT NULL DEFAULT 0,
+    actionable INTEGER NOT NULL DEFAULT 0,
+    profit_reason TEXT,
     venue TEXT,
     venue_ref TEXT,
     venue_line DOUBLE PRECISION,
@@ -248,6 +287,7 @@ _COLUMNS = (
     "decision", "reason", "side", "source", "request_key",
     "spot", "sigma_per_second",
     "seconds_left", "fair_up", "fair_side", "already_decided",
+    "actionable", "profit_reason",
     "venue", "venue_ref",
     "venue_line", "venue_side_price", "venue_fee", "gap",
     "edge_after_fee", "venues_json", "evidence_json", "watch_key",
@@ -439,6 +479,28 @@ def _pick_verdict_venue(candidates: list[dict],
     return named[0] if named else None
 
 
+def _venue_side_fee(venue: dict, side_price: float, *, asset: str,
+                    issued_at: datetime) -> float | None:
+    """One venue's own fee for buying one share at ``side_price``.
+
+    The exact fee math the verdict's fee rule uses — Polymarket's
+    scheduled rate for the asset/horizon, Kalshi's taker fee —
+    shared in one place so the profit bar prices every venue the
+    same way the verdict does. None when the venue's schedule
+    cannot be priced (a Polymarket market with no horizon).
+    """
+    if venue["venue"] == "polymarket":
+        if venue.get("horizon") is None:
+            return None
+        rate = polymarket_scheduled_fee_rate(
+            asset=asset, horizon=int(venue["horizon"]),
+            issued_at=issued_at)
+        return polymarket_fee(side_price, rate)
+    if venue["venue"] == "kalshi":
+        return kalshi_fee(side_price)
+    return None
+
+
 def decide(*, fair_up: float | None, spot: float | None,
            line: float, seconds_left: float,
            reference_age_seconds: float | None,
@@ -493,14 +555,8 @@ def decide(*, fair_up: float | None, spot: float | None,
                       else venue["down_price"])
         if side_price is not None:
             out["venue_side_price"] = side_price
-            fee = None
-            if venue["venue"] == "polymarket":
-                rate = polymarket_scheduled_fee_rate(
-                    asset=asset, horizon=int(venue["horizon"]),
-                    issued_at=issued_at)
-                fee = polymarket_fee(side_price, rate)
-            elif venue["venue"] == "kalshi":
-                fee = kalshi_fee(side_price)
+            fee = _venue_side_fee(
+                venue, side_price, asset=asset, issued_at=issued_at)
             out["venue_fee"] = fee
             out["gap"] = fair_side - side_price
             if fee is not None:
@@ -516,6 +572,87 @@ def decide(*, fair_up: float | None, spot: float | None,
     # price the move already happened. It changes nothing about
     # the verdict — the card and the record carry the label.
     out["already_decided"] = fair_side >= ALREADY_DECIDED_MIN_SIDE
+    return out
+
+
+def profit_bar(*, decision: str, side: str | None,
+               fair_side: float | None,
+               verdict_venue: dict | None,
+               candidates: list[dict], asset: str,
+               issued_at: datetime) -> dict:
+    """The profit-bar mark for one consult, from measured inputs.
+
+    Judges CALLS only — a refusal already carries its own plain
+    reason, so a no-call's mark is None (nothing is stored but the
+    default flag, and no mark renders). A call is ACTIONABLE when
+    all three hold, checked in this order: a verdict venue exists
+    (a found venue whose line matches the owner's, selling the
+    called side); the after-fee gap against it — fair price minus
+    its price minus its own fee, the same math ``decide`` uses —
+    reaches ``PROFIT_MIN_GAP_AFTER_FEE``; and the fair price sits
+    in the money band. Otherwise NOT ACTIONABLE with the one
+    plain reason for the first condition that failed.
+
+    The ranking prices every matching venue's called side after
+    that venue's own fee, best first. It is display only: it
+    never changes the verdict venue, the grading venue, or the
+    mark (the mark answers to the verdict venue alone).
+    """
+    out: dict = {"actionable": None, "reason": None,
+                 "reason_text": None, "ranking": []}
+    if decision != "call" or side is None or fair_side is None:
+        return out
+
+    def side_price_of(candidate: dict) -> float | None:
+        return (candidate.get("up_price") if side == "above"
+                else candidate.get("down_price"))
+
+    ranking = []
+    for candidate in candidates:
+        if not candidate.get("matches"):
+            continue
+        price = side_price_of(candidate)
+        if price is None:
+            continue
+        fee = _venue_side_fee(
+            candidate, price, asset=asset, issued_at=issued_at)
+        ranking.append({
+            "venue": candidate["venue"],
+            "ref": candidate.get("ref"),
+            "line": candidate.get("line"),
+            "side_price": price, "fee": fee,
+            "edge_after_fee": (fair_side - price - fee
+                               if fee is not None else None),
+        })
+    # Best after-fee gap first; a venue whose fee cannot be
+    # priced sorts last rather than pretending a number.
+    ranking.sort(key=lambda entry: (
+        entry["edge_after_fee"] is None,
+        -(entry["edge_after_fee"] or 0.0)))
+    out["ranking"] = ranking
+
+    verdict_edge = None
+    if verdict_venue is not None and verdict_venue.get("matches"):
+        price = side_price_of(verdict_venue)
+        if price is not None:
+            fee = _venue_side_fee(
+                verdict_venue, price, asset=asset,
+                issued_at=issued_at)
+            if fee is not None:
+                verdict_edge = fair_side - price - fee
+    if verdict_edge is None:
+        out["actionable"] = False
+        out["reason"] = "no_venue_price"
+    elif verdict_edge < PROFIT_MIN_GAP_AFTER_FEE:
+        out["actionable"] = False
+        out["reason"] = "gap_too_small"
+    elif not PROFIT_BAND_MIN <= fair_side <= PROFIT_BAND_MAX:
+        out["actionable"] = False
+        out["reason"] = "outside_money_band"
+    else:
+        out["actionable"] = True
+    if out["reason"] is not None:
+        out["reason_text"] = _PROFIT_REASON_TEXT[out["reason"]]
     return out
 
 
@@ -556,6 +693,15 @@ def card_lines(result: dict) -> list[str]:
             lines.append(
                 "**ALREADY DECIDED** — the move already happened; "
                 "there's nothing left in this one.")
+        if result.get("actionable") is not None:
+            if result["actionable"]:
+                lines.append(
+                    "**ACTIONABLE** — real room after the venue's "
+                    "fee, at a price in the money band.")
+            else:
+                lines.append(
+                    "**NOT ACTIONABLE** — "
+                    f"{result.get('profit_reason_text') or ''}")
     else:
         lines.append(f"**NO CALL** — {result['reason_text']}")
         if fair is not None and result.get("side") is not None:
@@ -581,6 +727,28 @@ def card_lines(result: dict) -> list[str]:
             if venue.get("gap") is not None:
                 lines.append(
                     f"Gap: {venue['gap'] * 100:+.1f}¢ before the venue's fee")
+    ranking = result.get("profit_ranking") or []
+    if ranking:
+        def _rank_name(entry: dict) -> str:
+            return "Kalshi" if entry["venue"] == "kalshi" \
+                else "Polymarket"
+
+        def _rank_edge(entry: dict) -> str:
+            edge = entry.get("edge_after_fee")
+            return f"{edge * 100:.1f}¢" if edge is not None else "—"
+
+        if len(ranking) > 1:
+            lines.append(
+                f"Best price: {_rank_name(ranking[0])} — "
+                f"{_rank_edge(ranking[0])} after fees")
+            for entry in ranking:
+                lines.append(
+                    f"{_rank_name(entry)}: {_rank_edge(entry)} "
+                    "after fees")
+        else:
+            lines.append(
+                f"{_rank_name(ranking[0])}: "
+                f"{_rank_edge(ranking[0])} after its fee")
     if result.get("venue_unreadable"):
         lines.append(
             "(That market reference could not be used for this "
@@ -649,10 +817,15 @@ class TargetLineCalls:
         already-decided guard keep already_decided=0 (none of them
         were flagged — the flag did not exist); rows logged before
         auto-follow keep venues_json NULL (the one venue they knew
-        is on the row's own venue columns and in their evidence).
+        is on the row's own venue columns and in their evidence);
+        rows logged before the profit bar keep actionable=0 with a
+        NULL profit reason (they were never marked — the bar did
+        not exist — and the Desk record shows a mark only where a
+        reason or the actionable flag was actually recorded).
         """
         added = ("source", "request_key", "already_decided",
-                 "venues_json", "watch_key")
+                 "venues_json", "watch_key", "actionable",
+                 "profit_reason")
         database = getattr(self.store, "database", None)
         if database is not None:
             present = set(database.column_names(
@@ -687,6 +860,14 @@ class TargetLineCalls:
             conn.execute(
                 "ALTER TABLE rival_owner_line_calls ADD COLUMN "
                 "watch_key TEXT")
+        if "actionable" not in present:
+            conn.execute(
+                "ALTER TABLE rival_owner_line_calls ADD COLUMN "
+                "actionable INTEGER NOT NULL DEFAULT 0")
+        if "profit_reason" not in present:
+            conn.execute(
+                "ALTER TABLE rival_owner_line_calls ADD COLUMN "
+                "profit_reason TEXT")
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS "
             "idx_owner_line_calls_request_key ON "
@@ -1087,6 +1268,14 @@ class TargetLineCalls:
         if reason_override is not None \
                 and verdict["decision"] == "no_call":
             verdict = {**verdict, "reason": reason_override}
+        # The profit bar judges the verdict the consult reached —
+        # the same candidates, the same fee math — and changes
+        # nothing about it. A watch-fired call runs this identical
+        # core, so its mark is computed the same way.
+        profit = profit_bar(
+            decision=verdict["decision"], side=verdict["side"],
+            fair_side=verdict["fair_side"], verdict_venue=venue,
+            candidates=candidates, asset=asset, issued_at=stamp)
         reason_code = reason_text = None
         if verdict["reason"] is not None:
             reason_code, reason_text = verdict["reason"]
@@ -1162,6 +1351,12 @@ class TargetLineCalls:
                 "venue_unreadable": venue_unreadable,
                 "venue_info": venue_info,
                 "venue_infos": venue_infos,
+                "profit": {
+                    "actionable": profit["actionable"],
+                    "reason": profit["reason"],
+                    "reason_text": profit["reason_text"],
+                    "ranking": profit["ranking"],
+                },
             },
         }
         call_key = uuid.uuid4().hex
@@ -1175,6 +1370,8 @@ class TargetLineCalls:
             "sigma_per_second": sigma, "seconds_left": seconds_left,
             "fair_up": fair_up, "fair_side": verdict["fair_side"],
             "already_decided": 1 if verdict["already_decided"] else 0,
+            "actionable": 1 if profit["actionable"] else 0,
+            "profit_reason": profit["reason"],
             "venue": (venue["venue"] if venue is not None
                       else (ref.get("venue") if ref and "venue" in ref
                             else None)),
@@ -1194,6 +1391,10 @@ class TargetLineCalls:
         result["venue_unreadable"] = venue_unreadable
         result["venue_info"] = venue_info
         result["venue_infos"] = venue_infos
+        result["actionable"] = profit["actionable"]
+        result["profit_reason"] = profit["reason"]
+        result["profit_reason_text"] = profit["reason_text"]
+        result["profit_ranking"] = profit["ranking"]
         result["card"] = card_lines(result)
         return result, row
 
@@ -1236,6 +1437,15 @@ class TargetLineCalls:
             # the list, so wrap it rather than lose the venue.
             infos = [result["venue_info"]]
         result["venue_infos"] = infos
+        # The profit bar rides in the card context like the rest
+        # of the card. Rows logged before it existed carry no
+        # profit block: their mark stays None, so their rebuilt
+        # card renders exactly as it did when it was answered.
+        profit = context.get("profit") or {}
+        result["actionable"] = profit.get("actionable")
+        result["profit_reason"] = profit.get("reason")
+        result["profit_reason_text"] = profit.get("reason_text")
+        result["profit_ranking"] = profit.get("ranking") or []
         result["card"] = card_lines(result)
         return result
 
@@ -1251,7 +1461,8 @@ class TargetLineCalls:
             rows = conn.execute(
                 "SELECT call_key, requested_at, asset, line, "
                 "settle_at, decision, reason, side, source, spot, "
-                "fair_side, already_decided, venue, venue_line, "
+                "fair_side, already_decided, actionable, "
+                "profit_reason, venue, venue_line, "
                 "venue_side_price, venues_json, watch_key, "
                 "gap, graded_at, "
                 "grade_basis, reference_at_settle, outcome_up, won "
@@ -1270,6 +1481,8 @@ class TargetLineCalls:
                     venues = None
             item["venues"] = venues if isinstance(venues, list) \
                 else []
+            item["profit_reason_text"] = _PROFIT_REASON_TEXT.get(
+                item.get("profit_reason") or "")
             out.append(item)
         return out
 

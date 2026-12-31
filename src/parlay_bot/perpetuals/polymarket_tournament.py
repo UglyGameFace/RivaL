@@ -577,6 +577,18 @@ class PolymarketTournamentRecorder:
             ).fetchall()
         rows = []
         for row in calls:
+            # The live entry cap binds every engine identically
+            # (2026-12-30, the outside diagnosis's research-
+            # variant item): a trigger call entered above the
+            # cap is a capped refusal graded would-have-been —
+            # the same projection the incumbent's capped
+            # decisions and the learner-direction challenger
+            # get — never a fire. A variant's record therefore
+            # only ever counts prices a follower could actually
+            # have taken under the live rules.
+            entry = row["entry_price"]
+            over_cap = (entry is not None
+                        and float(entry) > ENTRY_PRICE_CAP)
             evidence = {
                 "engine": engine.engine_id,
                 "scope": scope_key(row["asset"], int(row["horizon"])),
@@ -590,13 +602,16 @@ class PolymarketTournamentRecorder:
                 asset=row["asset"], horizon=int(row["horizon"]),
                 slug=row["slug"], condition_id=row["condition_id"],
                 window_start=int(row["window_start"]),
-                decided_at=str(row["issued_at"]), state="fired",
+                decided_at=str(row["issued_at"]),
+                state="capped" if over_cap else "fired",
                 state_detail=None, direction=row["direction"],
                 entry_price=row["entry_price"],
                 probability_up=None,
                 market_probability_up=row["market_baseline"],
                 call_issued_at=_as_text(row["issued_at"]),
-                grading_basis="call", source_ref="trigger_calls",
+                grading_basis=("would_have_been" if over_cap
+                               else "call"),
+                source_ref="trigger_calls",
                 evidence=evidence, projected_at=projected_at))
         with self._lock, self.store.connect() as conn:
             counts["trigger_fired"] += self._insert_rows(conn, rows)

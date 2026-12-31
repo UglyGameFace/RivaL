@@ -1001,12 +1001,12 @@ class TargetLineCalls:
         horizons = (horizon,) if horizon is not None \
             else POLYMARKET_AUTO_HORIZONS
         probes = []
-        for horizon in horizons:
-            period = horizon * 60
+        for probe_horizon in horizons:
+            period = probe_horizon * 60
             if settle_ts % period:
                 continue
             opened = datetime.fromtimestamp(settle_ts - period, UTC)
-            probes.append((horizon, opened))
+            probes.append((probe_horizon, opened))
         if not probes:
             return None
 
@@ -1021,21 +1021,22 @@ class TargetLineCalls:
                 return None
 
         notices = await asyncio.gather(
-            *(probe(horizon, opened) for horizon, opened in probes))
-        for (horizon, opened), notice in zip(probes, notices):
+            *(probe(probe_horizon, opened)
+              for probe_horizon, opened in probes))
+        for (probe_horizon, opened), notice in zip(probes, notices):
             if notice is None:
                 continue
             if notice.price_to_beat is None and notice.up_ask is None \
                     and notice.down_ask is None:
                 continue  # an empty shell of a market shows nothing
-            label = {5: "5m", 15: "15m", 60: "1h"}[horizon]
+            label = {5: "5m", 15: "15m", 60: "1h"}[probe_horizon]
             return {"venue": "polymarket",
                     "ref": (f"{asset.lower()}-updown-{label}-"
                             f"{int(opened.timestamp())}"),
                     "line": notice.price_to_beat,
                     "up_price": notice.up_ask,
                     "down_price": notice.down_ask,
-                    "horizon": horizon, "named": False}
+                    "horizon": probe_horizon, "named": False}
         return None
 
     async def _kalshi_series(self, series: str) -> list[dict]:

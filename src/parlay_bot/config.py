@@ -96,6 +96,21 @@ class Settings(BaseSettings):
     # redeploy — the command stops answering and the grading sweep
     # stops; logged rows stay as history.
     rival_target_line_calls_enabled: bool = Field(default=True)
+    # The Desk-face door for owner target-line calls (owner order
+    # 2026-12-30, the second half of the /line build): the bot polls
+    # the Trading Desk worker for line requests the owner submitted
+    # on desk.the420lobby.com and answers them through the SAME
+    # TargetLineCalls engine the /line command uses — one call path,
+    # two doors, one rival_owner_line_calls record (desk rows carry
+    # source='desk'). Lands dark: without the enable flag AND the
+    # dedicated line secret (a Worker secret on the Desk, set apart
+    # from the snapshot ingest secret) the bridge never starts.
+    # Rollback: set RIVAL_TARGET_LINE_DESK_ENABLED=false and
+    # redeploy — /line keeps working, the Desk form stops answering.
+    rival_target_line_desk_enabled: bool = Field(default=False)
+    rival_target_line_desk_url: str = Field(
+        default="https://desk.the420lobby.com")
+    rival_desk_line_secret: SecretStr | None = Field(default=None)
     # Advance-forecast issuance (AdvanceForecastMonitor ->
     # rival_advance_forecasts). RETIRED 2026-12-24 on the owner's
     # kill order (pipes audit): 1.09M forecasts issued, model Brier

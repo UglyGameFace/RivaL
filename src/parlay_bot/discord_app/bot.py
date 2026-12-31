@@ -340,6 +340,7 @@ class RivalDiscordClient(discord.Client):
         self._kalshi_updown_task: asyncio.Task[None] | None = None
         self.kalshi_updown = None
         self._target_line_task: asyncio.Task[None] | None = None
+        self._target_line_desk_task: asyncio.Task[None] | None = None
         self.target_line_calls = None
         # Convergence collector: the latest 15m Polymarket notice per
         # contract, kept past its close so the loop can resolve the
@@ -2199,6 +2200,19 @@ class RivalDiscordClient(discord.Client):
                 self._target_line_task = self._spawn_worker(
                     self._target_line_loop(), name="rival-target-line",
                 )
+            # The Desk-face door for the same calls (owner order
+            # 2026-12-30): polls the Trading Desk worker for line
+            # requests and answers them through the same engine.
+            # Lands dark — it spawns only with its enable flag on
+            # AND the dedicated line secret provisioned.
+            if self._target_line_desk_task is None \
+                    and self.settings.rival_target_line_calls_enabled \
+                    and self.settings.rival_target_line_desk_enabled \
+                    and self.settings.rival_desk_line_secret is not None:
+                self._target_line_desk_task = self._spawn_worker(
+                    self._target_line_desk_loop(),
+                    name="rival-target-line-desk",
+                )
             if self._records_task is None and self.research_drive is not None:
                 self._records_task = self._spawn_worker(
                     self._records_loop(), name="rival-records-backup",
@@ -2480,6 +2494,26 @@ class RivalDiscordClient(discord.Client):
                 self.store, reference_for=reference_for,
                 polymarket_market=polymarket_market)
         return self.target_line_calls
+
+    async def _target_line_desk_loop(self) -> None:
+        """The Desk-face door: poll the Desk worker, answer through
+        the same target-line engine the /line command consults."""
+        await self.wait_until_ready()
+        from parlay_bot.perpetuals.target_line_desk import (
+            TargetLineDeskBridge,
+        )
+
+        bridge = TargetLineDeskBridge(
+            self._target_line_engine(),
+            base_url=self.settings.rival_target_line_desk_url,
+            secret=self.settings.rival_desk_line_secret.get_secret_value(),
+        )
+        _LOG.info("RivaL owner-line Desk door polling %s",
+                  self.settings.rival_target_line_desk_url)
+        try:
+            await bridge.run()
+        finally:
+            await bridge.aclose()
 
     async def _target_line_loop(self) -> None:
         """Grading sweep for owner target-line calls (/line)."""
@@ -6790,6 +6824,7 @@ class RivalDiscordClient(discord.Client):
         "_research_loop_task", "_candidate_task",
         "_archive_task", "_context_task",
         "_records_task", "_kalshi_updown_task", "_target_line_task",
+        "_target_line_desk_task",
         "_heartbeat_task", "_status_task", "_benefit_task",
         "_loop_watch_task", "_memory_task", "_container_census_task",
         "_board_receipt_task",

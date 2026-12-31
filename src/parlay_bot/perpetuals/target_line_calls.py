@@ -15,6 +15,11 @@ The discipline is the live engine's, unchanged:
 - a stale or abstaining blend read refuses (no call on old prices);
 - a line the fair price cannot separate from a coin flip refuses
   (near-tie: the favored side under ``NEAR_TIE_MIN_SIDE``);
+- a call whose favored side is already priced at or beyond
+  ``ALREADY_DECIDED_MIN_SIDE`` still counts, still logs and still
+  grades — but the card flags it ALREADY DECIDED, because the move
+  already happened and there is nothing left in it (a label,
+  never a refusal);
 - against a venue price on the SAME line, a call must clear the
   venue's own fee — fair minus venue price minus fee at or below
   zero is a no-call, the composed engine's skip rule;
@@ -82,6 +87,11 @@ STALE_AFTER_SECONDS = 30.0
 # RivaL will call a direction. Under it the honest answer is that
 # the line is a coin flip for the time left.
 NEAR_TIE_MIN_SIDE = 0.60
+# Already decided: at or beyond this fair price for the favored
+# side, the move has already happened — the call still stands, but
+# the card and the record flag it so a 98¢ "win" never presents as
+# a live call. A label only; it never refuses anything.
+ALREADY_DECIDED_MIN_SIDE = 0.95
 # A venue line within this relative distance of the owner's line
 # is the same line (the venue's published strike vs the owner's
 # rounding of it); beyond it the venue price is context, labeled
@@ -109,6 +119,7 @@ CREATE TABLE IF NOT EXISTS rival_owner_line_calls (
     seconds_left DOUBLE PRECISION,
     fair_up DOUBLE PRECISION,
     fair_side DOUBLE PRECISION,
+    already_decided INTEGER NOT NULL DEFAULT 0,
     venue TEXT,
     venue_ref TEXT,
     venue_line DOUBLE PRECISION,
@@ -131,7 +142,8 @@ _COLUMNS = (
     "call_key", "model", "requested_at", "asset", "line", "settle_at",
     "decision", "reason", "side", "source", "request_key",
     "spot", "sigma_per_second",
-    "seconds_left", "fair_up", "fair_side", "venue", "venue_ref",
+    "seconds_left", "fair_up", "fair_side", "already_decided",
+    "venue", "venue_ref",
     "venue_line", "venue_side_price", "venue_fee", "gap",
     "edge_after_fee", "evidence_json",
 )
@@ -273,7 +285,8 @@ def decide(*, fair_up: float | None, spot: float | None,
     out: dict = {
         "decision": "no_call", "reason": None, "side": None,
         "fair_up": fair_up,
-        "fair_side": None, "venue_side_price": None,
+        "fair_side": None, "already_decided": False,
+        "venue_side_price": None,
         "venue_fee": None, "gap": None, "edge_after_fee": None,
         "venue_line_matches": None,
     }
@@ -329,6 +342,10 @@ def decide(*, fair_up: float | None, spot: float | None,
                          "no room left after its fee."))
                     return out
     out["decision"] = "call"
+    # The flag rides along with a standing call only: at this
+    # price the move already happened. It changes nothing about
+    # the verdict — the card and the record carry the label.
+    out["already_decided"] = fair_side >= ALREADY_DECIDED_MIN_SIDE
     return out
 
 
@@ -365,6 +382,10 @@ def card_lines(result: dict) -> list[str]:
         lines.append(
             f"**CALL: {side_word} the line** — RivaL's fair price "
             f"{_cents(fair)} for that side")
+        if result.get("already_decided"):
+            lines.append(
+                "**ALREADY DECIDED** — the move already happened; "
+                "there's nothing left in this one.")
     else:
         lines.append(f"**NO CALL** — {result['reason_text']}")
         if fair is not None and result.get("side") is not None:
@@ -440,27 +461,32 @@ class TargetLineCalls:
         self._ready = True
 
     def _ensure_door_columns(self, conn) -> None:
-        """Add the Desk-door columns to a pre-door table.
+        """Add the later columns to a table created before them.
 
         CREATE TABLE IF NOT EXISTS cannot extend a table created
         before the Desk entry shipped, so extend it after the DDL
         runs — introspect first, the same additive pattern as the
         convergence gap-repair columns. Rows logged before the door
         keep source='discord' (they all came through the command)
-        and a NULL request key.
+        and a NULL request key; rows logged before the
+        already-decided guard keep already_decided=0 (none of them
+        were flagged — the flag did not exist).
         """
+        added = ("source", "request_key", "already_decided")
         database = getattr(self.store, "database", None)
         if database is not None:
-            present = database.column_names(
-                conn, "rival_owner_line_calls")
-        else:  # a bare store in tests: probe by selecting
-            try:
-                conn.execute(
-                    "SELECT source, request_key FROM "
-                    "rival_owner_line_calls LIMIT 0")
-                present = {"source", "request_key"}
-            except Exception:  # noqa: BLE001 - columns absent
-                present = set()
+            present = set(database.column_names(
+                conn, "rival_owner_line_calls"))
+        else:  # a bare store in tests: probe each column by selecting
+            present = set()
+            for name in added:
+                try:
+                    conn.execute(
+                        f"SELECT {name} FROM "
+                        "rival_owner_line_calls LIMIT 0")
+                    present.add(name)
+                except Exception:  # noqa: BLE001, S110 - column absent
+                    pass
         if "source" not in present:
             conn.execute(
                 "ALTER TABLE rival_owner_line_calls ADD COLUMN "
@@ -469,6 +495,10 @@ class TargetLineCalls:
             conn.execute(
                 "ALTER TABLE rival_owner_line_calls ADD COLUMN "
                 "request_key TEXT")
+        if "already_decided" not in present:
+            conn.execute(
+                "ALTER TABLE rival_owner_line_calls ADD COLUMN "
+                "already_decided INTEGER NOT NULL DEFAULT 0")
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS "
             "idx_owner_line_calls_request_key ON "
@@ -691,6 +721,7 @@ class TargetLineCalls:
             "request_key": request_key, "spot": spot,
             "sigma_per_second": sigma, "seconds_left": seconds_left,
             "fair_up": fair_up, "fair_side": verdict["fair_side"],
+            "already_decided": 1 if verdict["already_decided"] else 0,
             "venue": (venue["venue"] if venue is not None
                       else (ref.get("venue") if ref and "venue" in ref
                             else None)),
@@ -778,7 +809,8 @@ class TargetLineCalls:
             rows = conn.execute(
                 "SELECT call_key, requested_at, asset, line, "
                 "settle_at, decision, reason, side, source, spot, "
-                "fair_side, venue, venue_side_price, gap, graded_at, "
+                "fair_side, already_decided, venue, venue_side_price, "
+                "gap, graded_at, "
                 "grade_basis, reference_at_settle, outcome_up, won "
                 "FROM rival_owner_line_calls "
                 "ORDER BY requested_at DESC LIMIT ?",

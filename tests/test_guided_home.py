@@ -482,9 +482,10 @@ def test_every_legacy_tool_is_grouped_without_duplicate_global_commands(tmp_path
         roots = {c.name for c in bot.tree.get_commands()}
         # "stocks" joined the shortcuts 2026-12-01 (stock lane slice 3).
         # "pmus" joined the shortcuts 2026-12-01 (PMUS lane slice 3).
+        # "line" joined the shortcuts 2026-12-30 (owner target-line calls).
         assert roots == {
-            "pmus", "rival", "rival-signal", "rival-stop", "rival-tools",
-            "stocks"}
+            "line", "pmus", "rival", "rival-signal", "rival-stop",
+            "rival-tools", "stocks"}
         group = bot.tree.get_command("rival-tools")
         names = [c.name for c in group.commands]
         # health, source-health and stream-status became views of status;

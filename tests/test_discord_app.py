@@ -128,9 +128,10 @@ async def test_discord_client_registers_rival_and_data_status_without_message_in
         # Beginner-facing command discovery stays small. Previous niche
         # commands remain as functional advanced subcommands.
         # "pmus" joined the shortcuts 2026-12-01 (PMUS lane slice 3).
+        # "line" joined 2026-12-30 (owner target-line calls).
         assert {c.name for c in client.tree.get_commands()} == {
-            "pmus", "rival", "rival-signal", "rival-stop", "rival-tools",
-            "stocks",
+            "line", "pmus", "rival", "rival-signal", "rival-stop",
+            "rival-tools", "stocks",
         }
         tools = client.tree.get_command("rival-tools")
         assert {c.name for c in tools.commands} == {

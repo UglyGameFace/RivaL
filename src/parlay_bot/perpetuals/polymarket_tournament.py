@@ -960,13 +960,29 @@ class PolymarketTournamentRecorder:
         the slot log, so a later promotion never rewrites who
         held a past window. Windows re-derive over a rolling
         48 hours, so a grade landing after projection reaches
-        the record on a later pass; the upsert is idempotent. A window whose slot is empty —
-        or whose holder projected nothing — is recorded with
-        no decision fields: the absence is itself the record
-        (no qualified winner, no qualified alert). Dispatch
-        fields (sent_count and friends) belong to the hunt
-        store and are never written here."""
+        the record on a later pass; the upsert is idempotent.
+        A window whose slot is empty — or whose holder
+        projected nothing — is recorded with no decision
+        fields: the absence is itself the record (no qualified
+        winner, no qualified alert). Dispatch fields
+        (sent_count and friends) belong to the hunt store and
+        are never written here.
+
+        Cost shape (2026-12-31, after integrity scans 134-135
+        measured 152 held-connection warnings from this path):
+        reads, compute and writes each take their own short
+        connection checkout — the cross_model pattern — the
+        rows read is column-pruned (SELECT * hauled every
+        row's evidence JSON), and only windows whose record
+        actually differs are written, in multi-row chunks."""
         floor = int(now_epoch) - 48 * 3600
+        _FIELDS = (
+            "slug", "condition_id", "holder_engine_id", "state",
+            "state_detail", "direction", "entry_price",
+            "probability_up", "decided_at", "call_issued_at",
+            "grading_basis", "source_ref", "outcome", "fee",
+            "net")
+        # Phase 1: read, on a short checkout.
         with self.store.connect() as conn:
             holders = {
                 row["scope_key"]: row["holder_engine_id"]
@@ -983,45 +999,17 @@ class PolymarketTournamentRecorder:
             ).fetchall():
                 log.setdefault(row["scope_key"], []).append(row)
             rows = conn.execute(
-                """SELECT * FROM rival_poly_tournament_rows
+                """SELECT scope_key, window_start, engine_id,
+                          asset, horizon, slug, condition_id,
+                          state, state_detail, direction,
+                          entry_price, probability_up, decided_at,
+                          call_issued_at, grading_basis, source_ref,
+                          outcome, fee, net
+                   FROM rival_poly_tournament_rows
                    WHERE window_start >= ?
                    ORDER BY window_start, scope_key""",
                 (floor,),
             ).fetchall()
-
-            def holder_at(scope, at_text):
-                entries = log.get(scope) or []
-                chosen = None
-                for entry in entries:
-                    if entry["at"] <= at_text:
-                        chosen = entry["to_holder"]
-                    else:
-                        break
-                if chosen is not None:
-                    return chosen
-                if entries:
-                    return entries[0]["from_holder"]
-                return holders.get(scope)
-
-            windows: dict[tuple, list] = {}
-            for row in rows:
-                windows.setdefault(
-                    (row["scope_key"], int(row["window_start"])),
-                    []).append(row)
-            # The write side is diff-only (2026-12-31 fix: the
-            # first version upserted every window in the 48h
-            # range on every sweep — ~3,300 writes per pass held
-            # one connection long enough to trip the database's
-            # held-connection warnings 45 times in the first
-            # hours live). In steady state only new windows and
-            # newly graded ones differ, so compare against the
-            # records as they stand and write just those.
-            _FIELDS = (
-                "slug", "condition_id", "holder_engine_id", "state",
-                "state_detail", "direction", "entry_price",
-                "probability_up", "decided_at", "call_issued_at",
-                "grading_basis", "source_ref", "outcome", "fee",
-                "net")
             existing: dict[tuple, tuple] = {}
             for row in conn.execute(
                 """SELECT asset, horizon, window_start, slug,
@@ -1036,47 +1024,67 @@ class PolymarketTournamentRecorder:
                 existing[(row["asset"], int(row["horizon"]),
                           int(row["window_start"]))] = tuple(
                     row[field] for field in _FIELDS)
-            stamp = datetime.now(UTC).isoformat()
-            pending_writes: list[tuple] = []
-            for (scope, window_start), group in windows.items():
-                opened = datetime.fromtimestamp(
-                    window_start, UTC).isoformat()
-                holder = holder_at(scope, opened)
-                mine = next(
-                    (r for r in group
-                     if r["engine_id"] == holder), None)
-                first = group[0]
-                if mine is None:
-                    values = (
-                        "polymarket", first["asset"],
-                        int(first["horizon"]), window_start,
-                        None, None, holder, None, None, None,
-                        None, None, None, None, None, None,
-                        None, None, None, stamp)
+
+        # Phase 2: compute the diff with no connection held.
+        def holder_at(scope, at_text):
+            entries = log.get(scope) or []
+            chosen = None
+            for entry in entries:
+                if entry["at"] <= at_text:
+                    chosen = entry["to_holder"]
                 else:
-                    values = (
-                        "polymarket", mine["asset"],
-                        int(mine["horizon"]), window_start,
-                        mine["slug"], mine["condition_id"], holder,
-                        mine["state"], mine["state_detail"],
-                        mine["direction"], mine["entry_price"],
-                        mine["probability_up"], mine["decided_at"],
-                        mine["call_issued_at"],
-                        mine["grading_basis"], mine["source_ref"],
-                        mine["outcome"], mine["fee"], mine["net"],
-                        stamp)
-                if existing.get(
-                        (values[1], values[2], values[3]),
-                ) == values[4:19]:
-                    continue
-                pending_writes.append(values)
-            if pending_writes:
-                # Multi-row VALUES chunks through plain execute
-                # — the house pattern for this connection (see
-                # _insert_rows; one statement per row across
-                # thousands of windows is what held connections
-                # in the first place).
-                slots = "(" + ",".join("?" for _ in range(20)) + ")"
+                    break
+            if chosen is not None:
+                return chosen
+            if entries:
+                return entries[0]["from_holder"]
+            return holders.get(scope)
+
+        windows: dict[tuple, list] = {}
+        for row in rows:
+            windows.setdefault(
+                (row["scope_key"], int(row["window_start"])),
+                []).append(row)
+        stamp = datetime.now(UTC).isoformat()
+        pending_writes: list[tuple] = []
+        for (scope, window_start), group in windows.items():
+            opened = datetime.fromtimestamp(
+                window_start, UTC).isoformat()
+            holder = holder_at(scope, opened)
+            mine = next(
+                (r for r in group
+                 if r["engine_id"] == holder), None)
+            first = group[0]
+            if mine is None:
+                values = (
+                    "polymarket", first["asset"],
+                    int(first["horizon"]), window_start,
+                    None, None, holder, None, None, None,
+                    None, None, None, None, None, None,
+                    None, None, None, stamp)
+            else:
+                values = (
+                    "polymarket", mine["asset"],
+                    int(mine["horizon"]), window_start,
+                    mine["slug"], mine["condition_id"], holder,
+                    mine["state"], mine["state_detail"],
+                    mine["direction"], mine["entry_price"],
+                    mine["probability_up"], mine["decided_at"],
+                    mine["call_issued_at"],
+                    mine["grading_basis"], mine["source_ref"],
+                    mine["outcome"], mine["fee"], mine["net"],
+                    stamp)
+            if existing.get(
+                    (values[1], values[2], values[3]),
+            ) == values[4:19]:
+                continue
+            pending_writes.append(values)
+
+        # Phase 3: write the changed windows, chunked, on a
+        # fresh short checkout.
+        if pending_writes:
+            slots = "(" + ",".join("?" for _ in range(20)) + ")"
+            with self.store.connect() as conn:
                 for offset in range(
                         0, len(pending_writes), _INSERT_CHUNK):
                     chunk = pending_writes[
@@ -1112,7 +1120,7 @@ class PolymarketTournamentRecorder:
                                updated_at=excluded.updated_at""",
                         tuple(value for row in chunk
                               for value in row))
-            counts["call_record"] += len(pending_writes)
+        counts["call_record"] += len(pending_writes)
 
     def scope_summary(self, scope: str, engine_id: str) -> dict:
         """One engine's record in ONE scope — the only summary

@@ -339,6 +339,8 @@ class RivalDiscordClient(discord.Client):
         self._records_task: asyncio.Task[None] | None = None
         self._kalshi_updown_task: asyncio.Task[None] | None = None
         self.kalshi_updown = None
+        self._target_line_task: asyncio.Task[None] | None = None
+        self.target_line_calls = None
         # Convergence collector: the latest 15m Polymarket notice per
         # contract, kept past its close so the loop can resolve the
         # price-to-beat Gamma publishes only after the window ends.
@@ -1053,6 +1055,87 @@ class RivalDiscordClient(discord.Client):
                     embed=embed, view=view)
             except (discord.NotFound, discord.HTTPException):
                 _LOG.warning("RivaL stock panel response expired")
+
+        @self.tree.command(
+            name="line",
+            description="Give RivaL a target line + settle time: get a call or an honest no-call.",
+        )
+        @app_commands.describe(
+            coin="The coin the line is on",
+            line="Your target line (a price, e.g. 97500)",
+            settle="When it settles: 30m, 2h, 4:00 PM, or a full date + time",
+            market="Optional: a Polymarket market link/slug or a Kalshi ticker",
+        )
+        @app_commands.choices(
+            coin=[
+                app_commands.Choice(name="Bitcoin (BTC)", value="BTC"),
+                app_commands.Choice(name="Ethereum (ETH)", value="ETH"),
+                app_commands.Choice(name="Solana (SOL)", value="SOL"),
+                app_commands.Choice(name="XRP", value="XRP"),
+            ],
+        )
+        async def line_call(
+            interaction: discord.Interaction,
+            coin: app_commands.Choice[str],
+            line: float,
+            settle: str,
+            market: str | None = None,
+        ) -> None:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            if not self.settings.rival_target_line_calls_enabled:
+                await interaction.edit_original_response(
+                    content="Target-line calls are switched off right now.")
+                return
+            from parlay_bot.perpetuals.target_line_calls import (
+                parse_settle,
+            )
+
+            try:
+                settle_at = parse_settle(
+                    settle, now=datetime.now(UTC))
+            except ValueError as exc:
+                await interaction.edit_original_response(content=str(exc))
+                return
+            if settle_at <= datetime.now(UTC):
+                await interaction.edit_original_response(
+                    content="That settle time has already passed — "
+                            "give one in the future.")
+                return
+            try:
+                result = await asyncio.wait_for(
+                    self._target_line_engine().request_call(
+                        asset=coin.value, line=line,
+                        settle_at=settle_at, market_text=market),
+                    timeout=30)
+                embed = discord.Embed(
+                    title=f"🎯 Target line — {coin.value}",
+                    description="\n".join(result["card"]),
+                    color=(discord.Color.green()
+                           if result["decision"] == "call"
+                           else discord.Color.orange()),
+                )
+                embed.set_footer(
+                    text="Logged and graded at settle time on the "
+                         "owner-line record. Calls only — nothing "
+                         "is placed.")
+            except ValueError as exc:
+                await interaction.edit_original_response(content=str(exc))
+                return
+            except Exception:  # noqa: BLE001 - never reveal backend details
+                _LOG.exception("RivaL target-line call failed")
+                embed = discord.Embed(
+                    title="⏳ Target-line call unavailable",
+                    description=(
+                        "The live price read could not be completed. "
+                        "No call was made and nothing was logged as "
+                        "one."
+                    ),
+                    color=discord.Color.orange(),
+                )
+            try:
+                await interaction.edit_original_response(embed=embed)
+            except (discord.NotFound, discord.HTTPException):
+                _LOG.warning("RivaL target-line response expired")
 
         @self.tree.command(
             name="pmus",
@@ -2108,6 +2191,14 @@ class RivalDiscordClient(discord.Client):
                 self._kalshi_updown_task = self._spawn_worker(
                     self._kalshi_updown_loop(), name="rival-kalshi-updown",
                 )
+            # Owner target-line calls (owner order 2026-12-30): the
+            # grading sweep for /line. Issuance happens in the
+            # command itself; this loop only settles what is due.
+            if self._target_line_task is None \
+                    and self.settings.rival_target_line_calls_enabled:
+                self._target_line_task = self._spawn_worker(
+                    self._target_line_loop(), name="rival-target-line",
+                )
             if self._records_task is None and self.research_drive is not None:
                 self._records_task = self._spawn_worker(
                     self._records_loop(), name="rival-records-backup",
@@ -2360,6 +2451,57 @@ class RivalDiscordClient(discord.Client):
                 await asyncio.sleep(30)
         finally:
             await feed.aclose()
+
+    def _target_line_engine(self):
+        """The owner target-line engine, built once and shared by
+        the /line command and its grading sweep. The live read is
+        this bot's own composite access path (the SpotReference
+        composite the big-gap caller consults) and the venue read
+        is the AutoHunt Polymarket reader — no second price engine.
+        """
+        if self.target_line_calls is None:
+            from parlay_bot.perpetuals.target_line_calls import (
+                TargetLineCalls,
+            )
+
+            async def reference_for(asset: str):
+                return await self._composite_snapshot(
+                    asset, datetime.now(UTC))
+
+            async def polymarket_market(asset, horizon, *, opened):
+                reader = self.auto_hunt.polymarket \
+                    if self.auto_hunt is not None else None
+                if reader is None:
+                    return None
+                return await reader.market(
+                    asset, horizon, opened=opened)
+
+            self.target_line_calls = TargetLineCalls(
+                self.store, reference_for=reference_for,
+                polymarket_market=polymarket_market)
+        return self.target_line_calls
+
+    async def _target_line_loop(self) -> None:
+        """Grading sweep for owner target-line calls (/line)."""
+        await self.wait_until_ready()
+        engine = self._target_line_engine()
+        try:
+            while not self.is_closed():
+                try:
+                    graded = await asyncio.wait_for(
+                        engine.settle(), timeout=50)
+                    if graded:
+                        _LOG.info(
+                            "RivaL owner-line calls graded=%d", graded)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - grading retries next sweep
+                    _LOG.warning(
+                        "RivaL owner-line grading cycle failed",
+                        exc_info=True)
+                await asyncio.sleep(60)
+        finally:
+            await engine.aclose()
 
     async def _kalshi_updown_loop(self) -> None:
         """Six-year model vs Kalshi 15-minute Up/Down (also Robinhood, Coinbase)."""
@@ -6647,7 +6789,7 @@ class RivalDiscordClient(discord.Client):
         "_sports_manual_task", "_history_task", "_shadow_task", "_perp_task",
         "_research_loop_task", "_candidate_task",
         "_archive_task", "_context_task",
-        "_records_task", "_kalshi_updown_task",
+        "_records_task", "_kalshi_updown_task", "_target_line_task",
         "_heartbeat_task", "_status_task", "_benefit_task",
         "_loop_watch_task", "_memory_task", "_container_census_task",
         "_board_receipt_task",

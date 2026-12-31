@@ -88,6 +88,14 @@ class Settings(BaseSettings):
     # while this is off; its ledger rows stay as history. Rollback:
     # set RIVAL_KALSHI_UPDOWN_ENABLED=true and redeploy.
     rival_kalshi_updown_enabled: bool = Field(default=False)
+    # Owner target-line calls (/line -> rival_owner_line_calls): the
+    # owner names a line and a settle time, RivaL answers with a call
+    # or an honest no-call and grades it at settle time on the
+    # family's own record. Ordered by the owner 2026-12-30; default
+    # on. Rollback: set RIVAL_TARGET_LINE_CALLS_ENABLED=false and
+    # redeploy — the command stops answering and the grading sweep
+    # stops; logged rows stay as history.
+    rival_target_line_calls_enabled: bool = Field(default=True)
     # Advance-forecast issuance (AdvanceForecastMonitor ->
     # rival_advance_forecasts). RETIRED 2026-12-24 on the owner's
     # kill order (pipes audit): 1.09M forecasts issued, model Brier

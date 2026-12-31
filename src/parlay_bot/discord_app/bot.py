@@ -2487,8 +2487,27 @@ class RivalDiscordClient(discord.Client):
                     if self.auto_hunt is not None else None
                 if reader is None:
                     return None
-                return await reader.market(
+                notice = await reader.market(
                     asset, horizon, opened=opened)
+                if notice is not None and notice.price_to_beat is None:
+                    # The plain event read behind market() is
+                    # CDN-cached and omits the window's strike for
+                    # whole windows at a time; the reader's origin
+                    # read exists for exactly that gap (see
+                    # live_price_to_beat in polymarket_watch). A miss
+                    # stays unknown — the venue price then shows
+                    # without a line, exactly as before.
+                    try:
+                        strike = await reader.live_price_to_beat(
+                            notice.slug)
+                    except Exception:  # noqa: BLE001 - a venue
+                        # display aid never breaks the consult
+                        strike = None
+                    if strike is not None:
+                        from dataclasses import replace
+                        notice = replace(
+                            notice, price_to_beat=strike)
+                return notice
 
             self.target_line_calls = TargetLineCalls(
                 self.store, reference_for=reference_for,

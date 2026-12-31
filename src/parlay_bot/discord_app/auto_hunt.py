@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import math
 import time
@@ -63,6 +64,21 @@ from parlay_bot.perpetuals.promotion import multi_summary, promoted_engine
 from parlay_bot.storage.hot import RelationalHotStore
 
 _LOG = logging.getLogger(__name__)
+
+
+def _window_key_from_slug(slug: str | None) -> int | None:
+    """The window-open epoch of a Polymarket window slug
+    ("btc-updown-5m-1796184000"), or None for any other shape —
+    only window slugs key the authoritative call record."""
+    if not slug:
+        return None
+    parts = slug.rsplit("-", 2)
+    if len(parts) != 3 or "updown" not in parts[0]:
+        return None
+    try:
+        return int(parts[2])
+    except ValueError:
+        return None
 # Existing subscriptions never silently expand to XRP/60m notifications.
 ASSETS = LEGACY_ALERT_ASSETS
 HORIZONS = LEGACY_ALERT_HORIZONS
@@ -308,7 +324,40 @@ class AutoHuntStore:
                    CREATE UNIQUE INDEX IF NOT EXISTS
                        rival_hunt_blocked_key
                        ON rival_hunt_blocked(
-                           user_id, forecast_key, reason);"""
+                           user_id, forecast_key, reason);
+                   -- The authoritative call record is owned by
+                   -- the tournament recorder; the hunt store
+                   -- ensures it exists (identical DDL, both
+                   -- initializers idempotent) because it writes
+                   -- the record's dispatch side.
+                   CREATE TABLE IF NOT EXISTS
+                       rival_call_record (
+                       venue TEXT NOT NULL,
+                       asset TEXT NOT NULL,
+                       horizon INTEGER NOT NULL,
+                       window_start INTEGER NOT NULL,
+                       slug TEXT,
+                       condition_id TEXT,
+                       holder_engine_id TEXT,
+                       state TEXT,
+                       state_detail TEXT,
+                       direction TEXT,
+                       entry_price DOUBLE PRECISION,
+                       probability_up DOUBLE PRECISION,
+                       decided_at TEXT,
+                       call_issued_at TEXT,
+                       grading_basis TEXT,
+                       source_ref TEXT,
+                       outcome TEXT,
+                       fee DOUBLE PRECISION,
+                       net DOUBLE PRECISION,
+                       sent_count INTEGER NOT NULL DEFAULT 0,
+                       first_sent_at TEXT,
+                       blocked_reasons_json TEXT,
+                       updated_at TEXT NOT NULL,
+                       PRIMARY KEY(venue, asset, horizon,
+                                   window_start)
+                   );"""
             )
             prefs_columns = self.store.database.column_names(
                 conn, "rival_hunt_preferences",
@@ -819,6 +868,84 @@ class AutoHuntStore:
                 conn, user_id=user_id, forecast_key=forecast_key,
                 reason=reason, slug=slug, scope_key=scope_key,
                 holder=holder, now=stamp)
+        # Candidate-level composed suppressions also land on the
+        # authoritative call record for the window (part 2 of
+        # the call-record build): the Desk reads dispatch state
+        # from the record, so a suppression it cannot see there
+        # did not happen as far as the surface is concerned.
+        parsed = _window_key_from_slug(slug)
+        if parsed is not None and scope_key:
+            asset, _, horizon = scope_key.partition(":")
+            self.note_call_record(
+                venue="polymarket", asset=asset,
+                horizon=int(horizon), window_start=parsed,
+                at=stamp, block_reason=reason)
+
+    def note_call_record(
+        self, *, venue: str, asset: str, horizon: int,
+        window_start: int, at: datetime, sent: bool = False,
+        block_reason: str | None = None,
+    ) -> None:
+        """Maintain the dispatch side of rival_call_record: how
+        many DMs a window's call actually sent, when the first
+        one went out, and which suppressions it met. The
+        tournament sweep owns the decision side and never
+        touches these fields; a stub row is created when
+        dispatch beats the sweep's first sync, and the sweep
+        fills the decision fields in on its next pass. Best
+        effort by design — a counting failure must never break
+        a delivery, so failures log and are swallowed here."""
+        try:
+            stamp = at.isoformat()
+            with self.store.connect() as conn:
+                conn.execute(
+                    """INSERT INTO rival_call_record
+                       (venue, asset, horizon, window_start,
+                        updated_at)
+                       VALUES (?,?,?,?,?)
+                       ON CONFLICT(venue, asset, horizon,
+                                   window_start) DO NOTHING""",
+                    (venue, asset, int(horizon), int(window_start),
+                     stamp))
+                if sent:
+                    conn.execute(
+                        """UPDATE rival_call_record
+                           SET sent_count = sent_count + 1,
+                               first_sent_at = COALESCE(
+                                   first_sent_at, ?),
+                               updated_at = ?
+                           WHERE venue=? AND asset=? AND horizon=?
+                             AND window_start=?""",
+                        (stamp, stamp, venue, asset, int(horizon),
+                         int(window_start)))
+                if block_reason:
+                    row = conn.execute(
+                        """SELECT blocked_reasons_json
+                           FROM rival_call_record
+                           WHERE venue=? AND asset=? AND horizon=?
+                             AND window_start=?""",
+                        (venue, asset, int(horizon),
+                         int(window_start))).fetchone()
+                    try:
+                        reasons = json.loads(
+                            row["blocked_reasons_json"] or "{}")
+                    except (TypeError, ValueError):
+                        reasons = {}
+                    reasons[block_reason] = int(
+                        reasons.get(block_reason, 0)) + 1
+                    conn.execute(
+                        """UPDATE rival_call_record
+                           SET blocked_reasons_json = ?,
+                               updated_at = ?
+                           WHERE venue=? AND asset=? AND horizon=?
+                             AND window_start=?""",
+                        (json.dumps(reasons, sort_keys=True), stamp,
+                         venue, asset, int(horizon),
+                         int(window_start)))
+        except Exception:  # noqa: BLE001 - counting never breaks delivery
+            _LOG.warning(
+                "RivaL call-record dispatch note failed",
+                exc_info=True)
 
     def blocked_counts(self) -> dict:
         """Recorded non-deliveries by reason — the delivery
@@ -2567,6 +2694,15 @@ class AutoHuntService:
                             str(message.id) if message is not None
                             else None),
                     )
+                    if message is not None:
+                        await asyncio.to_thread(
+                            self.store.note_call_record,
+                            venue=candidate.venue,
+                            asset=candidate.asset,
+                            horizon=int(candidate.horizon),
+                            window_start=int(
+                                candidate.issued.timestamp()),
+                            at=stamp, sent=True)
                     return int(message is not None)
             return 0
 

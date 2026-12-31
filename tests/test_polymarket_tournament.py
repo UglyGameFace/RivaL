@@ -309,6 +309,37 @@ def test_trigger_challenger_fired_and_terminal_no_fire(tmp_path):
     assert rows[rejected]["direction"] == "DOWN"
 
 
+def test_trigger_challenger_over_cap_projects_as_capped(tmp_path):
+    # The outside diagnosis's research-variant item (2026-12-30):
+    # a raw trigger call entered above the live $0.75 cap used
+    # to project as a fire, while the cap-enabled incumbent and
+    # the learner-direction challenger record the same entry as
+    # a capped refusal. The cap now binds the trigger variants
+    # identically: over-cap projects capped / would-have-been,
+    # at-cap still projects fired.
+    store, challenger, _engine, tournament = _store(tmp_path)
+    over = _call(challenger, model=EARLY60, asset="ETH", window=300,
+                 entry=0.82, up_ask=0.82, down_ask=0.19)
+    at_cap = _call(challenger, model=EARLY60, asset="ETH", window=300,
+                   start=WS + 300, entry=0.75, up_ask=0.75,
+                   down_ask=0.26)
+    _outcome(store, slug=over, direction="UP")
+    _outcome(store, slug=at_cap, direction="UP")
+    tournament.record_pending()
+    rows = {row["slug"]: row
+            for row in _rows(store, "trigger-early60")}
+    over_row = rows[over]
+    assert over_row["state"] == "capped"
+    assert over_row["grading_basis"] == "would_have_been"
+    rate = polymarket_scheduled_fee_rate(
+        asset="ETH", horizon=5, issued_at=ISSUED)
+    assert over_row["net"] == pytest.approx(
+        1.0 - 0.82 - polymarket_fee(0.82, rate))
+    cap_row = rows[at_cap]
+    assert cap_row["state"] == "fired"
+    assert cap_row["grading_basis"] == "call"
+
+
 def test_directionless_no_fire_row_still_takes_the_outcome(tmp_path):
     _unused, challenger, _engine, tournament = _store(tmp_path)
     start = int(time.time()) - 10_000

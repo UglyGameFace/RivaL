@@ -224,6 +224,13 @@ TIMEFRAME_PRESETS = (
 # How many Kalshi strikes around the price the board lists for
 # the Kalshi close — a pickable handful, never the whole ladder.
 KALSHI_BOARD_STRIKES = 9
+# The Polymarket horizon each Desk window preset must resolve
+# to. A preset with no entry here has no Polymarket market of
+# its own duration — the venue's Up/Down family runs 5m, 15m
+# and 1h windows only, so the 4-hour preset and the Kalshi
+# close get no Polymarket entry rather than a different
+# duration's window that merely ends at the same settle.
+PRESET_POLYMARKET_HORIZON = {"5m": 5, "15m": 15, "1h": 60}
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS rival_owner_line_calls (
@@ -973,17 +980,28 @@ class TargetLineCalls:
     # -- auto-follow: both venues, found on their own -------------------
 
     async def _polymarket_auto(self, *, asset: str,
-                               settle_at: datetime) -> dict | None:
+                               settle_at: datetime,
+                               horizon: int | None = None
+                               ) -> dict | None:
         """The Up/Down window ending at the settle time, unfetched
         by name: every horizon whose window ends exactly at the
         settle is probed (longest first — the headline window for
         that moment), and the first the reader answers for is the
-        venue's market. A failed probe is simply no market."""
+        venue's market. A failed probe is simply no market.
+
+        With ``horizon`` set, only that duration's window counts:
+        the market board asks per timeframe preset, and a preset
+        must never be handed a different duration's window merely
+        because it ends at the same settle."""
         if self._polymarket_market is None:
             return None
+        if horizon is not None and horizon not in (5, 15, 60):
+            return None
         settle_ts = int(settle_at.timestamp())
+        horizons = (horizon,) if horizon is not None \
+            else POLYMARKET_AUTO_HORIZONS
         probes = []
-        for horizon in POLYMARKET_AUTO_HORIZONS:
+        for horizon in horizons:
             period = horizon * 60
             if settle_ts % period:
                 continue
@@ -1500,14 +1518,19 @@ class TargetLineCalls:
         For every coin and every timeframe preset: the settle the
         preset resolves to, the composite's spot, and the markets
         the auto-follow actually finds for that coin and settle —
-        the Polymarket window (its own line and prices) and the
-        Kalshi ladder (for the Kalshi close, the strikes nearest
-        the price, a pickable handful; for the window presets, the
-        single closest strike when the ladder covers that settle
-        at all). Nothing is listed that was not found: a venue
-        that cannot be read contributes no entry, exactly as a
-        consult shows no venue for that side. Each asset's Kalshi
-        series is read once per board, however many presets ask.
+        each preset resolved to ITS OWN duration's market: the
+        Polymarket window of the preset's own horizon (its own
+        line and prices) and the Kalshi ladder (for the Kalshi
+        close, the strikes nearest the price, a pickable handful;
+        for the hourly preset, the single closest strike of the
+        hourly ladder expiring at the settle). A preset whose own
+        duration's market does not exist lists nothing for that
+        venue — another duration's market ending at the same
+        settle is never substituted in. Nothing is listed that
+        was not found: a venue that cannot be read contributes no
+        entry, exactly as a consult shows no venue for that side.
+        Each asset's Kalshi series is read once per board,
+        however many presets ask.
         """
         self.initialize()
         stamp = (now or datetime.now(UTC)).astimezone(UTC)
@@ -1531,8 +1554,13 @@ class TargetLineCalls:
             frames = []
             for preset in TIMEFRAME_PRESETS:
                 settle_at = preset_settle(preset["id"], now=stamp)
-                poly = await self._polymarket_auto(
-                    asset=asset, settle_at=settle_at)
+                poly = None
+                poly_horizon = PRESET_POLYMARKET_HORIZON.get(
+                    preset["id"])
+                if poly_horizon is not None:
+                    poly = await self._polymarket_auto(
+                        asset=asset, settle_at=settle_at,
+                        horizon=poly_horizon)
                 entries: list[dict] = []
                 if poly is not None:
                     entries.append({
@@ -1546,12 +1574,20 @@ class TargetLineCalls:
                     chosen = sorted(
                         ladder[:KALSHI_BOARD_STRIKES],
                         key=lambda entry: entry["line"])
-                else:
+                elif preset["id"] == "1h":
+                    # The hourly ladder expiring at the settle is
+                    # the hourly preset's own Kalshi market. The
+                    # sub-hourly and 4-hour presets have no Kalshi
+                    # market of their duration, so they list none
+                    # rather than borrowing the hourly ladder when
+                    # their settle lands on an hour boundary.
                     center = spot if spot is not None else (
                         poly.get("line") if poly else None)
                     chosen = self._kalshi_ladder_from_markets(
                         markets, settle_at=settle_at,
                         center=center)[:1]
+                else:
+                    chosen = []
                 for entry in chosen:
                     entries.append({
                         "venue": "kalshi", "ref": entry["ref"],

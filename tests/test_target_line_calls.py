@@ -16,7 +16,9 @@ import httpx
 import pytest
 
 from parlay_bot.perpetuals.target_line_calls import (
+    ALREADY_DECIDED_MIN_SIDE,
     TargetLineCalls,
+    decide,
     parse_market_ref,
     parse_settle,
 )
@@ -339,6 +341,101 @@ async def test_command_requests_default_to_the_discord_door(store):
     assert recent[0]["source"] == "discord"
     assert recent[0]["decision"] == "call"
     assert recent[0]["won"] is None  # ungraded until settle
+
+
+# ---------------------------------------------------------------------------
+# The already-decided guard: a label on a standing call, never a refusal
+# ---------------------------------------------------------------------------
+
+def _decide(fair_up: float) -> dict:
+    return decide(
+        fair_up=fair_up, spot=100_000.0, line=90_000.0,
+        seconds_left=3600.0, reference_age_seconds=1.0,
+        venue=None, asset="BTC", issued_at=NOW)
+
+
+def test_decide_flags_at_and_beyond_the_line_only():
+    assert ALREADY_DECIDED_MIN_SIDE == 0.95
+    for fair_up in (0.95, 0.96, 0.999):
+        verdict = _decide(fair_up)
+        assert verdict["decision"] == "call"
+        assert verdict["already_decided"] is True
+    verdict = _decide(0.94)
+    assert verdict["decision"] == "call"
+    assert verdict["already_decided"] is False
+    # A refusal never carries the flag: it labels standing calls.
+    verdict = _decide(0.55)
+    assert verdict["decision"] == "no_call"
+    assert verdict["already_decided"] is False
+
+
+@pytest.mark.asyncio
+async def test_already_decided_call_is_flagged_on_card_and_row(store):
+    closes = closes_around(100_000.0, per_minute_sigma=0.0005)
+    eng = engine(store, reference(price=100_000.0, closes=closes))
+    result = await eng.request_call(
+        asset="BTC", line=90_000.0,
+        settle_at=NOW + timedelta(hours=2), now=NOW)
+    assert result["decision"] == "call"
+    assert result["fair_side"] >= ALREADY_DECIDED_MIN_SIDE
+    assert result["already_decided"] == 1
+    card = result["card"]
+    call_at = next(i for i, text in enumerate(card)
+                   if "CALL: ABOVE" in text)
+    assert "ALREADY DECIDED" in card[call_at + 1]
+    with store.connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM rival_owner_line_calls").fetchone()
+    assert row["already_decided"] == 1
+    # The Desk record payload carries the flag beside the call.
+    recent = eng.recent_calls()
+    assert recent[0]["already_decided"] == 1
+    # It still counts as a call — the flag is a label, not a refusal.
+    summary = eng.summary()
+    assert summary["requests"] == 1 and summary["calls"] == 1
+
+
+@pytest.mark.asyncio
+async def test_call_below_the_line_has_no_flag(store):
+    closes = closes_around(100_000.0, per_minute_sigma=0.002)
+    eng = engine(store, reference(price=100_000.0, closes=closes))
+    result = await eng.request_call(
+        asset="BTC", line=98_300.0,
+        settle_at=NOW + timedelta(minutes=30), now=NOW)
+    assert result["decision"] == "call"
+    assert 0.90 < result["fair_side"] < ALREADY_DECIDED_MIN_SIDE
+    assert result["already_decided"] == 0
+    assert not any("ALREADY DECIDED" in text
+                   for text in result["card"])
+    with store.connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM rival_owner_line_calls").fetchone()
+    assert row["already_decided"] == 0
+
+
+@pytest.mark.asyncio
+async def test_both_doors_flag_identically_and_repeat_stays_flagged(store):
+    closes = closes_around(100_000.0, per_minute_sigma=0.0005)
+    eng = engine(store, reference(price=100_000.0, closes=closes))
+    settle = NOW + timedelta(hours=2)
+    via_command = await eng.request_call(
+        asset="BTC", line=90_000.0, settle_at=settle, now=NOW)
+    via_desk = await eng.request_call(
+        asset="BTC", line=90_000.0, settle_at=settle, now=NOW,
+        source="desk", request_key="desk-req-flagged")
+    assert via_command["already_decided"] == 1
+    assert via_desk["already_decided"] == 1
+    assert via_desk["card"] == via_command["card"]
+    # A repeat Desk delivery rebuilds the flagged card from the
+    # stored row and logs nothing new.
+    repeat = await eng.request_call(
+        asset="BTC", line=90_000.0, settle_at=settle,
+        now=NOW + timedelta(minutes=3),
+        source="desk", request_key="desk-req-flagged")
+    assert repeat["call_key"] == via_desk["call_key"]
+    assert repeat["card"] == via_desk["card"]
+    assert any("ALREADY DECIDED" in text for text in repeat["card"])
+    assert eng.summary()["requests"] == 2
 
 
 @pytest.mark.asyncio

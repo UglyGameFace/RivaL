@@ -294,3 +294,60 @@ async def test_no_calls_are_graded_too(store):
     # The refusal is on the record with what would have happened:
     # the price finished below the line, and no win is claimed.
     assert row["outcome_up"] == 0 and row["won"] is None
+
+
+# ---------------------------------------------------------------------------
+# The Desk door: source marking + request-key exactly-once
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_desk_request_is_marked_and_never_double_logged(store):
+    closes = closes_around(100_000.0, per_minute_sigma=0.0005)
+    eng = engine(store, reference(price=100_000.0, closes=closes))
+    first = await eng.request_call(
+        asset="BTC", line=90_000.0,
+        settle_at=NOW + timedelta(hours=2), now=NOW,
+        source="desk", request_key="desk-req-1")
+    assert first["decision"] == "call"
+    # A repeat delivery of the same Desk request answers with the
+    # stored card and logs nothing new.
+    second = await eng.request_call(
+        asset="BTC", line=90_000.0,
+        settle_at=NOW + timedelta(hours=2),
+        now=NOW + timedelta(minutes=3),
+        source="desk", request_key="desk-req-1")
+    assert second["call_key"] == first["call_key"]
+    assert second["card"] == first["card"]
+    summary = eng.summary()
+    assert summary["requests"] == 1 and summary["calls"] == 1
+    with store.connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM rival_owner_line_calls").fetchone()
+    assert row["source"] == "desk"
+    assert row["request_key"] == "desk-req-1"
+
+
+@pytest.mark.asyncio
+async def test_command_requests_default_to_the_discord_door(store):
+    closes = closes_around(100_000.0, per_minute_sigma=0.0005)
+    eng = engine(store, reference(price=100_000.0, closes=closes))
+    await eng.request_call(
+        asset="BTC", line=90_000.0,
+        settle_at=NOW + timedelta(hours=2), now=NOW)
+    recent = eng.recent_calls()
+    assert len(recent) == 1
+    assert recent[0]["source"] == "discord"
+    assert recent[0]["decision"] == "call"
+    assert recent[0]["won"] is None  # ungraded until settle
+
+
+@pytest.mark.asyncio
+async def test_unknown_door_is_not_a_request(store):
+    closes = closes_around(100_000.0, per_minute_sigma=0.0005)
+    eng = engine(store, reference(price=100_000.0, closes=closes))
+    with pytest.raises(ValueError):
+        await eng.request_call(
+            asset="BTC", line=90_000.0,
+            settle_at=NOW + timedelta(hours=2), now=NOW,
+            source="carrier-pigeon")
+    assert eng.summary()["requests"] == 0

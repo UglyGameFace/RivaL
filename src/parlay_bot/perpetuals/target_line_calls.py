@@ -28,6 +28,15 @@ the venue's published result when a venue market was identified
 and that result answers this line, otherwise on the blend print at
 the settle moment, with the basis labeled on the row. Calls only:
 this module never places a bet or an order on any venue.
+
+Two doors, one call path (owner order 2026-12-30): the Discord
+``/line`` command and the Trading Desk face both run through
+``request_call``. Each row carries its door in ``source``
+(``discord`` / ``desk``) so the two are distinguishable on the one
+record, and a Desk request carries the worker's request id in
+``request_key`` — a repeat delivery of the same Desk request
+returns the stored card instead of logging a second row, so a
+Desk-submitted call can never double-count.
 """
 from __future__ import annotations
 
@@ -93,6 +102,8 @@ CREATE TABLE IF NOT EXISTS rival_owner_line_calls (
     decision TEXT NOT NULL,
     reason TEXT,
     side TEXT,
+    source TEXT NOT NULL DEFAULT 'discord',
+    request_key TEXT,
     spot DOUBLE PRECISION,
     sigma_per_second DOUBLE PRECISION,
     seconds_left DOUBLE PRECISION,
@@ -118,11 +129,29 @@ CREATE INDEX IF NOT EXISTS idx_owner_line_calls_pending
 
 _COLUMNS = (
     "call_key", "model", "requested_at", "asset", "line", "settle_at",
-    "decision", "reason", "side", "spot", "sigma_per_second",
+    "decision", "reason", "side", "source", "request_key",
+    "spot", "sigma_per_second",
     "seconds_left", "fair_up", "fair_side", "venue", "venue_ref",
     "venue_line", "venue_side_price", "venue_fee", "gap",
     "edge_after_fee", "evidence_json",
 )
+
+# The plain reason for each refusal code, for rebuilding a stored
+# card whose evidence predates the card context (the consult itself
+# always stores its own reason text in the evidence).
+_REASON_TEXT = {
+    "stale_read": ("The live price read is not fresh enough to "
+                   "call from right now."),
+    "too_late": "Too close to the settle time to call honestly.",
+    "no_fair_price": ("There is not enough price history yet to "
+                      "price this line."),
+    "near_tie": ("The line is too close to the price for the time "
+                 "left — a coin flip, not a call."),
+    "no_room_after_fees": ("The venue's price already has this "
+                           "covered — no room left after its fee."),
+}
+
+_SOURCES = ("discord", "desk")
 
 
 def _iso(value: datetime) -> str:
@@ -407,7 +436,44 @@ class TargetLineCalls:
             return
         with self.store.connect() as conn:
             conn.executescript(_SCHEMA)
+            self._ensure_door_columns(conn)
         self._ready = True
+
+    def _ensure_door_columns(self, conn) -> None:
+        """Add the Desk-door columns to a pre-door table.
+
+        CREATE TABLE IF NOT EXISTS cannot extend a table created
+        before the Desk entry shipped, so extend it after the DDL
+        runs — introspect first, the same additive pattern as the
+        convergence gap-repair columns. Rows logged before the door
+        keep source='discord' (they all came through the command)
+        and a NULL request key.
+        """
+        database = getattr(self.store, "database", None)
+        if database is not None:
+            present = database.column_names(
+                conn, "rival_owner_line_calls")
+        else:  # a bare store in tests: probe by selecting
+            try:
+                conn.execute(
+                    "SELECT source, request_key FROM "
+                    "rival_owner_line_calls LIMIT 0")
+                present = {"source", "request_key"}
+            except Exception:  # noqa: BLE001 - columns absent
+                present = set()
+        if "source" not in present:
+            conn.execute(
+                "ALTER TABLE rival_owner_line_calls ADD COLUMN "
+                "source TEXT NOT NULL DEFAULT 'discord'")
+        if "request_key" not in present:
+            conn.execute(
+                "ALTER TABLE rival_owner_line_calls ADD COLUMN "
+                "request_key TEXT")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS "
+            "idx_owner_line_calls_request_key ON "
+            "rival_owner_line_calls (request_key) "
+            "WHERE request_key IS NOT NULL")
 
     async def aclose(self) -> None:
         if self._client is not None:
@@ -497,7 +563,9 @@ class TargetLineCalls:
     async def request_call(self, *, asset: str, line: float,
                            settle_at: datetime,
                            market_text: str | None = None,
-                           now: datetime | None = None) -> dict:
+                           now: datetime | None = None,
+                           source: str = "discord",
+                           request_key: str | None = None) -> dict:
         """One owner request end to end: read, decide, log, answer.
 
         Returns the card dict (also what the ledger row carries).
@@ -505,6 +573,13 @@ class TargetLineCalls:
         at all (unknown coin, a line that is not a positive price, a
         settle time outside the allowed span) — those are never
         logged, because no consult happened.
+
+        ``source`` names the door the request came through
+        (``discord`` / ``desk``) and is recorded on the row.
+        ``request_key`` is the Desk worker's request id when the
+        request came through the Desk: a repeat delivery of the
+        same key returns the stored card and logs nothing, so one
+        Desk submission can never land twice.
         """
         self.initialize()
         stamp = (now or datetime.now(UTC)).astimezone(UTC)
@@ -514,6 +589,13 @@ class TargetLineCalls:
                 f"RivaL can call lines on {', '.join(ASSETS)}.")
         if not math.isfinite(line) or line <= 0:
             raise ValueError("The line has to be a positive price.")
+        if source not in _SOURCES:
+            raise ValueError(f"Unknown target-line door: {source}.")
+        if request_key is not None:
+            existing = await asyncio.to_thread(
+                self._row_for_request_key, request_key)
+            if existing is not None:
+                return self._result_from_row(existing)
         settle_at = settle_at.astimezone(UTC)
         seconds_left = (settle_at - stamp).total_seconds()
         if seconds_left > MAX_SECONDS_LEFT:
@@ -557,6 +639,25 @@ class TargetLineCalls:
         reason_code = reason_text = None
         if verdict["reason"] is not None:
             reason_code, reason_text = verdict["reason"]
+        venue_unreadable = bool(
+            (ref is not None and "unreadable" in ref) or venue_mismatch)
+        venue_info = None
+        if venue is not None:
+            display_price = verdict["venue_side_price"]
+            if display_price is None and verdict["side"] is not None:
+                # The venue's line is not the owner's line: its price
+                # is shown as context, labeled with its own line, and
+                # never recorded as this call's venue price.
+                display_price = (venue["up_price"]
+                                 if verdict["side"] == "above"
+                                 else venue["down_price"])
+            venue_info = {
+                "venue": venue["venue"], "line": venue.get("line"),
+                "side_price": verdict["venue_side_price"],
+                "display_side_price": display_price,
+                "gap": verdict["gap"],
+                "matches": verdict["venue_line_matches"],
+            }
         evidence = {
             "model": MODEL,
             "reference_label": reference_label,
@@ -571,6 +672,14 @@ class TargetLineCalls:
                           else None),
             "venue_line_matches": verdict["venue_line_matches"],
             "venue_asset_mismatch": venue_mismatch,
+            # Everything the card renders beyond the row's own
+            # columns, so a stored row can rebuild its exact card
+            # (the Desk door's repeat-delivery path depends on it).
+            "card_context": {
+                "reason_text": reason_text,
+                "venue_unreadable": venue_unreadable,
+                "venue_info": venue_info,
+            },
         }
         call_key = uuid.uuid4().hex
         row = {
@@ -578,7 +687,8 @@ class TargetLineCalls:
             "requested_at": _iso(stamp), "asset": asset,
             "line": float(line), "settle_at": _iso(settle_at),
             "decision": verdict["decision"], "reason": reason_code,
-            "side": verdict["side"], "spot": spot,
+            "side": verdict["side"], "source": source,
+            "request_key": request_key, "spot": spot,
             "sigma_per_second": sigma, "seconds_left": seconds_left,
             "fair_up": fair_up, "fair_side": verdict["fair_side"],
             "venue": (venue["venue"] if venue is not None
@@ -601,31 +711,79 @@ class TargetLineCalls:
                     f"({','.join(_COLUMNS)}) VALUES ({marks})",
                     tuple(row[name] for name in _COLUMNS))
 
-        await asyncio.to_thread(record)
+        try:
+            await asyncio.to_thread(record)
+        except Exception:
+            # The request-key unique index is the last word: if a
+            # twin delivery of this Desk request landed first, its
+            # stored card is the answer, not a second row.
+            if request_key is not None:
+                existing = await asyncio.to_thread(
+                    self._row_for_request_key, request_key)
+                if existing is not None:
+                    return self._result_from_row(existing)
+            raise
         result = dict(row)
         result["reason_text"] = reason_text
         result["reference_label"] = reference_label or "live price read"
-        result["venue_unreadable"] = bool(
-            (ref is not None and "unreadable" in ref) or venue_mismatch)
-        result["venue_info"] = None
-        if venue is not None:
-            display_price = verdict["venue_side_price"]
-            if display_price is None and verdict["side"] is not None:
-                # The venue's line is not the owner's line: its price
-                # is shown as context, labeled with its own line, and
-                # never recorded as this call's venue price.
-                display_price = (venue["up_price"]
-                                 if verdict["side"] == "above"
-                                 else venue["down_price"])
-            result["venue_info"] = {
-                "venue": venue["venue"], "line": venue.get("line"),
-                "side_price": verdict["venue_side_price"],
-                "display_side_price": display_price,
-                "gap": verdict["gap"],
-                "matches": verdict["venue_line_matches"],
-            }
+        result["venue_unreadable"] = venue_unreadable
+        result["venue_info"] = venue_info
         result["card"] = card_lines(result)
         return result
+
+    # -- stored rows back into cards (the Desk door's repeat path) ------
+
+    def _row_for_request_key(self, request_key: str) -> dict | None:
+        with self.store.connect() as conn:
+            found = conn.execute(
+                "SELECT * FROM rival_owner_line_calls "
+                "WHERE request_key = ?", (request_key,)).fetchone()
+        return dict(found) if found is not None else None
+
+    @staticmethod
+    def _result_from_row(row: dict) -> dict:
+        """The card dict for an already-logged row, rebuilt exactly.
+
+        The consult stores its card context in the evidence, so a
+        repeat Desk delivery answers with the identical card and no
+        second row. Rows logged before the card context existed
+        fall back to the reason-code text and no venue block.
+        """
+        evidence = {}
+        try:
+            evidence = json.loads(row.get("evidence_json") or "{}")
+        except ValueError:
+            evidence = {}
+        context = evidence.get("card_context") or {}
+        result = dict(row)
+        result["reason_text"] = context.get("reason_text") or \
+            _REASON_TEXT.get(row.get("reason") or "")
+        result["reference_label"] = evidence.get("reference_label") \
+            or "live price read"
+        result["venue_unreadable"] = bool(
+            context.get("venue_unreadable"))
+        result["venue_info"] = context.get("venue_info")
+        result["card"] = card_lines(result)
+        return result
+
+    def recent_calls(self, *, limit: int = 20) -> list[dict]:
+        """The family's newest rows, for the Desk-face record.
+
+        Plain dicts with the grade fields beside the call fields —
+        the Desk renders the owner's own line calls and their
+        grades from exactly this, nothing recomputed.
+        """
+        self.initialize()
+        with self.store.connect() as conn:
+            rows = conn.execute(
+                "SELECT call_key, requested_at, asset, line, "
+                "settle_at, decision, reason, side, source, spot, "
+                "fair_side, venue, venue_side_price, gap, graded_at, "
+                "grade_basis, reference_at_settle, outcome_up, won "
+                "FROM rival_owner_line_calls "
+                "ORDER BY requested_at DESC LIMIT ?",
+                (int(limit),)).fetchall()
+        return [dict(row) for row in rows]
 
     # -- grading ---------------------------------------------------------
 

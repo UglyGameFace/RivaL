@@ -87,16 +87,32 @@ def hunt_store(tmp_path):
     return store
 
 
+class _Notice:
+    def __init__(self, up_ask=0.50, down_ask=0.50):
+        self.up_ask = up_ask
+        self.down_ask = down_ask
+
+
+class _FreshReader:
+    """Stub for the dispatch quote recheck: both sides at
+    0.50, so delivery proceeds."""
+
+    async def market(self, asset, horizon, **kwargs):
+        return _Notice()
+
+
 def _service(store, channel, *, composed=True, target=False):
     """The production bot.py gate shape: retired forecast alerts,
     call-DM gates live."""
     user = _User(channel)
-    return auto_hunt.AutoHuntService(
+    service = auto_hunt.AutoHuntService(
         alerts_enabled=False, composed_dm_enabled=composed,
         target_dm_enabled=target,
         bot=_Bot({1001: user}), market=object(), quotes=object(),
         store=store,
-    ), user
+    )
+    service.polymarket = _FreshReader()
+    return service, user
 
 
 def test_polymarket_subscribe_works_with_retired_gate_when_call_dm_live(

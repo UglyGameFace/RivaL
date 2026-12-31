@@ -107,13 +107,29 @@ def hunt_store(tmp_path):
     return store
 
 
+class _Notice:
+    def __init__(self, up_ask=0.50, down_ask=0.50):
+        self.up_ask = up_ask
+        self.down_ask = down_ask
+
+
+class _FreshReader:
+    """Stub for the dispatch quote recheck: both sides at
+    0.50, so delivery proceeds."""
+
+    async def market(self, asset, horizon, **kwargs):
+        return _Notice()
+
+
 def _service(store, channels, *, alerts=False, composed=True, target=True):
     users = {uid: _User(ch) for uid, ch in channels.items()}
-    return auto_hunt.AutoHuntService(
+    service = auto_hunt.AutoHuntService(
         alerts_enabled=alerts, composed_dm_enabled=composed,
         target_dm_enabled=target,
         bot=_Bot(users), market=object(), quotes=object(), store=store,
     )
+    service.polymarket = _FreshReader()
+    return service
 
 
 def _subscribe_poly(store, user_id, *, now=None, **prefs):

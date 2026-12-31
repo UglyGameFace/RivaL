@@ -83,12 +83,41 @@ def hunt_store(tmp_path):
     return store
 
 
+class _Notice:
+    def __init__(self, up_ask=0.50, down_ask=0.50):
+        self.up_ask = up_ask
+        self.down_ask = down_ask
+
+
+class _FreshReader:
+    """The dispatch quote recheck's reader, stubbed: every
+    market quotes both sides at the configured asks (default
+    0.50 — under the cap and below every fixture's model
+    probability for its side), so delivery proceeds unless a
+    test configures a stale quote."""
+
+    def __init__(self, notice=None):
+        self._notice = notice if notice is not None else _Notice()
+
+    async def market(self, asset, horizon, **kwargs):
+        return self._notice
+
+
+class _DeadReader:
+    """The recheck's reader with no readable market at all."""
+
+    async def market(self, asset, horizon, **kwargs):
+        return None
+
+
 def _service(store, channels, *, alerts=True, composed=True):
     users = {uid: _User(ch) for uid, ch in channels.items()}
-    return auto_hunt.AutoHuntService(
+    service = auto_hunt.AutoHuntService(
         alerts_enabled=alerts, composed_dm_enabled=composed,
         bot=_Bot(users), market=object(), quotes=object(), store=store,
     )
+    service.polymarket = _FreshReader()
+    return service
 
 
 def _subscribe_poly(store, user_id, *, now=None, **prefs):
@@ -282,26 +311,36 @@ def test_composed_dm_gate_off_suppresses_both_paths(hunt_store):
     assert channel.sends == []
 
 
-def test_cooldown_defers_instead_of_dropping(hunt_store):
+def test_cooldown_is_per_scope_not_per_user(hunt_store):
+    # 2026-12-30 delivery fix: the cooldown throttles a market
+    # scope, not the user. A call in another scope inside the
+    # window sends at once; a second call in the SAME scope
+    # defers — pending, not dropped — until that scope's
+    # cooldown passes.
     channel = _Channel()
     service = _service(hunt_store, {1001: channel}, alerts=False)
     _subscribe_poly(hunt_store, "1001")
     assert run(service.composed_call_cycle()) == 0  # prime
     _insert_call(hunt_store, asset="ETH")
     assert run(service.composed_call_cycle()) == 1
-    # A second call lands inside the per-user cooldown: not sent
-    # now, but it stays pending — it is not dropped.
+    # A different scope, seconds later: no throttle.
     _insert_call(hunt_store, asset="SOL", direction="UP", entry=0.63,
                  probability=0.66)
-    assert run(service.composed_call_cycle()) == 0
-    assert len(channel.sends) == 1
-    with hunt_store.store.connect() as conn:
-        conn.execute(
-            "UPDATE rival_hunt_subscriptions SET last_sent_at=? "
-            "WHERE user_id='1001'",
-            ((datetime.now(UTC) - timedelta(seconds=121)).isoformat(),))
     assert run(service.composed_call_cycle()) == 1
     assert "SOL" in channel.sends[-1].title
+    # The same scope as the first call, inside its cooldown:
+    # deferred, still pending.
+    _insert_call(hunt_store, asset="ETH", opened_ago=30)
+    assert run(service.composed_call_cycle()) == 0
+    assert len(channel.sends) == 2
+    # Age the scope's last claim past the cooldown: it delivers.
+    with hunt_store.store.connect() as conn:
+        conn.execute(
+            "UPDATE rival_hunt_delivery SET attempted_at=? "
+            "WHERE user_id='1001' AND asset='ETH'",
+            ((datetime.now(UTC) - timedelta(seconds=121)).isoformat(),))
+    assert run(service.composed_call_cycle()) == 1
+    assert "ETH" in channel.sends[-1].title
 
 
 def _set_holder(store, scope, holder):
@@ -348,11 +387,17 @@ def test_cooldown_decline_is_counted_once_per_user_and_call(
         hunt_store):
     now = datetime.now(UTC)
     _subscribe_poly(hunt_store, "1001", now=now)
-    with hunt_store.store.connect() as conn:
-        conn.execute(
-            "UPDATE rival_hunt_subscriptions SET last_sent_at=? "
-            "WHERE user_id='1001'", (now.isoformat(),))
-    slug = _insert_call(hunt_store)
+    # A first claim in the ETH:5 scope lands at `now`; a second
+    # call in the same scope inside the cooldown is declined.
+    first_slug = _insert_call(hunt_store)
+    first = auto_hunt._composed_candidate_from_row({
+        "slug": first_slug, "asset": "ETH", "horizon": 5,
+        "trigger_direction": "DOWN", "entry_price": 0.68,
+        "probability_up": 0.31, "decided_at": now.isoformat(),
+        "state_detail": "composite_primary:x"})
+    assert first is not None
+    assert hunt_store.claim("1001", first, now=now) is True
+    slug = _insert_call(hunt_store, opened_ago=30)
     candidate = auto_hunt._composed_candidate_from_row({
         "slug": slug, "asset": "ETH", "horizon": 5,
         "trigger_direction": "DOWN", "entry_price": 0.68,
@@ -365,6 +410,52 @@ def test_cooldown_decline_is_counted_once_per_user_and_call(
     # delivery, not a new one.
     assert hunt_store.claim("1001", candidate, now=now) is False
     assert hunt_store.blocked_counts() == {"cooldown": 1}
+
+
+def test_stale_quote_over_cap_suppresses_and_counts(hunt_store):
+    # The dispatch recheck: the live DOWN ask is 0.80, above the
+    # entry cap the call was issued under — the DM waits, and
+    # the suppression is counted, not silent.
+    channel = _Channel()
+    service = _service(hunt_store, {1001: channel}, alerts=False)
+    service.polymarket = _FreshReader(
+        _Notice(up_ask=0.50, down_ask=0.80))
+    _subscribe_poly(hunt_store, "1001")
+    assert run(service.composed_call_cycle()) == 0  # prime
+    _insert_call(hunt_store)
+    assert run(service.composed_call_cycle()) == 0
+    assert len(channel.sends) == 0
+    assert hunt_store.blocked_counts() == {"stale_quote": 1}
+
+
+def test_evaporated_edge_suppresses_and_counts(hunt_store):
+    # Under the cap is not enough: at a 0.70 ask the market
+    # charges more than the model's own 0.69 probability for
+    # the DOWN side — the claimed edge is gone, so the DM waits.
+    channel = _Channel()
+    service = _service(hunt_store, {1001: channel}, alerts=False)
+    service.polymarket = _FreshReader(
+        _Notice(up_ask=0.50, down_ask=0.70))
+    _subscribe_poly(hunt_store, "1001")
+    assert run(service.composed_call_cycle()) == 0  # prime
+    _insert_call(hunt_store)
+    assert run(service.composed_call_cycle()) == 0
+    assert len(channel.sends) == 0
+    assert hunt_store.blocked_counts() == {"stale_quote": 1}
+
+
+def test_unreadable_quote_suppresses_and_counts(hunt_store):
+    # Nothing is sent from a guessed state: with no readable
+    # market the pass suppresses the call and counts it.
+    channel = _Channel()
+    service = _service(hunt_store, {1001: channel}, alerts=False)
+    service.polymarket = _DeadReader()
+    _subscribe_poly(hunt_store, "1001")
+    assert run(service.composed_call_cycle()) == 0  # prime
+    _insert_call(hunt_store)
+    assert run(service.composed_call_cycle()) == 0
+    assert len(channel.sends) == 0
+    assert hunt_store.blocked_counts() == {"quote_unavailable": 1}
 
 
 def test_undelivered_call_is_counted_at_expiry(hunt_store):

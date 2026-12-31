@@ -6,6 +6,7 @@ claim/finish exactly-once machinery, preferences, tiers and caps.
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -471,3 +472,63 @@ def test_undelivered_call_is_counted_at_expiry(hunt_store):
     assert service._poll_composed_calls(later) == []
     assert hunt_store.blocked_counts() == {
         "expired_undelivered": 1}
+
+
+# ---- the authoritative call record's dispatch side (part 2) -----
+
+def _call_record(store, *, asset="ETH", horizon=5):
+    with store.store.connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM rival_call_record "
+            "WHERE asset=? AND horizon=?",
+            (asset, horizon)).fetchall()
+    assert len(rows) == 1
+    return rows[0]
+
+
+def test_sent_dm_is_noted_on_the_call_record(hunt_store):
+    # A delivered DM lands on the window's record: the Desk
+    # reads dispatch state from the record, so a send it
+    # cannot see there did not happen as far as the surface
+    # is concerned. The decision side (holder, state) belongs
+    # to the tournament sweep and stays empty here.
+    channel = _Channel()
+    service = _service(hunt_store, {1001: channel}, alerts=False)
+    _subscribe_poly(hunt_store, "1001")
+    assert run(service.composed_call_cycle()) == 0  # prime
+    _insert_call(hunt_store)
+    assert run(service.composed_call_cycle()) == 1
+    record = _call_record(hunt_store)
+    assert record["sent_count"] == 1
+    assert record["first_sent_at"] is not None
+    assert record["holder_engine_id"] is None
+    assert record["blocked_reasons_json"] is None
+
+
+def test_stale_quote_block_is_noted_on_the_call_record(hunt_store):
+    channel = _Channel()
+    service = _service(hunt_store, {1001: channel}, alerts=False)
+    service.polymarket = _FreshReader(
+        _Notice(up_ask=0.50, down_ask=0.80))
+    _subscribe_poly(hunt_store, "1001")
+    assert run(service.composed_call_cycle()) == 0  # prime
+    _insert_call(hunt_store)
+    assert run(service.composed_call_cycle()) == 0
+    record = _call_record(hunt_store)
+    assert record["sent_count"] == 0
+    assert json.loads(record["blocked_reasons_json"]) == {
+        "stale_quote": 1}
+
+
+def test_slot_block_is_noted_on_the_call_record(hunt_store):
+    channel = _Channel()
+    service = _service(hunt_store, {1001: channel}, alerts=False)
+    _subscribe_poly(hunt_store, "1001")
+    assert run(service.composed_call_cycle()) == 0  # prime
+    _set_holder(hunt_store, "ETH:5", None)
+    _insert_call(hunt_store)
+    assert run(service.composed_call_cycle()) == 0
+    record = _call_record(hunt_store)
+    assert record["sent_count"] == 0
+    assert json.loads(record["blocked_reasons_json"]) == {
+        "slot_not_held": 1}

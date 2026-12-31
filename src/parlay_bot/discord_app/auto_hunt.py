@@ -53,6 +53,9 @@ from parlay_bot.perpetuals.live_quotes import MAX_QUOTE_AGE
 from parlay_bot.perpetuals.markets import LEGACY_ALERT_ASSETS, LEGACY_ALERT_HORIZONS
 from parlay_bot.perpetuals.pmus_target_calls import MODEL as TARGET_CALL_MODEL
 from parlay_bot.perpetuals.polymarket_composed import (
+    COMPOSED_ENTRY_PRICE_CAP,
+)
+from parlay_bot.perpetuals.polymarket_composed import (
     MODEL as COMPOSED_ENGINE_MODEL,
 )
 from parlay_bot.perpetuals.polymarket_research import ContractCall
@@ -720,18 +723,44 @@ class AutoHuntStore:
                      MAX_SAFE_RETRIES, now.isoformat()),
                 )
                 return changed.rowcount == 1
-            if apply_cooldown and eligible["last_sent_at"] and (
-                now - _instant(eligible["last_sent_at"]) < COOLDOWN
-            ):
-                # A cooldown decline used to leave no trace, so
-                # a call that expired inside the cooldown was
-                # indistinguishable from one nobody wanted.
-                # Count it (once per user + candidate).
-                self._record_block_on(
-                    conn, user_id=user_id,
-                    forecast_key=effective_key, reason="cooldown",
-                    now=now)
-                return False
+            if apply_cooldown:
+                # The cooldown is per market scope (venue + asset
+                # + horizon), not per user (2026-12-30, the
+                # outside diagnosis's delivery item): a global
+                # cooldown let one call starve simultaneous calls
+                # in other markets — they sat out the cooldown
+                # while their windows still had minutes left,
+                # then expired undeliverable. The last claim in
+                # THIS scope is the only one that throttles; a
+                # cooldown decline is counted, as before (once
+                # per user + candidate). Date-level target calls
+                # (horizon 0) live for days, so a deferral costs
+                # nothing there and they keep the per-user
+                # cooldown they have always had.
+                if int(candidate.horizon) == 0:
+                    cooling = bool(
+                        eligible["last_sent_at"] and (
+                            now - _instant(eligible["last_sent_at"])
+                            < COOLDOWN))
+                else:
+                    last = conn.execute(
+                        """SELECT MAX(attempted_at) AS last_at
+                           FROM rival_hunt_delivery
+                           WHERE user_id=? AND venue=? AND asset=?
+                             AND horizon=?""",
+                        (user_id, candidate.venue, candidate.asset,
+                         int(candidate.horizon)),
+                    ).fetchone()
+                    cooling = bool(
+                        last is not None and last["last_at"] and (
+                            now - _instant(str(last["last_at"]))
+                            < COOLDOWN))
+                if cooling:
+                    self._record_block_on(
+                        conn, user_id=user_id,
+                        forecast_key=effective_key, reason="cooldown",
+                        now=now)
+                    return False
             created = conn.execute(
                 """INSERT INTO rival_hunt_delivery
                    (user_id,forecast_key,asset,horizon,venue,issued_at,expires_at,
@@ -2448,6 +2477,50 @@ class AutoHuntService:
             self._composed_pending.values(),
             key=lambda call: (call.decided_at, call.slug))
 
+    async def _recheck_composed_quotes(
+        self, pending: list[ComposedCallCandidate], now: datetime,
+    ) -> list[ComposedCallCandidate]:
+        """Suppress stale alerts (2026-12-30, the outside
+        diagnosis's delivery item): a composed call DM must not
+        go out on its decision-time quote. Re-read the live
+        market for every pending call; the call waits for a
+        later pass while the side it names can no longer be
+        taken under the live entry cap, or at a price its own
+        model still beats. A quote that cannot be read
+        suppresses the pass for that call — nothing is sent
+        from a guessed state. Every suppression is counted on
+        the blocked ledger, never silent."""
+        kept: list[ComposedCallCandidate] = []
+        for call in pending:
+            scope = f"{call.asset}:{call.horizon}"
+            try:
+                notice = await self.polymarket.market(
+                    call.asset, call.horizon, opened=call.issued,
+                    refresh=True)
+            except Exception:  # noqa: BLE001 - unread quote suppresses
+                notice = None
+            if notice is None:
+                self.store.record_block(
+                    forecast_key=call.key, slug=call.slug,
+                    scope_key=scope, reason="quote_unavailable",
+                    now=now)
+                continue
+            ask = (notice.up_ask if call.direction == "UP"
+                   else notice.down_ask)
+            p_side = None
+            if call.probability_up is not None:
+                p_side = (call.probability_up if call.direction == "UP"
+                          else 1.0 - call.probability_up)
+            if ask is None or ask > COMPOSED_ENTRY_PRICE_CAP or (
+                p_side is not None and ask >= p_side
+            ):
+                self.store.record_block(
+                    forecast_key=call.key, slug=call.slug,
+                    scope_key=scope, reason="stale_quote", now=now)
+                continue
+            kept.append(call)
+        return kept
+
     async def _deliver_composed_calls(
         self, subscribers: list[dict],
         pending: list[ComposedCallCandidate],
@@ -2523,6 +2596,9 @@ class AutoHuntService:
             now = datetime.now(UTC)
             pending = await asyncio.to_thread(
                 self._poll_composed_calls, now)
+            if pending:
+                pending = await self._recheck_composed_quotes(
+                    pending, now)
             subscribers = [
                 sub for sub in await asyncio.to_thread(
                     self.store.subscribers)

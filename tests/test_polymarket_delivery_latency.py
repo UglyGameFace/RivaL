@@ -93,6 +93,11 @@ def composed(tmp_path):
                             fetch_user=AsyncMock()),
         market=object(), quotes=object(), store=store,
     )
+    # The dispatch quote recheck reads the live market through
+    # the reader; stub it fresh (both sides 0.50) so delivery
+    # proceeds on the fixture's own timing.
+    service.polymarket.market = AsyncMock(
+        return_value=SimpleNamespace(up_ask=0.50, down_ask=0.50))
     yield service, store, channel
     hot.close()
 

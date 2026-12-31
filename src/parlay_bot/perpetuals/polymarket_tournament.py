@@ -1008,8 +1008,36 @@ class PolymarketTournamentRecorder:
                 windows.setdefault(
                     (row["scope_key"], int(row["window_start"])),
                     []).append(row)
+            # The write side is diff-only (2026-12-31 fix: the
+            # first version upserted every window in the 48h
+            # range on every sweep — ~3,300 writes per pass held
+            # one connection long enough to trip the database's
+            # held-connection warnings 45 times in the first
+            # hours live). In steady state only new windows and
+            # newly graded ones differ, so compare against the
+            # records as they stand and write just those.
+            _FIELDS = (
+                "slug", "condition_id", "holder_engine_id", "state",
+                "state_detail", "direction", "entry_price",
+                "probability_up", "decided_at", "call_issued_at",
+                "grading_basis", "source_ref", "outcome", "fee",
+                "net")
+            existing: dict[tuple, tuple] = {}
+            for row in conn.execute(
+                """SELECT asset, horizon, window_start, slug,
+                          condition_id, holder_engine_id, state,
+                          state_detail, direction, entry_price,
+                          probability_up, decided_at, call_issued_at,
+                          grading_basis, source_ref, outcome, fee, net
+                   FROM rival_call_record
+                   WHERE venue='polymarket' AND window_start >= ?""",
+                (floor,),
+            ).fetchall():
+                existing[(row["asset"], int(row["horizon"]),
+                          int(row["window_start"]))] = tuple(
+                    row[field] for field in _FIELDS)
             stamp = datetime.now(UTC).isoformat()
-            synced = 0
+            pending_writes: list[tuple] = []
             for (scope, window_start), group in windows.items():
                 opened = datetime.fromtimestamp(
                     window_start, UTC).isoformat()
@@ -1037,36 +1065,54 @@ class PolymarketTournamentRecorder:
                         mine["grading_basis"], mine["source_ref"],
                         mine["outcome"], mine["fee"], mine["net"],
                         stamp)
-                conn.execute(
-                    """INSERT INTO rival_call_record
-                       (venue, asset, horizon, window_start, slug,
-                        condition_id, holder_engine_id, state,
-                        state_detail, direction, entry_price,
-                        probability_up, decided_at, call_issued_at,
-                        grading_basis, source_ref, outcome, fee,
-                        net, updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                       ON CONFLICT(venue, asset, horizon, window_start)
-                       DO UPDATE SET
-                           slug=excluded.slug,
-                           condition_id=excluded.condition_id,
-                           holder_engine_id=
-                               excluded.holder_engine_id,
-                           state=excluded.state,
-                           state_detail=excluded.state_detail,
-                           direction=excluded.direction,
-                           entry_price=excluded.entry_price,
-                           probability_up=excluded.probability_up,
-                           decided_at=excluded.decided_at,
-                           call_issued_at=excluded.call_issued_at,
-                           grading_basis=excluded.grading_basis,
-                           source_ref=excluded.source_ref,
-                           outcome=excluded.outcome,
-                           fee=excluded.fee, net=excluded.net,
-                           updated_at=excluded.updated_at""",
-                    values)
-                synced += 1
-            counts["call_record"] += synced
+                if existing.get(
+                        (values[1], values[2], values[3]),
+                ) == values[4:19]:
+                    continue
+                pending_writes.append(values)
+            if pending_writes:
+                # Multi-row VALUES chunks through plain execute
+                # — the house pattern for this connection (see
+                # _insert_rows; one statement per row across
+                # thousands of windows is what held connections
+                # in the first place).
+                slots = "(" + ",".join("?" for _ in range(20)) + ")"
+                for offset in range(
+                        0, len(pending_writes), _INSERT_CHUNK):
+                    chunk = pending_writes[
+                        offset:offset + _INSERT_CHUNK]
+                    conn.execute(
+                        """INSERT INTO rival_call_record
+                           (venue, asset, horizon, window_start, slug,
+                            condition_id, holder_engine_id, state,
+                            state_detail, direction, entry_price,
+                            probability_up, decided_at, call_issued_at,
+                            grading_basis, source_ref, outcome, fee,
+                            net, updated_at)
+                           VALUES """
+                        + ",".join(slots for _ in chunk)
+                        + """ ON CONFLICT(venue, asset, horizon,
+                                          window_start)
+                           DO UPDATE SET
+                               slug=excluded.slug,
+                               condition_id=excluded.condition_id,
+                               holder_engine_id=
+                                   excluded.holder_engine_id,
+                               state=excluded.state,
+                               state_detail=excluded.state_detail,
+                               direction=excluded.direction,
+                               entry_price=excluded.entry_price,
+                               probability_up=excluded.probability_up,
+                               decided_at=excluded.decided_at,
+                               call_issued_at=excluded.call_issued_at,
+                               grading_basis=excluded.grading_basis,
+                               source_ref=excluded.source_ref,
+                               outcome=excluded.outcome,
+                               fee=excluded.fee, net=excluded.net,
+                               updated_at=excluded.updated_at""",
+                        tuple(value for row in chunk
+                              for value in row))
+            counts["call_record"] += len(pending_writes)
 
     def scope_summary(self, scope: str, engine_id: str) -> dict:
         """One engine's record in ONE scope — the only summary

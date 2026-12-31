@@ -777,3 +777,26 @@ def test_call_record_records_an_empty_slot_as_absence(tmp_path):
     assert record["holder_engine_id"] is None
     assert record["state"] is None
     assert record["direction"] is None
+
+
+def test_call_record_sync_writes_only_changes(tmp_path):
+    # Regression (2026-12-31): the first sync upserted every
+    # window in its 48-hour range on every sweep — ~3,300
+    # writes per pass held a database connection long enough
+    # to trip held-connection warnings in production. The
+    # sync now diffs against the records as they stand and
+    # writes only new or changed windows.
+    store, challenger, engine, tournament = _store(tmp_path)
+    _seed_slots(store)
+    slugs = _seed_composed_mix(store, challenger, engine)
+    for slug in slugs.values():
+        _outcome(store, slug=slug, direction="UP")
+    first = tournament.record_pending(now=WS + 7200)
+    assert first["call_record"] >= 4
+    before = {row["slug"]: row["updated_at"]
+              for row in _call_records(store)}
+    second = tournament.record_pending(now=WS + 7200)
+    assert second["call_record"] == 0
+    after = {row["slug"]: row["updated_at"]
+             for row in _call_records(store)}
+    assert after == before

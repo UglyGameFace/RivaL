@@ -335,7 +335,12 @@ _CLOCK = re.compile(
     r"^(\d{1,2}):(\d{2})\s*([aApP][mM])?$")
 _POLYMARKET_SLUG = re.compile(
     r"^(btc|eth|sol|xrp)-updown-(5m|15m|1h)-(\d+)$", re.IGNORECASE)
-_KALSHI_TICKER = re.compile(r"^KX[A-Z0-9]+(?:-[A-Z0-9]+)+$", re.IGNORECASE)
+# Kalshi tickers: dash-separated segments; only the final segment —
+# the strike on the above/below shape, e.g. KXBTCD-26DEC3117-T49249.99
+# — may carry a decimal point. Dots anywhere else stay unreadable.
+_KALSHI_TICKER = re.compile(
+    r"^KX[A-Z0-9]+(?:-[A-Z0-9]+)*-(?:[A-Z0-9]+|[A-Z0-9]*[0-9]\.[0-9]+)$",
+    re.IGNORECASE)
 
 
 def parse_settle(text: str, *, now: datetime) -> datetime:

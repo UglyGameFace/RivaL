@@ -94,6 +94,33 @@ def test_parse_market_ref_shapes():
     assert "unreadable" in parse_market_ref("some random text")
 
 
+def test_parse_market_ref_kalshi_decimal_strikes():
+    # The standard above/below shape carries a DECIMAL strike —
+    # the tickers the Desk board's pick flow fills in. Daily and
+    # hourly closes, every coin's series, fractional strikes.
+    for ticker in (
+        "KXBTCD-26DEC3117-T49249.99",   # daily close
+        "KXBTCD-26DEC3112-T49249.99",   # hourly close
+        "KXETHD-26DEC3117-T3249.99",
+        "KXSOLD-26DEC3117-T219.99",
+        "KXXRPD-26DEC3117-T0.99",
+    ):
+        assert parse_market_ref(ticker) == \
+            {"venue": "kalshi", "ref": ticker}
+    # Case is normalized the same way as dotless tickers.
+    assert parse_market_ref("kxbtcd-26dec3117-t49249.99") == \
+        {"venue": "kalshi", "ref": "KXBTCD-26DEC3117-T49249.99"}
+    # The loosening stops at the strike segment: a dot anywhere
+    # else, a trailing dot, or a second dot stays unreadable.
+    for bad in (
+        "KXBTCD-26DEC31.17-T49249",
+        "KXBTCD-26DEC3117-T49249.",
+        "KXBTCD-26DEC3117-T.99",
+        "KXBTCD-26DEC3117-T49249.99.5",
+    ):
+        assert "unreadable" in parse_market_ref(bad)
+
+
 # ---------------------------------------------------------------------------
 # The consult
 # ---------------------------------------------------------------------------
@@ -656,6 +683,51 @@ async def test_named_market_takes_precedence_and_auto_fills_in(store):
         row = conn.execute(
             "SELECT * FROM rival_owner_line_calls").fetchone()
     assert row["grade_basis"] == "kalshi_result"
+    await eng.aclose()
+
+
+@pytest.mark.asyncio
+async def test_named_decimal_strike_ticker_takes_precedence(store):
+    """A named Kalshi ticker with a decimal strike — the standard
+    above/below shape, and exactly what the Desk board's pick flow
+    fills in — parses, is used as that venue's entry (auto Kalshi
+    never runs for the venue), carries no "(could not be used)"
+    note, and grades on the named market like the dotless case."""
+    closes = closes_around(100_000.0, per_minute_sigma=0.0005)
+    ticker = "KXBTCD-26DEC3120-T90000.25"
+    named = {"ticker": ticker, "strike_type": "greater",
+             "floor_strike": 90_000.25, "close_time": "x",
+             "yes_ask_dollars": "0.40", "no_ask_dollars": "0.62",
+             "result": "yes", "expiration_value": "101500.00"}
+
+    async def poly(asset, horizon, *, opened):
+        if horizon != 60:
+            return None
+        return SimpleNamespace(price_to_beat=95_000.0, up_ask=0.30,
+                               down_ask=0.72)
+
+    async def series(ticker):  # pragma: no cover - must not be read
+        raise AssertionError("auto Kalshi must not run when named")
+
+    eng = engine(store, reference(price=100_000.0, closes=closes),
+                 polymarket_market=poly, kalshi_series_markets=series,
+                 client=kalshi_http({ticker: named}))
+    result = await eng.request_call(
+        asset="BTC", line=90_000.25, settle_at=SETTLE,
+        market_text=ticker, now=NOW)
+    assert result["decision"] == "call"
+    assert result["venue"] == "kalshi"
+    assert result["venue_ref"] == ticker
+    assert not result["venue_unreadable"]
+    assert "could not be used" not in "\n".join(result["card"])
+    assert {i["venue"] for i in result["venue_infos"]} == \
+        {"kalshi", "polymarket"}
+    assert await eng.settle(now=SETTLE + timedelta(minutes=1)) == 1
+    with store.connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM rival_owner_line_calls").fetchone()
+    assert row["grade_basis"] == "kalshi_result"
+    assert row["won"] == 1
     await eng.aclose()
 
 

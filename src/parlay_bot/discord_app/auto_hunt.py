@@ -54,6 +54,8 @@ from parlay_bot.perpetuals.markets import LEGACY_ALERT_ASSETS, LEGACY_ALERT_HORI
 from parlay_bot.perpetuals.pmus_target_calls import MODEL as TARGET_CALL_MODEL
 from parlay_bot.perpetuals.polymarket_composed import (
     COMPOSED_ENTRY_PRICE_CAP,
+)
+from parlay_bot.perpetuals.polymarket_composed import (
     MODEL as COMPOSED_ENGINE_MODEL,
 )
 from parlay_bot.perpetuals.polymarket_research import ContractCall

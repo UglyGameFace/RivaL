@@ -698,3 +698,50 @@ async def test_unknown_door_is_not_a_request(store):
             settle_at=NOW + timedelta(hours=2), now=NOW,
             source="carrier-pigeon")
     assert eng.summary()["requests"] == 0
+
+
+@pytest.mark.asyncio
+async def test_matched_venue_waits_for_its_published_result(store):
+    """A venue-matched row must NOT fall back to the blend just
+    because the venue has not published yet (live proof D,
+    2026-12-31: the shipped settle graded a matched Polymarket
+    call on the blend 11 seconds after settle). It stays pending
+    until the venue publishes, then grades on the venue."""
+    closes = closes_around(100_000.0, per_minute_sigma=0.0005)
+    markets = kalshi_ladder(90_000.0)  # unpublished: no result yet
+    by_ticker = {m["ticker"]: m for m in markets}
+    live = {"ref": reference(price=100_000.0, closes=closes)}
+
+    async def reference_for(asset: str):
+        return live["ref"]
+
+    async def series(ticker):
+        return markets
+
+    eng = TargetLineCalls(
+        store, reference_for=reference_for,
+        kalshi_series_markets=series, client=kalshi_http(by_ticker))
+    result = await eng.request_call(
+        asset="BTC", line=90_000.0, settle_at=SETTLE, now=NOW)
+    assert result["decision"] == "call"
+    assert result["venue"] == "kalshi"
+    # The blend could grade this row right now (it reads 101,000,
+    # above the line) — it must not: Kalshi owns this grade.
+    live["ref"] = reference(price=101_000.0, closes=closes,
+                             at=SETTLE + timedelta(minutes=1))
+    assert await eng.settle(now=SETTLE + timedelta(minutes=1)) == 0
+    with store.connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM rival_owner_line_calls").fetchone()
+    assert row["grade_basis"] is None
+    # The venue publishes; the next sweep grades on it.
+    markets[0]["result"] = "yes"
+    markets[0]["expiration_value"] = "101500.00"
+    assert await eng.settle(now=SETTLE + timedelta(minutes=2)) == 1
+    with store.connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM rival_owner_line_calls").fetchone()
+    assert row["grade_basis"] == "kalshi_result"
+    assert row["reference_at_settle"] == 101_500.0
+    assert row["won"] == 1
+    await eng.aclose()

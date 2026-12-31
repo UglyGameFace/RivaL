@@ -1195,8 +1195,11 @@ class TargetLineCalls:
         owner's line even on a different strike (the shipped rule);
         otherwise the blend print at the settle moment — the first
         composite read at or after settle, its stamp recorded in
-        graded_at. A row whose reference cannot be read yet stays
-        pending; a day past settle it is marked ungradeable instead
+        graded_at. A row a venue is supposed to grade waits for
+        that venue's published result — it never falls back to
+        the blend just because the venue has not published yet;
+        a row whose reference cannot be read yet stays pending,
+        and a day past settle it is marked ungradeable instead
         of retried forever.
         """
         self.initialize()
@@ -1206,6 +1209,7 @@ class TargetLineCalls:
         for row in pending:
             settle_at = _time(row["settle_at"])
             basis = reference = outcome_up = None
+            venue_expected = False
             evidence = {}
             try:
                 evidence = json.loads(row["evidence_json"] or "{}")
@@ -1234,23 +1238,33 @@ class TargetLineCalls:
                         grader["ref"])
                     if graded_via is not None:
                         basis, reference, outcome_up = graded_via
-                if basis is None:
-                    # The shipped named-Kalshi rule: a market the
-                    # owner named by ticker grades on its published
-                    # expiration value even when its strike is not
-                    # this line — the value answers the line itself.
-                    named_kalshi = next(
-                        (v for v in venues
-                         if v.get("named") and v["venue"] == "kalshi"
-                         and v.get("ref")), None)
-                    if named_kalshi is not None:
-                        graded_via = await self._grade_via_kalshi(
-                            named_kalshi["ref"], row["line"])
-                        if graded_via is not None:
-                            basis, reference, outcome_up = graded_via
+                # The shipped named-Kalshi rule: a market the
+                # owner named by ticker grades on its published
+                # expiration value even when its strike is not
+                # this line — the value answers the line itself.
+                named_kalshi = next(
+                    (v for v in venues
+                     if v.get("named") and v["venue"] == "kalshi"
+                     and v.get("ref")), None)
+                if basis is None and named_kalshi is not None:
+                    graded_via = await self._grade_via_kalshi(
+                        named_kalshi["ref"], row["line"])
+                    if graded_via is not None:
+                        basis, reference, outcome_up = graded_via
+                # A row a venue is supposed to grade never falls
+                # back to the blend just because the venue has not
+                # published yet — it stays pending (the give-up
+                # horizon below still bounds the wait).
+                venue_expected = grader is not None \
+                    or named_kalshi is not None
             else:
                 # Rows logged before auto-follow: the original
                 # named-venue paths, on the row's own venue columns.
+                venue_expected = bool(
+                    (row["venue"] == "kalshi" and row["venue_ref"])
+                    or (row["venue"] == "polymarket"
+                        and row["venue_ref"]
+                        and evidence.get("venue_line_matches")))
                 if row["venue"] == "kalshi" and row["venue_ref"]:
                     graded_via = await self._grade_via_kalshi(
                         row["venue_ref"], row["line"])
@@ -1263,7 +1277,8 @@ class TargetLineCalls:
                         row["venue_ref"])
                     if graded_via is not None:
                         basis, reference, outcome_up = graded_via
-            if basis is None and self._reference_for is not None:
+            if basis is None and not venue_expected \
+                    and self._reference_for is not None:
                 try:
                     current = await self._reference_for(row["asset"])
                 except Exception:  # noqa: BLE001 - retry next sweep

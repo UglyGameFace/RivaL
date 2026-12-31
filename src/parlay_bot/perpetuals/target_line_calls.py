@@ -31,6 +31,7 @@ this module never places a bet or an order on any venue.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -591,12 +592,16 @@ class TargetLineCalls:
             "edge_after_fee": verdict["edge_after_fee"],
             "evidence_json": json.dumps(evidence, sort_keys=True),
         }
-        with self.store.connect() as conn:
-            marks = ",".join("?" for _ in _COLUMNS)
-            conn.execute(
-                f"INSERT INTO rival_owner_line_calls "
-                f"({','.join(_COLUMNS)}) VALUES ({marks})",
-                tuple(row[name] for name in _COLUMNS))
+        def record() -> None:
+            # Off the event loop: a store round trip never blocks it.
+            with self.store.connect() as conn:
+                marks = ",".join("?" for _ in _COLUMNS)
+                conn.execute(
+                    f"INSERT INTO rival_owner_line_calls "
+                    f"({','.join(_COLUMNS)}) VALUES ({marks})",
+                    tuple(row[name] for name in _COLUMNS))
+
+        await asyncio.to_thread(record)
         result = dict(row)
         result["reason_text"] = reason_text
         result["reference_label"] = reference_label or "live price read"
@@ -683,7 +688,8 @@ class TargetLineCalls:
         self.initialize()
         stamp = (now or datetime.now(UTC)).astimezone(UTC)
         graded = 0
-        for row in self._pending(now=stamp):
+        pending = await asyncio.to_thread(self._pending, now=stamp)
+        for row in pending:
             settle_at = _time(row["settle_at"])
             basis = reference = outcome_up = None
             if row["venue"] == "kalshi" and row["venue_ref"]:
@@ -724,13 +730,15 @@ class TargetLineCalls:
             if basis is None:
                 if settle_at is not None \
                         and stamp - settle_at > GRADE_GIVE_UP_AFTER:
-                    self._grade(row, basis="unavailable",
-                                reference=None, outcome_up=None,
-                                graded_at=stamp)
+                    await asyncio.to_thread(
+                        self._grade, row, basis="unavailable",
+                        reference=None, outcome_up=None,
+                        graded_at=stamp)
                     graded += 1
                 continue
-            self._grade(row, basis=basis, reference=reference,
-                        outcome_up=outcome_up, graded_at=stamp)
+            await asyncio.to_thread(
+                self._grade, row, basis=basis, reference=reference,
+                outcome_up=outcome_up, graded_at=stamp)
             graded += 1
         return graded
 

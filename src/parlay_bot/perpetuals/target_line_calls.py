@@ -485,7 +485,7 @@ class TargetLineCalls:
                         f"SELECT {name} FROM "
                         "rival_owner_line_calls LIMIT 0")
                     present.add(name)
-                except Exception:  # noqa: BLE001 - column absent
+                except Exception:  # noqa: BLE001, S110 - column absent
                     pass
         if "source" not in present:
             conn.execute(
